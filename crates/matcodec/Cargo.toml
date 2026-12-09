@@ -2,6 +2,7 @@
 name = "matcodec"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Lossless structural codec for travel-time/distance matrices: cluster + per-block min-plus rank-1 base + exact residual. Compresses N×N matrices with road-bottleneck structure; exact roundtrip (decompress == original)."
 
 [lib]

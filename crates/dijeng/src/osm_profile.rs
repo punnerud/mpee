@@ -226,6 +226,168 @@ pub struct CustomProfile {
     /// to the declarative rules. This is where PySpell/closures plug in.
     pub speed_fn:
         Option<std::sync::Arc<dyn Fn(&str, Option<f32>) -> Option<f32> + Send + Sync>>,
+    /// Ferjer (`route=ferry`). `Off` er standard, så eksisterende profiler er uendret.
+    pub ferry: FerryMode,
+    /// Overfartsfart i km/t når ferja mangler `duration`.
+    pub ferry_speed: f32,
+    /// Fast ventekostnad (s) på kanten ut fra hver ferjekai. Brukes bare til rutevalg.
+    pub ferry_wait: f32,
+    /// Adgangsregler (`access`, `motor_vehicle`, `motorcar`). `Ignore` er standard.
+    pub access: AccessMode,
+    /// Hva `access=private` betyr når `access = strict`.
+    pub access_private: PrivateMode,
+    /// Tidsfaktor på veier med `destination`/`delivery`/`customers` (og `private`
+    /// når `access_private = destination`). Påvirker bare rutevalget.
+    pub destination_factor: f32,
+    /// Taxi kan kjøre der `taxi=yes` eller `psv=yes` er satt, selv om
+    /// `motor_vehicle=no`/`access=no` stenger veien for andre.
+    pub psv_taxi: bool,
+}
+
+/// Hvilke ferjer profilen bruker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FerryMode {
+    /// Ingen ferjer (som før).
+    #[default]
+    Off,
+    /// Bare ferjer merket for bil (`motor_vehicle=yes` eller `motorcar=yes`).
+    Explicit,
+    /// Også ferjer uten `motor_vehicle`/`motorcar`, men aldri dem med `=no`.
+    IncludeUntagged,
+    /// Som `Explicit`, pluss umerkede ferjer med bilferjehint (`ferry=<veiklasse>`,
+    /// `hgv=yes/designated`, `motorcycle=yes`, `charge:motor*`/`charge:car*` eller
+    /// `capacity:cars`/`capacity:motorcar`). Umerkede passasjerruter og eksplisitt `no` er fortsatt ute.
+    ExplicitOrClassified,
+}
+
+/// Om profilen leser adgangsmerker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessMode {
+    #[default]
+    Ignore,
+    Strict,
+}
+
+/// Behandling av `access=private` når adgangsregler er på.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrivateMode {
+    #[default]
+    Drop,
+    Destination,
+}
+
+/// Kjøreretning for en vei eller ferje.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dir {
+    #[default]
+    Both,
+    Forward,
+    Backward,
+}
+
+/// Merkene fra én OSM-vei som profilen trenger for å klassifisere den. Fylles
+/// av `osm::read_way`, så begge parserne leser merkene likt.
+#[derive(Debug, Clone, Default)]
+pub struct WayTags<'a> {
+    pub highway: Option<&'a str>,
+    pub route_ferry: bool,
+    pub maxspeed: Option<f32>,
+    pub oneway: Dir,
+    pub roundabout: bool,
+    pub duration: Option<&'a str>,
+    pub access: Option<&'a str>,
+    pub vehicle: Option<&'a str>,
+    pub motor_vehicle: Option<&'a str>,
+    pub motorcar: Option<&'a str>,
+    pub psv: Option<&'a str>,
+    pub taxi: Option<&'a str>,
+    /// Bilferjehint på `route=ferry` (se [`FerryMode::ExplicitOrClassified`]).
+    pub ferry_class: Option<&'a str>,
+    pub hgv: Option<&'a str>,
+    pub motorcycle: Option<&'a str>,
+    /// Veien har et `charge:motor*`- eller `charge:car*`-merke.
+    pub car_charge: bool,
+    /// `capacity:cars` eller `capacity:motorcar`.
+    pub capacity_cars: Option<&'a str>,
+}
+
+impl WayTags<'_> {
+    /// Om en ferje har merker som bare gir mening for bilferjer: veiklasse i
+    /// `ferry=*`, tungtransport, motorsykkel, billettpris for bil eller plass til biler.
+    pub fn car_ferry_hint(&self) -> bool {
+        const ROAD: [&str; 7] = ["motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential"];
+        self.ferry_class.is_some_and(|v| ROAD.contains(&v))
+            || self.hgv.is_some_and(|v| matches!(v, "yes" | "designated"))
+            || self.motorcycle == Some("yes")
+            || self.car_charge
+            || self.capacity_cars.is_some_and(|v| v.trim().parse::<f32>().map_or(true, |n| n > 0.0) && !falsy(v.trim()))
+    }
+}
+
+/// Hva profilen gjør med en vei.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WayClass {
+    /// Kjørbar vei. `factor` (≥ 1) ganges med kjøretiden og brukes bare til rutevalg.
+    Road { speed_kmh: f32, dir: Dir, factor: f32 },
+    /// Ferje. `duration_s` er tolket fra `duration=*` når den finnes.
+    Ferry { dir: Dir, duration_s: Option<f32> },
+}
+
+#[inline]
+fn truthy(v: &str) -> bool {
+    matches!(v, "yes" | "true" | "1" | "designated" | "permissive")
+}
+
+#[inline]
+fn falsy(v: &str) -> bool {
+    matches!(v, "no" | "false" | "0")
+}
+
+/// Tolk `duration=*` på en ferje til sekunder: `HH:MM`, `H:MM:SS`, minutter
+/// (`15`, `12.5`) og ISO 8601 (`PT15M`, `PT1H30M`, `P0DT1H`).
+pub fn parse_duration(value: &str) -> Option<f32> {
+    let v = value.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let secs = if let Some(iso) = v.strip_prefix('P').or_else(|| v.strip_prefix('p')) {
+        let mut total = 0f64;
+        let mut num = String::new();
+        let mut time_part = false;
+        let mut any = false;
+        for ch in iso.chars() {
+            match ch.to_ascii_uppercase() {
+                'T' => time_part = true,
+                c if c.is_ascii_digit() || c == '.' => num.push(c),
+                c => {
+                    let n: f64 = num.parse().ok()?;
+                    num.clear();
+                    total += n * match (c, time_part) {
+                        ('D', false) => 86400.0,
+                        ('H', true) => 3600.0,
+                        ('M', true) => 60.0,
+                        ('S', true) => 1.0,
+                        _ => return None,
+                    };
+                    any = true;
+                }
+            }
+        }
+        if !num.is_empty() || !any {
+            return None;
+        }
+        total
+    } else if v.contains(':') {
+        let parts: Vec<f64> = v.split(':').map(|p| p.trim().parse::<f64>()).collect::<Result<_, _>>().ok()?;
+        match parts.as_slice() {
+            [h, m] => h * 3600.0 + m * 60.0,
+            [h, m, s] => h * 3600.0 + m * 60.0 + s,
+            _ => return None,
+        }
+    } else {
+        v.parse::<f64>().ok()? * 60.0
+    };
+    (secs.is_finite() && secs > 0.0).then_some(secs as f32)
 }
 
 impl std::fmt::Debug for CustomProfile {
@@ -240,6 +402,13 @@ impl std::fmt::Debug for CustomProfile {
             .field("respect_maxspeed", &self.respect_maxspeed)
             .field("speed_factor", &self.speed_factor)
             .field("speed_fn", &self.speed_fn.as_ref().map(|_| "<fn>"))
+            .field("ferry", &self.ferry)
+            .field("ferry_speed", &self.ferry_speed)
+            .field("ferry_wait", &self.ferry_wait)
+            .field("access", &self.access)
+            .field("access_private", &self.access_private)
+            .field("destination_factor", &self.destination_factor)
+            .field("psv_taxi", &self.psv_taxi)
             .finish()
     }
 }
@@ -252,6 +421,9 @@ impl CustomProfile {
             name: fallback_name.to_string(),
             speed_factor: 1.0,
             respect_maxspeed: true,
+            ferry_speed: 20.0,
+            ferry_wait: 600.0,
+            destination_factor: 5.0,
             ..Default::default()
         };
         for (lineno, raw) in text.lines().enumerate() {
@@ -316,6 +488,47 @@ impl CustomProfile {
                     }
                     p.penalties.push((class.to_string(), v));
                 }
+                ("ferry", None) => {
+                    p.ferry = match value {
+                        Some("off") | Some("no") => FerryMode::Off,
+                        Some("explicit") | Some("yes") => FerryMode::Explicit,
+                        Some("include_untagged") => FerryMode::IncludeUntagged,
+                        Some("explicit_or_classified") => FerryMode::ExplicitOrClassified,
+                        _ => return Err(err("ferry must be off, explicit, explicit_or_classified or include_untagged")),
+                    };
+                }
+                ("ferry_speed", None) | ("ferry_wait", None) | ("destination_factor", None) => {
+                    let v: f32 = value
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| err("needs a number"))?;
+                    match key {
+                        "ferry_speed" if v > 0.0 => p.ferry_speed = v,
+                        "ferry_wait" if v >= 0.0 => p.ferry_wait = v,
+                        "destination_factor" if v >= 1.0 => p.destination_factor = v,
+                        _ => return Err(err("value out of range")),
+                    }
+                }
+                ("access", None) => {
+                    p.access = match value {
+                        Some("strict") => AccessMode::Strict,
+                        Some("ignore") | Some("off") => AccessMode::Ignore,
+                        _ => return Err(err("access must be strict or ignore")),
+                    };
+                }
+                ("access_private", None) => {
+                    p.access_private = match value {
+                        Some("drop") => PrivateMode::Drop,
+                        Some("destination") => PrivateMode::Destination,
+                        _ => return Err(err("access_private must be drop or destination")),
+                    };
+                }
+                ("psv_taxi", None) => {
+                    p.psv_taxi = match value {
+                        Some("yes") | Some("true") | Some("1") => true,
+                        Some("no") | Some("false") | Some("0") => false,
+                        _ => return Err(err("psv_taxi must be yes or no")),
+                    };
+                }
                 _ => return Err(err("unknown directive")),
             }
         }
@@ -323,6 +536,66 @@ impl CustomProfile {
             return Err("speed_factor must be > 0".to_string());
         }
         Ok(p)
+    }
+
+    /// Om profilen bruker ferjer eller adgangsregler, altså trenger sidefilene
+    /// `.ferry`/`.restrict` og en `.meta` med riktig skjemaversjon.
+    pub fn has_edge_rules(&self) -> bool {
+        self.ferry != FerryMode::Off || self.access == AccessMode::Strict
+    }
+
+    /// Klassifiser en vei for denne profilen. `None` betyr at veien ikke brukes.
+    /// Logikken for ferje og adgang følger `mpee-planet/src/profile.rs::classify`.
+    pub fn classify(&self, t: &WayTags) -> Option<WayClass> {
+        if t.route_ferry && self.ferry != FerryMode::Off {
+            // Mest spesifikke merke vinner: motorcar før motor_vehicle.
+            let motor = t.motorcar.or(t.motor_vehicle);
+            let motor_yes = motor.is_some_and(truthy);
+            let motor_no = motor.is_some_and(|v| !truthy(v));
+            let access_no = t.access.is_some_and(|v| falsy(v) || v == "private");
+            let ok = match self.ferry {
+                FerryMode::Explicit => motor_yes,
+                FerryMode::IncludeUntagged => !motor_no && (motor_yes || !access_no),
+                FerryMode::ExplicitOrClassified => motor_yes || (motor.is_none() && !access_no && t.car_ferry_hint()),
+                FerryMode::Off => false,
+            };
+            return ok.then(|| WayClass::Ferry { dir: t.oneway, duration_s: t.duration.and_then(parse_duration) });
+        }
+        let h = t.highway?;
+        if !self.accepts(h) {
+            return None;
+        }
+        let mut factor = 1.0f32;
+        if self.access == AccessMode::Strict {
+            let taxi_ok = self.psv_taxi
+                && match t.taxi {
+                    Some(v) => truthy(v),
+                    None => t.psv.is_some_and(truthy),
+                };
+            // Mest spesifikke merke vinner: motorcar > motor_vehicle > vehicle > access.
+            let eff = t.motorcar.or(t.motor_vehicle).or(t.vehicle).or(t.access);
+            match eff {
+                Some("no") | Some("agricultural") | Some("forestry") | Some("emergency")
+                | Some("military") | Some("false") | Some("0") => {
+                    if !taxi_ok {
+                        return None;
+                    }
+                }
+                Some("private") => {
+                    if !taxi_ok {
+                        match self.access_private {
+                            PrivateMode::Drop => return None,
+                            PrivateMode::Destination => factor = self.destination_factor.max(1.0),
+                        }
+                    }
+                }
+                Some("destination") | Some("delivery") | Some("customers") => {
+                    factor = self.destination_factor.max(1.0);
+                }
+                _ => {}
+            }
+        }
+        Some(WayClass::Road { speed_kmh: self.speed_kmh(h, t.maxspeed), dir: road_dir(h, t), factor })
     }
 
     /// Load from a `.profile` file; the profile name defaults to the file stem.
@@ -375,6 +648,16 @@ impl CustomProfile {
             _ => class_speed,
         };
         capped * self.speed_factor / Self::lookup(&self.penalties, highway).copied().unwrap_or(1.0)
+    }
+}
+
+/// Retning for en vei: `oneway`-merket, ellers enveis for motorvei og rundkjøring
+/// (samme regel som parseren alltid har brukt).
+fn road_dir(highway: &str, t: &WayTags) -> Dir {
+    if t.oneway == Dir::Both && (highway == "motorway" || highway == "motorway_link" || t.roundabout) {
+        Dir::Forward
+    } else {
+        t.oneway
     }
 }
 
@@ -432,6 +715,35 @@ impl ProfileSpec {
         match self {
             ProfileSpec::Builtin(p) => p.speed_kmh(highway, maxspeed_tag),
             ProfileSpec::Custom(c) => c.speed_kmh(highway, maxspeed_tag),
+        }
+    }
+
+    /// Klassifiser en vei. Innebygde profiler gir nøyaktig det parseren alltid
+    /// har gjort: bare `highway` teller, ingen ferjer og ingen adgangsregler.
+    pub fn classify(&self, t: &WayTags) -> Option<WayClass> {
+        match self {
+            ProfileSpec::Builtin(p) => {
+                let h = t.highway?;
+                p.accepts(h).then(|| WayClass::Road {
+                    speed_kmh: p.speed_kmh(h, t.maxspeed),
+                    dir: road_dir(h, t),
+                    factor: 1.0,
+                })
+            }
+            ProfileSpec::Custom(c) => c.classify(t),
+        }
+    }
+
+    /// Om profilen bruker ferjer eller adgangsregler (se [`CustomProfile::has_edge_rules`]).
+    pub fn has_edge_rules(&self) -> bool {
+        matches!(self, ProfileSpec::Custom(c) if c.has_edge_rules())
+    }
+
+    /// `(ferry_speed_kmh, ferry_wait_s)` for profilen.
+    pub fn ferry_params(&self) -> (f32, f32) {
+        match self {
+            ProfileSpec::Custom(c) => (c.ferry_speed.max(1.0), c.ferry_wait.max(0.0)),
+            ProfileSpec::Builtin(_) => (20.0, 600.0),
         }
     }
 }
@@ -591,6 +903,175 @@ mod tests {
         assert!(CustomProfile::parse("sped motorway = 95", "x").is_err());
         assert!(CustomProfile::parse("base = hovercraft", "x").is_err());
         assert!(CustomProfile::parse("speed_factor = -1", "x").is_err());
+    }
+
+    fn taxi() -> CustomProfile {
+        CustomProfile::parse(
+            "base = car\nferry = explicit\naccess = strict\naccess_private = drop\n\
+             destination_factor = 5\npsv_taxi = yes",
+            "taxi",
+        )
+        .unwrap()
+    }
+
+    fn tags<'a>(kv: &[(&'a str, &'a str)]) -> WayTags<'a> {
+        let mut t = WayTags::default();
+        for &(k, v) in kv {
+            match k {
+                "highway" => t.highway = Some(v),
+                "route" => t.route_ferry = v == "ferry",
+                "duration" => t.duration = Some(v),
+                "access" => t.access = Some(v),
+                "vehicle" => t.vehicle = Some(v),
+                "motor_vehicle" => t.motor_vehicle = Some(v),
+                "motorcar" => t.motorcar = Some(v),
+                "psv" => t.psv = Some(v),
+                "taxi" => t.taxi = Some(v),
+                "ferry" => t.ferry_class = Some(v),
+                "hgv" => t.hgv = Some(v),
+                "motorcycle" => t.motorcycle = Some(v),
+                "charge:car" | "charge:motorcar" => t.car_charge = true,
+                "capacity:cars" | "capacity:motorcar" => t.capacity_cars = Some(v),
+                "oneway" => t.oneway = if v == "yes" { Dir::Forward } else { Dir::Both },
+                "junction" => t.roundabout = v == "roundabout",
+                "foot" => {}
+                k if k.starts_with("charge:") => t.car_charge |= k.starts_with("charge:motor") || k.starts_with("charge:car"),
+                _ => panic!("ukjent merke {k}"),
+            }
+        }
+        t
+    }
+
+    fn factor(c: Option<WayClass>) -> Option<f32> {
+        match c {
+            Some(WayClass::Road { factor, .. }) => Some(factor),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn durations_in_all_formats() {
+        assert_eq!(parse_duration("00:15"), Some(900.0));
+        assert_eq!(parse_duration("1:05:30"), Some(3930.0));
+        assert_eq!(parse_duration("25"), Some(1500.0));
+        assert_eq!(parse_duration("12.5"), Some(750.0));
+        assert_eq!(parse_duration("PT15M"), Some(900.0));
+        assert_eq!(parse_duration("PT1H30M"), Some(5400.0));
+        assert_eq!(parse_duration("P0DT1H"), Some(3600.0));
+        assert_eq!(parse_duration("PT45S"), Some(45.0));
+        for bad in ["", "ca. 20 min", "PT", "P1M", "0", "-5", "1:2:3:4"] {
+            assert_eq!(parse_duration(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn classify_ferries() {
+        let p = taxi();
+        let car = |kv| tags(kv);
+        assert_eq!(
+            p.classify(&car(&[("route", "ferry"), ("motor_vehicle", "yes"), ("duration", "00:15")])),
+            Some(WayClass::Ferry { dir: Dir::Both, duration_s: Some(900.0) })
+        );
+        assert!(matches!(p.classify(&car(&[("route", "ferry"), ("motorcar", "yes")])), Some(WayClass::Ferry { .. })));
+        // explicit: umerket og motor_vehicle=no tas ikke med.
+        assert_eq!(p.classify(&car(&[("route", "ferry")])), None);
+        assert_eq!(p.classify(&car(&[("route", "ferry"), ("motor_vehicle", "no")])), None);
+        // include_untagged: umerket med, motor_vehicle=no og access=no fortsatt ute.
+        let mut u = taxi();
+        u.ferry = FerryMode::IncludeUntagged;
+        assert!(matches!(u.classify(&car(&[("route", "ferry")])), Some(WayClass::Ferry { .. })));
+        assert_eq!(u.classify(&car(&[("route", "ferry"), ("motor_vehicle", "no")])), None);
+        assert_eq!(u.classify(&car(&[("route", "ferry"), ("access", "no")])), None);
+        // explicit_or_classified: eksplisitt bil som før, umerket bare med bilferjehint.
+        let mut c = taxi();
+        c.ferry = FerryMode::ExplicitOrClassified;
+        let ferry = |t: &[(&'static str, &'static str)]| {
+            let mut kv = vec![("route", "ferry")];
+            kv.extend_from_slice(t);
+            matches!(c.classify(&tags(&kv)), Some(WayClass::Ferry { .. }))
+        };
+        assert!(ferry(&[("motor_vehicle", "yes")]) && ferry(&[("motorcar", "permissive")]));
+        for hint in [("ferry", "trunk"), ("ferry", "unclassified"), ("hgv", "yes"), ("hgv", "designated"),
+                     ("motorcycle", "yes"), ("charge:car", "250 NOK"), ("charge:motorcar", "x"), ("capacity:cars", "40"),
+                     ("capacity:motorcar", "5")] {
+            assert!(ferry(&[hint]), "{hint:?}");
+            // Eksplisitt nei og access=no vinner over hintet.
+            assert!(!ferry(&[hint, ("motor_vehicle", "no")]), "{hint:?} + motor_vehicle=no");
+            assert!(!ferry(&[hint, ("motorcar", "no")]), "{hint:?} + motorcar=no");
+            assert!(!ferry(&[hint, ("access", "no")]), "{hint:?} + access=no");
+        }
+        // Umerkede passasjerruter og svake hint tas ikke med.
+        for plain in [&[][..], &[("foot", "yes")][..], &[("ferry", "footway")][..], &[("hgv", "no")][..],
+                      &[("motorcycle", "no")][..], &[("capacity:cars", "0")][..], &[("duration", "00:20")][..]] {
+            assert!(!ferry(plain), "{plain:?}");
+        }
+        // off og innebygd bil: ferjer finnes ikke.
+        u.ferry = FerryMode::Off;
+        assert_eq!(u.classify(&car(&[("route", "ferry"), ("motor_vehicle", "yes")])), None);
+        let builtin = ProfileSpec::Builtin(Profile::Car);
+        assert_eq!(builtin.classify(&car(&[("route", "ferry"), ("motor_vehicle", "yes")])), None);
+    }
+
+    #[test]
+    fn classify_access_rules() {
+        let p = taxi();
+        let t = |kv| p.classify(&tags(kv));
+        assert_eq!(factor(t(&[("highway", "residential")])), Some(1.0));
+        assert_eq!(t(&[("highway", "residential"), ("access", "private")]), None);
+        assert_eq!(t(&[("highway", "residential"), ("access", "no")]), None);
+        assert_eq!(factor(t(&[("highway", "residential"), ("access", "destination")])), Some(5.0));
+        assert_eq!(factor(t(&[("highway", "service"), ("access", "delivery")])), Some(5.0));
+        assert_eq!(factor(t(&[("highway", "service"), ("access", "customers")])), Some(5.0));
+        // Mest spesifikke merke vinner.
+        assert_eq!(factor(t(&[("highway", "service"), ("access", "no"), ("motorcar", "yes")])), Some(1.0));
+        assert_eq!(factor(t(&[("highway", "service"), ("access", "no"), ("motor_vehicle", "destination")])), Some(5.0));
+        assert_eq!(t(&[("highway", "service"), ("vehicle", "no")]), None);
+        // Taxi i kollektivfelt.
+        assert_eq!(factor(t(&[("highway", "unclassified"), ("motor_vehicle", "no"), ("psv", "yes")])), Some(1.0));
+        assert_eq!(factor(t(&[("highway", "unclassified"), ("motor_vehicle", "no"), ("taxi", "yes")])), Some(1.0));
+        assert_eq!(t(&[("highway", "unclassified"), ("motor_vehicle", "no"), ("psv", "yes"), ("taxi", "no")]), None);
+        let mut nopsv = taxi();
+        nopsv.psv_taxi = false;
+        assert_eq!(nopsv.classify(&tags(&[("highway", "unclassified"), ("motor_vehicle", "no"), ("psv", "yes")])), None);
+        // access_private = destination gir faktor i stedet for å fjerne veien.
+        let mut pd = taxi();
+        pd.access_private = PrivateMode::Destination;
+        assert_eq!(factor(pd.classify(&tags(&[("highway", "residential"), ("access", "private")]))), Some(5.0));
+        assert_eq!(pd.classify(&tags(&[("highway", "residential"), ("access", "no")])), None);
+        // Innebygd bil og profiler uten `access` ser ikke adgangsmerker (uendret).
+        let builtin = ProfileSpec::Builtin(Profile::Car);
+        assert_eq!(factor(builtin.classify(&tags(&[("highway", "residential"), ("access", "private")]))), Some(1.0));
+        let plain = CustomProfile::parse("base = car", "x").unwrap();
+        assert!(!plain.has_edge_rules());
+        assert_eq!(factor(plain.classify(&tags(&[("highway", "residential"), ("access", "no")]))), Some(1.0));
+        assert!(p.has_edge_rules());
+    }
+
+    #[test]
+    fn classify_keeps_builtin_oneway_rules() {
+        let b = ProfileSpec::Builtin(Profile::Car);
+        let dir = |kv| match b.classify(&tags(kv)) {
+            Some(WayClass::Road { dir, .. }) => dir,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(dir(&[("highway", "motorway")]), Dir::Forward);
+        assert_eq!(dir(&[("highway", "residential"), ("junction", "roundabout")]), Dir::Forward);
+        assert_eq!(dir(&[("highway", "residential")]), Dir::Both);
+        assert_eq!(dir(&[("highway", "residential"), ("oneway", "yes")]), Dir::Forward);
+        assert_eq!(b.classify(&tags(&[("highway", "footway")])), None);
+    }
+
+    #[test]
+    fn taxi_profile_file_parses() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/profiles/taxi.profile");
+        let p = CustomProfile::load(&path).unwrap();
+        assert_eq!(p.name, "taxi");
+        assert_eq!(p.base, Some(Profile::Car));
+        assert_eq!(p.ferry, FerryMode::ExplicitOrClassified);
+        assert_eq!((p.ferry_speed, p.ferry_wait, p.destination_factor), (17.0, 600.0, 5.0));
+        assert_eq!((p.access, p.access_private, p.psv_taxi), (AccessMode::Strict, PrivateMode::Drop, true));
+        assert!(CustomProfile::parse("ferry = sometimes", "x").is_err());
+        assert!(CustomProfile::parse("destination_factor = 0.5", "x").is_err());
     }
 
     #[test]

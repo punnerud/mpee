@@ -16,6 +16,8 @@ target/
 **/*.pp
 **/*.ch
 **/*.bak
+# Unntak: den lille syntetiske fiksturen for ferjetestene skal sjekkes inn.
+!crates/dijeng/tests/fixtures/fjord.osm.pbf
 
 # Benchmark output / generated datasets
 **/instances/
@@ -41,3 +43,6 @@ venv/
 .bench-venv/
 *.so
 crates/brooom/target
+
+# Lokalt Python-miljø for røyktesten av mpee-py
+/.venv-py/

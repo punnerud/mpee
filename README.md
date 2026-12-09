@@ -893,7 +893,17 @@ Docs: [punnerud.github.io/mpee/#contact](https://punnerud.github.io/mpee/#contac
 ## License
 
 MIT — every crate: `brooom`, `dijeng` (Cargo name `dijeng`), `mpee-cli`,
-`mpee-py`, and `mpee-viz`. See each crate's `Cargo.toml` for details.
+`mpee-py`, `mpee-viz`, `mpee-wasm`, `mpee-planet` and `matcodec`. The full text
+is in [`LICENSE`](LICENSE).
+
+**Map data is not covered by the MIT license.** The caches MPEE builds
+(`.pp`, `.ch`, `.names`, `.addr`, `.ferry`, `.restrict`, …) are derived from
+OpenStreetMap and are therefore a *derivative database* under the
+[Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/).
+If you distribute a built cache, or serve it publicly, you must credit
+"© OpenStreetMap contributors" and offer the cache (or the means to rebuild it)
+under the ODbL. Routes and travel times computed from it are *produced works*
+and only need the attribution.
 
 ---
 

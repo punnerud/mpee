@@ -194,6 +194,59 @@ r.intersection("Prinsens gate", "Kongens gate", near=(63.43, 10.40), radius_km=5
 r.has_names()                                # → True if geocoding is available
 ```
 
+### Ferries, access rules and the 0.5.x API
+
+A custom `.profile` can turn on ferries and OSM access rules
+(see [`docs/profiles/taxi.profile`](../../docs/profiles/taxi.profile)); the
+builtin `car` profile and profiles without these settings behave exactly as before.
+
+```text
+ferry = explicit_or_classified  # off | explicit | explicit_or_classified | include_untagged
+ferry_speed = 17            # km/h when a ferry has no duration=*
+ferry_wait = 600            # s, fixed cost per crossing, used only to choose the route
+access = strict             # read access/vehicle/motor_vehicle/motorcar
+access_private = drop       # or: destination (allowed, with destination_factor)
+destination_factor = 5      # time factor on destination/delivery/customers roads
+psv_taxi = yes              # taxi=yes / psv=yes opens roads closed by motor_vehicle=no
+```
+
+Ferry modes: `explicit` takes `route=ferry` ways with `motor_vehicle`/`motorcar` =
+yes/permissive/designated. `explicit_or_classified` (0.5.1) also takes ways with no
+`motor_vehicle`/`motorcar` tag that carry a car-ferry hint: `ferry=<road class>`,
+`hgv=yes|designated`, `motorcycle=yes`, `charge:motor*`/`charge:car*` or
+`capacity:cars`/`capacity:motorcar`; an explicit `no` and plain untagged passenger routes stay out.
+`include_untagged` takes every ferry that is not tagged `no` (passenger boats too).
+A `duration` that implies less than 1 km/h (a short piece of a split ferry way that
+carries the whole crossing's duration) is ignored and `ferry_speed` is used instead.
+
+Such a build also writes `.ferry`, `.restrict` and `.meta` next to the cache;
+`Router` loads them automatically.
+
+```python
+r = mpee.Router("norway.osm.pbf.taxi.pp", "norway.osm.pbf.taxi.ch")
+leg = r.route(61.23, 7.10, 61.11, 7.20)
+leg["duration_s"]     # true time: driving + crossings (no wait cost, no access factor)
+leg["weight_s"]       # what the route choice minimised (includes ferry_wait etc.)
+leg["ferry_legs"]     # [{way_id, name, ref, from, to, drive_before_s, crossing_s, distance_m}]
+leg["drive_after_s"]  # driving after the last ferry
+leg["start_heading_deg"], leg["end_heading_deg"]  # 0.5.1: bearing (0 = north, clockwise) of the
+                      # first/last ~30 m; None when start and end snap to the same node
+
+r.route_alternatives(lat1, lon1, lat2, lon2, alts=2, max_stretch=0.25, max_share=0.6)
+                      # 0.5.1: best route + up to `alts` alternatives (CH via-node), best first,
+                      # same dicts as route(); stretch is on weight_s. May find fewer than asked.
+
+r.route_many([(lat1, lon1, lat2, lon2), ...])   # parallel, GIL released; None where no route
+r.table(sources, destinations)                  # sources × destinations (table(points) as before)
+r.suggest("karl jo", 5)                         # street-name type-ahead
+r.ferries(); r.has_ferries(); r.info()          # ferry list, map metadata (.meta)
+```
+
+`table()` returns the route-choice weight (like `weight_s`); use `route()` /
+`route_many()` when you need the true duration and the ferry legs.
+`solve()` also accepts top-level VROOM `shipments` (pickup before delivery in
+the same vehicle); stops then carry `type` and `shipment_index`.
+
 `Router.build("map.osm.pbf", profile="car")` builds a cache from Python too
 (`profile` is `car` | `bicycle` | `foot`). It **reuses an existing cache** and
 returns instantly (`{"cached": True}`) unless you pass `force=True`, and it

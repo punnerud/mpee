@@ -1,0 +1,344 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Syntetisk fjord for MPEE-testene (tests/ferry.rs). To veinett (nordsiden lat 61.060,
+     sørsiden lat 61.000) over en fjord, ferjer (én delt i to veier), en lang omkjøring,
+     adgangsregler, en øy med bare passasjerbåt og en øy med umerket bilferje (bilferjehint).
+     Endre her og kjør regen.sh for å lage fjord.osm.pbf på nytt. -->
+<osm version="0.6" generator="handskrevet">
+  <node id="1000" version="1" lat="61.0600" lon="7.0000"/>
+  <node id="1001" version="1" lat="61.0600" lon="7.0100"/>
+  <node id="1002" version="1" lat="61.0600" lon="7.0200"/>
+  <node id="1003" version="1" lat="61.0600" lon="7.0300"/>
+  <node id="1004" version="1" lat="61.0600" lon="7.0400"/>
+  <node id="1005" version="1" lat="61.0600" lon="7.0500"/>
+  <node id="1006" version="1" lat="61.0600" lon="7.0600"/>
+  <node id="1007" version="1" lat="61.0600" lon="7.0700"/>
+  <node id="1008" version="1" lat="61.0600" lon="7.0800"/>
+  <node id="1009" version="1" lat="61.0600" lon="7.0900"/>
+  <node id="1010" version="1" lat="61.0600" lon="7.1000"/>
+  <node id="1011" version="1" lat="61.0600" lon="7.1100"/>
+  <node id="1012" version="1" lat="61.0600" lon="7.1200"/>
+  <node id="1013" version="1" lat="61.0600" lon="7.1300"/>
+  <node id="1014" version="1" lat="61.0600" lon="7.1400"/>
+  <node id="1015" version="1" lat="61.0600" lon="7.1500"/>
+  <node id="1016" version="1" lat="61.0600" lon="7.1600"/>
+  <node id="1017" version="1" lat="61.0600" lon="7.1700"/>
+  <node id="1018" version="1" lat="61.0600" lon="7.1800"/>
+  <node id="1019" version="1" lat="61.0600" lon="7.1900"/>
+  <node id="1020" version="1" lat="61.0600" lon="7.2000"/>
+  <node id="1021" version="1" lat="61.0600" lon="7.2100"/>
+  <node id="1022" version="1" lat="61.0600" lon="7.2200"/>
+  <node id="1023" version="1" lat="61.0600" lon="7.2300"/>
+  <node id="1024" version="1" lat="61.0600" lon="7.2400"/>
+  <node id="1025" version="1" lat="61.0600" lon="7.2500"/>
+  <node id="1026" version="1" lat="61.0600" lon="7.2600"/>
+  <node id="1027" version="1" lat="61.0600" lon="7.2700"/>
+  <node id="1028" version="1" lat="61.0600" lon="7.2800"/>
+  <node id="1029" version="1" lat="61.0600" lon="7.2900"/>
+  <node id="1030" version="1" lat="61.0600" lon="7.3000"/>
+  <node id="2000" version="1" lat="61.0000" lon="7.0000"/>
+  <node id="2001" version="1" lat="61.0000" lon="7.0100"/>
+  <node id="2002" version="1" lat="61.0000" lon="7.0200"/>
+  <node id="2003" version="1" lat="61.0000" lon="7.0300"/>
+  <node id="2004" version="1" lat="61.0000" lon="7.0400"/>
+  <node id="2005" version="1" lat="61.0000" lon="7.0500"/>
+  <node id="2006" version="1" lat="61.0000" lon="7.0600"/>
+  <node id="2007" version="1" lat="61.0000" lon="7.0700"/>
+  <node id="2008" version="1" lat="61.0000" lon="7.0800"/>
+  <node id="2009" version="1" lat="61.0000" lon="7.0900"/>
+  <node id="2010" version="1" lat="61.0000" lon="7.1000"/>
+  <node id="2011" version="1" lat="61.0000" lon="7.1100"/>
+  <node id="2012" version="1" lat="61.0000" lon="7.1200"/>
+  <node id="2013" version="1" lat="61.0000" lon="7.1300"/>
+  <node id="2014" version="1" lat="61.0000" lon="7.1400"/>
+  <node id="2015" version="1" lat="61.0000" lon="7.1500"/>
+  <node id="2016" version="1" lat="61.0000" lon="7.1600"/>
+  <node id="2017" version="1" lat="61.0000" lon="7.1700"/>
+  <node id="2018" version="1" lat="61.0000" lon="7.1800"/>
+  <node id="2019" version="1" lat="61.0000" lon="7.1900"/>
+  <node id="2020" version="1" lat="61.0000" lon="7.2000"/>
+  <node id="2021" version="1" lat="61.0000" lon="7.2100"/>
+  <node id="2022" version="1" lat="61.0000" lon="7.2200"/>
+  <node id="2023" version="1" lat="61.0000" lon="7.2300"/>
+  <node id="2024" version="1" lat="61.0000" lon="7.2400"/>
+  <node id="2025" version="1" lat="61.0000" lon="7.2500"/>
+  <node id="2026" version="1" lat="61.0000" lon="7.2600"/>
+  <node id="2027" version="1" lat="61.0000" lon="7.2700"/>
+  <node id="2028" version="1" lat="61.0000" lon="7.2800"/>
+  <node id="2029" version="1" lat="61.0000" lon="7.2900"/>
+  <node id="2030" version="1" lat="61.0000" lon="7.3000"/>
+  <node id="3001" version="1" lat="61.0600" lon="6.7000"/>
+  <node id="3002" version="1" lat="61.0000" lon="6.7000"/>
+  <node id="4001" version="1" lat="61.0450" lon="7.1000"/>
+  <node id="4002" version="1" lat="61.0300" lon="7.1000"/>
+  <node id="4003" version="1" lat="61.0150" lon="7.1000"/>
+  <node id="4011" version="1" lat="61.0400" lon="7.2800"/>
+  <node id="4012" version="1" lat="61.0200" lon="7.2800"/>
+  <node id="4013" version="1" lat="61.0020" lon="7.2800"/>
+  <node id="4021" version="1" lat="61.0300" lon="7.0500"/>
+  <node id="4031" version="1" lat="61.0475" lon="7.2200"/>
+  <node id="4041" version="1" lat="61.0450" lon="7.1700"/>
+  <node id="4042" version="1" lat="61.0300" lon="7.1700"/>
+  <node id="4043" version="1" lat="61.0150" lon="7.1700"/>
+  <node id="5000" version="1" lat="61.0350" lon="7.2150"/>
+  <node id="5001" version="1" lat="61.0350" lon="7.2200"/>
+  <node id="5002" version="1" lat="61.0350" lon="7.2250"/>
+  <node id="6001" version="1" lat="61.0650" lon="7.1200"/>
+  <node id="6002" version="1" lat="61.0650" lon="7.1400"/>
+  <node id="6003" version="1" lat="61.0650" lon="7.1500"/>
+  <node id="6004" version="1" lat="61.0650" lon="7.1600"/>
+  <node id="6005" version="1" lat="61.0650" lon="7.1800"/>
+  <node id="7001" version="1" lat="60.9950" lon="7.1500"/>
+  <node id="7002" version="1" lat="60.9900" lon="7.1500"/>
+  <node id="8001" version="1" lat="60.9850" lon="7.2500"/>
+  <node id="8002" version="1" lat="60.9850" lon="7.2600"/>
+  <node id="8003" version="1" lat="60.9850" lon="7.2700"/>
+  <node id="4051" version="1" lat="61.0450" lon="7.3500"/>
+  <node id="5100" version="1" lat="61.0300" lon="7.4000"/>
+  <node id="5101" version="1" lat="61.0300" lon="7.4100"/>
+  <node id="5102" version="1" lat="61.0300" lon="7.4200"/>
+  <node id="5103" version="1" lat="61.0300" lon="7.4300"/>
+  <!-- Nordsiden: hovedveien, vest (80 km/t) -->
+  <way id="100" version="1">
+    <nd ref="1000"/>
+    <nd ref="1001"/>
+    <nd ref="1002"/>
+    <nd ref="1003"/>
+    <nd ref="1004"/>
+    <nd ref="1005"/>
+    <nd ref="1006"/>
+    <nd ref="1007"/>
+    <nd ref="1008"/>
+    <nd ref="1009"/>
+    <nd ref="1010"/>
+    <nd ref="1011"/>
+    <nd ref="1012"/>
+    <tag k="highway" v="primary"/>
+    <tag k="name" v="Nordvegen"/>
+    <tag k="maxspeed" v="80"/>
+  </way>
+  <!-- Nordsiden: gjennom bygda (40 km/t), 7.12-7.18 -->
+  <way id="101" version="1">
+    <nd ref="1012"/>
+    <nd ref="1013"/>
+    <nd ref="1014"/>
+    <nd ref="1015"/>
+    <nd ref="1016"/>
+    <nd ref="1017"/>
+    <nd ref="1018"/>
+    <tag k="highway" v="primary"/>
+    <tag k="name" v="Nordvegen"/>
+    <tag k="maxspeed" v="40"/>
+  </way>
+  <!-- Nordsiden: hovedveien, øst (80 km/t) -->
+  <way id="102" version="1">
+    <nd ref="1018"/>
+    <nd ref="1019"/>
+    <nd ref="1020"/>
+    <nd ref="1021"/>
+    <nd ref="1022"/>
+    <nd ref="1023"/>
+    <nd ref="1024"/>
+    <nd ref="1025"/>
+    <nd ref="1026"/>
+    <nd ref="1027"/>
+    <nd ref="1028"/>
+    <nd ref="1029"/>
+    <nd ref="1030"/>
+    <tag k="highway" v="primary"/>
+    <tag k="name" v="Nordvegen"/>
+    <tag k="maxspeed" v="80"/>
+  </way>
+  <!-- Sørsiden: hovedveien -->
+  <way id="200" version="1">
+    <nd ref="2000"/>
+    <nd ref="2001"/>
+    <nd ref="2002"/>
+    <nd ref="2003"/>
+    <nd ref="2004"/>
+    <nd ref="2005"/>
+    <nd ref="2006"/>
+    <nd ref="2007"/>
+    <nd ref="2008"/>
+    <nd ref="2009"/>
+    <nd ref="2010"/>
+    <nd ref="2011"/>
+    <nd ref="2012"/>
+    <nd ref="2013"/>
+    <nd ref="2014"/>
+    <nd ref="2015"/>
+    <nd ref="2016"/>
+    <nd ref="2017"/>
+    <nd ref="2018"/>
+    <nd ref="2019"/>
+    <nd ref="2020"/>
+    <nd ref="2021"/>
+    <nd ref="2022"/>
+    <nd ref="2023"/>
+    <nd ref="2024"/>
+    <nd ref="2025"/>
+    <nd ref="2026"/>
+    <nd ref="2027"/>
+    <nd ref="2028"/>
+    <nd ref="2029"/>
+    <nd ref="2030"/>
+    <tag k="highway" v="primary"/>
+    <tag k="name" v="Sørvegen"/>
+    <tag k="maxspeed" v="80"/>
+  </way>
+  <!-- Lang omkjøring rundt fjorden i vest -->
+  <way id="300" version="1">
+    <nd ref="1000"/>
+    <nd ref="3001"/>
+    <nd ref="3002"/>
+    <nd ref="2000"/>
+    <tag k="highway" v="secondary"/>
+    <tag k="name" v="Omkjøringsvegen"/>
+    <tag k="maxspeed" v="80"/>
+  </way>
+  <!-- Privat blindvei på sørsiden -->
+  <way id="400" version="1">
+    <nd ref="2015"/>
+    <nd ref="7001"/>
+    <nd ref="7002"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Privatvegen"/>
+    <tag k="access" v="private"/>
+  </way>
+  <!-- Bussvei: stengt for bil, åpen for taxi via psv=yes -->
+  <way id="500" version="1">
+    <nd ref="2025"/>
+    <nd ref="8001"/>
+    <tag k="highway" v="unclassified"/>
+    <tag k="name" v="Bussvegen"/>
+    <tag k="motor_vehicle" v="no"/>
+    <tag k="psv" v="yes"/>
+  </way>
+  <!-- Grend som bare nås via bussveien -->
+  <way id="501" version="1">
+    <nd ref="8001"/>
+    <nd ref="8002"/>
+    <nd ref="8003"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Bygdavegen"/>
+  </way>
+  <!-- Øy med bare passasjerbåt -->
+  <way id="600" version="1">
+    <nd ref="5000"/>
+    <nd ref="5001"/>
+    <nd ref="5002"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Holmevegen"/>
+  </way>
+  <!-- Øy i øst som bare nås med den umerkede bilferja F (9007) -->
+  <way id="601" version="1">
+    <nd ref="5100"/>
+    <nd ref="5101"/>
+    <nd ref="5102"/>
+    <tag k="highway" v="tertiary"/>
+    <tag k="name" v="Austøyvegen"/>
+  </way>
+  <!-- Rask snarvei forbi bygda, bare for ærend (access=destination) -->
+  <way id="700" version="1">
+    <nd ref="1012"/>
+    <nd ref="6001"/>
+    <nd ref="6002"/>
+    <nd ref="6003"/>
+    <nd ref="6004"/>
+    <nd ref="6005"/>
+    <nd ref="1018"/>
+    <tag k="highway" v="tertiary"/>
+    <tag k="name" v="Gardsvegen"/>
+    <tag k="maxspeed" v="80"/>
+    <tag k="access" v="destination"/>
+  </way>
+  <!-- Bilferje med duration=00:15 (begge ender på vei) -->
+  <way id="9001" version="1">
+    <nd ref="1010"/>
+    <nd ref="4001"/>
+    <nd ref="4002"/>
+    <nd ref="4003"/>
+    <nd ref="2010"/>
+    <tag k="route" v="ferry"/>
+    <tag k="motor_vehicle" v="yes"/>
+    <tag k="duration" v="00:15"/>
+    <tag k="name" v="Nordvik–Sørvik"/>
+    <tag k="ref" v="A1"/>
+  </way>
+  <!-- Bilferje uten duration; sørenden ligger 222 m fra veien (kobling) -->
+  <way id="9002" version="1">
+    <nd ref="1028"/>
+    <nd ref="4011"/>
+    <nd ref="4012"/>
+    <nd ref="4013"/>
+    <tag k="route" v="ferry"/>
+    <tag k="motor_vehicle" v="yes"/>
+    <tag k="name" v="Austferja"/>
+    <tag k="ref" v="B2"/>
+  </way>
+  <!-- Rask ferje som ikke tar bil (motor_vehicle=no) -->
+  <way id="9003" version="1">
+    <nd ref="1005"/>
+    <nd ref="4021"/>
+    <nd ref="2005"/>
+    <tag k="route" v="ferry"/>
+    <tag k="motor_vehicle" v="no"/>
+    <tag k="foot" v="yes"/>
+    <tag k="duration" v="00:05"/>
+    <tag k="name" v="Snøggbåten"/>
+  </way>
+  <!-- Passasjerbåt til øya, uten motor_vehicle-merke -->
+  <way id="9004" version="1">
+    <nd ref="1022"/>
+    <nd ref="4031"/>
+    <nd ref="5001"/>
+    <tag k="route" v="ferry"/>
+    <tag k="foot" v="yes"/>
+    <tag k="duration" v="00:10"/>
+    <tag k="name" v="Holmebåten"/>
+  </way>
+  <!-- Bilferje delt i to OSM-veier som møtes midt på fjorden (node 4042) -->
+  <way id="9005" version="1">
+    <nd ref="1017"/>
+    <nd ref="4041"/>
+    <nd ref="4042"/>
+    <tag k="route" v="ferry"/>
+    <tag k="motor_vehicle" v="yes"/>
+    <tag k="duration" v="00:10"/>
+    <tag k="name" v="Midtferja"/>
+    <tag k="ref" v="E5"/>
+  </way>
+  <way id="9006" version="1">
+    <nd ref="4042"/>
+    <nd ref="4043"/>
+    <nd ref="2017"/>
+    <tag k="route" v="ferry"/>
+    <tag k="motor_vehicle" v="yes"/>
+    <tag k="duration" v="00:10"/>
+    <tag k="name" v="Midtferja"/>
+    <tag k="ref" v="E5"/>
+  </way>
+  <!-- Umerket bilferje til Austøya: ingen motor_vehicle/motorcar, men ferry=secondary
+       og pris for bil (bilferjehint). Med ferry = explicit_or_classified. -->
+  <way id="9007" version="1">
+    <nd ref="1030"/>
+    <nd ref="4051"/>
+    <nd ref="5100"/>
+    <tag k="route" v="ferry"/>
+    <tag k="ferry" v="secondary"/>
+    <tag k="charge:motorcar" v="120 NOK"/>
+    <tag k="duration" v="00:08"/>
+    <tag k="name" v="Austøyferja"/>
+    <tag k="ref" v="F7"/>
+  </way>
+  <!-- Bit av Austøyferja ut fra kaia i øst (540 m, løs ende) med hele overfartens
+       duration (01:00): under 1 km/t, så MPEE bruker ferry_speed i stedet. -->
+  <way id="9008" version="1">
+    <nd ref="5102"/>
+    <nd ref="5103"/>
+    <tag k="route" v="ferry"/>
+    <tag k="ferry" v="secondary"/>
+    <tag k="duration" v="01:00"/>
+    <tag k="name" v="Austøyferja"/>
+    <tag k="ref" v="F7"/>
+  </way>
+</osm>

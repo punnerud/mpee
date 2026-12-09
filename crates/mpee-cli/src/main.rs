@@ -557,6 +557,12 @@ fn cmd_build(pbf: &Path, profile: &str, progress: bool, force: bool, keep_csr: b
     if !res.cached && res.addr_path.is_file() {
         eprintln!("  addr: {} (house numbers for `mpee geocode \"Street 42\"`/`reverse` — delete to save space)", res.addr_path.display());
     }
+    if res.ferry_path.is_file() {
+        eprintln!("  ferry: {} ({} ferries)", res.ferry_path.display(), res.ferries);
+    }
+    if res.restrict_path.is_file() {
+        eprintln!("  restrict: {}", res.restrict_path.display());
+    }
     Ok(())
 }
 
@@ -570,7 +576,10 @@ fn cmd_route(from: (f64, f64), to: (f64, f64), ch_path: &Path, pp_path: &Path) -
         .with_context(|| format!("load PP cache {}", pp_path.display()))?;
     let ch = dijeng::cache_ch::load_mmap(ch_path)
         .with_context(|| format!("load CH cache {}", ch_path.display()))?;
-    let svc = dijeng::routing::RoutingService::new(ch, pp.coords);
+    let mut svc = dijeng::routing::RoutingService::new(ch, pp.coords);
+    // Ferjer og adgangsfaktorer (`.ferry`/`.restrict`) når kartet har dem.
+    svc.attach_edge_sidecars(pp_path)
+        .with_context(|| format!("load ferry/restrict sidecars for {}", pp_path.display()))?;
 
     let resp = svc
         .route(from.0 as f32, from.1 as f32, to.0 as f32, to.1 as f32)
@@ -581,6 +590,12 @@ fn cmd_route(from: (f64, f64), to: (f64, f64), ch_path: &Path, pp_path: &Path) -
 
     println!("distance: {:.2} km", resp.distance_m / 1000.0);
     println!("duration: {:.1} min", resp.duration_s / 60.0);
+    for leg in &resp.ferry_legs {
+        println!(
+            "ferry:    {} {} ({:.1} min crossing after {:.1} min driving)",
+            leg.rref, leg.name, leg.crossing_s / 60.0, leg.drive_before_s / 60.0
+        );
+    }
     println!(
         "snap:     from {:.0} m, to {:.0} m  ({} geometry points)",
         snap_from, snap_to, resp.geometry.len()

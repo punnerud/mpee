@@ -150,6 +150,9 @@ def cmd_route(args) -> int:
     snap_to = _haversine_m(args.to, dst)
     print(f"distance: {leg['distance_km']:.2f} km")
     print(f"duration: {leg['duration_min']:.1f} min")
+    for f in leg.get("ferry_legs", []):
+        print(f"ferry:    {f['ref']} {f['name']} ({f['crossing_s'] / 60:.1f} min crossing "
+              f"after {f['drive_before_s'] / 60:.1f} min driving)")
     print(f"from (snapped): ({src[0]:.5f}, {src[1]:.5f})  [{snap_from:.0f} m from input]")
     print(f"to   (snapped): ({dst[0]:.5f}, {dst[1]:.5f})  [{snap_to:.0f} m from input]")
     if snap_from > 500 or snap_to > 500:

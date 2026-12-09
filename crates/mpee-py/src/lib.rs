@@ -21,7 +21,7 @@
 //!       time.sleep(1)
 
 use pyo3::prelude::*;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::types::{PyDict, PyList};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -256,6 +256,55 @@ struct Router {
     routing: dijeng::routing::RoutingService,
     // Keep the mmap-backed PP cache alive for the Router's lifetime.
     _pp: dijeng::cache_pp::PpFull,
+    pp_path: String,
+    ch_path: Option<String>,
+    /// `.meta` for kartet, når den finnes (bygd med 0.5.0 eller nyere).
+    meta: Option<dijeng::edge_info::Meta>,
+}
+
+/// Python-dict for et rutesvar (felles for `route` og `route_many`).
+fn route_dict<'py>(
+    py: Python<'py>,
+    resp: dijeng::routing::RouteResponse,
+    geometry: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("distance_m", resp.distance_m)?;
+    d.set_item("distance_km", resp.distance_m / 1000.0)?;
+    d.set_item("duration_s", resp.duration_s)?;
+    d.set_item("duration_min", resp.duration_s / 60.0)?;
+    d.set_item("weight_s", resp.weight_s)?;
+    d.set_item("drive_after_s", resp.drive_after_s)?;
+    d.set_item("source_snapped", (resp.source_snapped.0, resp.source_snapped.1))?;
+    d.set_item("destination_snapped", (resp.destination_snapped.0, resp.destination_snapped.1))?;
+    // Kjøreretning ut fra start og inn mot mål (grader fra nord), også uten geometry.
+    d.set_item("start_heading_deg", resp.start_heading_deg)?;
+    d.set_item("end_heading_deg", resp.end_heading_deg)?;
+    let legs = PyList::empty_bound(py);
+    for l in resp.ferry_legs {
+        let ld = PyDict::new_bound(py);
+        ld.set_item("way_id", l.way_id)?;
+        ld.set_item("name", l.name)?;
+        ld.set_item("ref", l.rref)?;
+        ld.set_item("from", latlon_dict(py, l.from)?)?;
+        ld.set_item("to", latlon_dict(py, l.to)?)?;
+        ld.set_item("drive_before_s", l.drive_before_s)?;
+        ld.set_item("crossing_s", l.crossing_s)?;
+        ld.set_item("distance_m", l.distance_m)?;
+        legs.append(ld)?;
+    }
+    d.set_item("ferry_legs", legs)?;
+    if geometry {
+        d.set_item("geometry", resp.geometry)?;
+    }
+    Ok(d)
+}
+
+fn latlon_dict<'py>(py: Python<'py>, p: (f32, f32)) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("lat", p.0)?;
+    d.set_item("lon", p.1)?;
+    Ok(d)
 }
 
 /// Wrap a Python callable as a brooom custom constraint. The callable is invoked
@@ -407,7 +456,20 @@ impl Router {
                 Err(e) => eprintln!("[mpee] ignoring address sidecar {addr_path}: {e}"),
             }
         }
-        Ok(Self { routing, _pp: pp })
+        // Ferjer og adgangsfaktorer (`.ferry`/`.restrict`). En ødelagt fil gir
+        // feil i stedet for stille gale kjøretider.
+        let pp_p = std::path::Path::new(pp_path);
+        routing
+            .attach_edge_sidecars(pp_p)
+            .map_err(|e| PyRuntimeError::new_err(format!("load ferry/restrict sidecars for {pp_path}: {e}")))?;
+        let meta = dijeng::edge_info::load_meta(&dijeng::edge_info::sidecar_path(pp_p, "meta"));
+        Ok(Self {
+            routing,
+            _pp: pp,
+            pp_path: pp_path.to_string(),
+            ch_path: ch_path.map(|s| s.to_string()),
+            meta,
+        })
     }
 
     /// Build a `.pp` + `.ch` cache from an OSM `.pbf` extract. This is the
@@ -493,6 +555,10 @@ impl Router {
         d.set_item("ch_path", res.ch_path.to_string_lossy().to_string())?;
         d.set_item("names_path", res.names_path.to_string_lossy().to_string())?;
         d.set_item("addr_path", res.addr_path.to_string_lossy().to_string())?;
+        d.set_item("ferry_path", res.ferry_path.to_string_lossy().to_string())?;
+        d.set_item("restrict_path", res.restrict_path.to_string_lossy().to_string())?;
+        d.set_item("meta_path", res.meta_path.to_string_lossy().to_string())?;
+        d.set_item("ferries", res.ferries)?;
         d.set_item("nodes", res.nodes)?;
         d.set_item("edges", res.edges)?;
         d.set_item("build_secs", res.build_secs)?;
@@ -503,24 +569,135 @@ impl Router {
     /// Driving route between two (lat, lon) points. Returns a dict with
     /// `distance_m` / `distance_km`, `duration_s` / `duration_min`, the
     /// snapped endpoints, and (if `geometry=True`) the [[lat, lon], …] path.
+    ///
+    /// Nytt i 0.5.0: `ferry_legs` (liste med `way_id`, `name`, `ref`, `from`,
+    /// `to`, `drive_before_s`, `crossing_s`, `distance_m`), `drive_after_s` og
+    /// `weight_s`. På et kart med ferjer/adgangsregler er `duration_s` sann tid
+    /// (kjøring + overfart, uten ventekostnad og adgangsfaktor), mens `weight_s`
+    /// er vekten rutevalget brukte. Uten slike regler er de like. GIL slippes.
     #[pyo3(signature = (from_lat, from_lon, to_lat, to_lon, geometry = false))]
     fn route<'py>(
         &self, py: Python<'py>,
         from_lat: f32, from_lon: f32, to_lat: f32, to_lon: f32, geometry: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.require_routing()?;
-        let resp = self.routing.route(from_lat, from_lon, to_lat, to_lon)
+        let resp = py
+            .allow_threads(|| self.routing.route(from_lat, from_lon, to_lat, to_lon))
             .ok_or_else(|| PyRuntimeError::new_err("no route found between the snapped points"))?;
+        route_dict(py, resp, geometry)
+    }
+
+    /// Mange ruter i ett kall: `pairs` er en liste med
+    /// `(from_lat, from_lon, to_lat, to_lon)`. Gir en liste i samme rekkefølge med
+    /// samme dict som `route()`, eller `None` der det ikke finnes noen rute.
+    /// Rutene regnes parallelt uten GIL.
+    #[pyo3(signature = (pairs, geometry = false))]
+    fn route_many<'py>(
+        &self, py: Python<'py>, pairs: Vec<(f32, f32, f32, f32)>, geometry: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        use rayon::prelude::*;
+        self.require_routing()?;
+        let results: Vec<Option<dijeng::routing::RouteResponse>> = py.allow_threads(|| {
+            pairs
+                .par_iter()
+                .map(|&(a, b, c, d)| self.routing.route(a, b, c, d))
+                .collect()
+        });
+        let out = PyList::empty_bound(py);
+        for r in results {
+            match r {
+                Some(resp) => out.append(route_dict(py, resp, geometry)?)?,
+                None => out.append(py.None())?,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Beste rute pluss opptil `alts` alternativer (via-node-metoden i CH), beste
+    /// først, med samme dict som `route()`. Et alternativ er høyst `max_stretch`
+    /// dyrere enn den beste i *vekt* (`weight_s`, med ferjeventing) og deler høyst
+    /// `max_share` av kantene med ruter som allerede er valgt. Gir en tom liste
+    /// når det ikke finnes noen rute. Nyttig som reserve når en ferje er stengt:
+    /// velg det første alternativet uten den ferja (øk `max_stretch` for lange
+    /// omveier; søket blir da større). Nytt i 0.5.1. GIL slippes.
+    #[pyo3(signature = (from_lat, from_lon, to_lat, to_lon, alts = 2, max_stretch = 0.25, max_share = 0.6, geometry = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn route_alternatives<'py>(
+        &self, py: Python<'py>,
+        from_lat: f32, from_lon: f32, to_lat: f32, to_lon: f32,
+        alts: usize, max_stretch: f32, max_share: f32, geometry: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        self.require_routing()?;
+        if !(max_stretch >= 0.0 && (0.0..=1.0).contains(&max_share)) {
+            return Err(PyValueError::new_err("max_stretch må være >= 0 og max_share mellom 0 og 1"));
+        }
+        let routes = py.allow_threads(|| {
+            self.routing.route_alternatives(from_lat, from_lon, to_lat, to_lon, alts, max_stretch, max_share)
+        });
+        let out = PyList::empty_bound(py);
+        for resp in routes.unwrap_or_default() {
+            out.append(route_dict(py, resp, geometry)?)?;
+        }
+        Ok(out)
+    }
+
+    /// Gatenavnforslag mens man skriver (opptil `limit`). Tom uten `.names`.
+    #[pyo3(signature = (q, limit = 10))]
+    fn suggest(&self, q: &str, limit: usize) -> Vec<String> {
+        self.routing.suggest(q, limit)
+    }
+
+    /// Ferjene i kartet: liste med `way_id`, `name`, `ref`, `from`/`to`
+    /// (`{lat, lon}` for endene), `crossing_s`, `distance_m` og `oneway`.
+    /// Tom for kart uten ferjer.
+    fn ferries<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty_bound(py);
+        for f in self.routing.ferries() {
+            let d = PyDict::new_bound(py);
+            d.set_item("way_id", f.way_id)?;
+            d.set_item("name", &f.name)?;
+            d.set_item("ref", &f.rref)?;
+            d.set_item("from", latlon_dict(py, self.routing.coords[f.nodes[0] as usize])?)?;
+            d.set_item("to", latlon_dict(py, self.routing.coords[*f.nodes.last().unwrap() as usize])?)?;
+            d.set_item("crossing_s", f.crossing_s)?;
+            d.set_item("distance_m", f.length_m)?;
+            d.set_item("oneway", f.oneway)?;
+            out.append(d)?;
+        }
+        Ok(out)
+    }
+
+    /// Om kartet har ferjer (`.ferry`-sidefil med minst én ferje).
+    fn has_ferries(&self) -> bool {
+        self.routing.has_ferries()
+    }
+
+    /// Opplysninger om kartet: stier, antall noder, hvilke sidefiler som er
+    /// lastet, og innholdet i `.meta` (`schema`, `profile`, `pbf_size`,
+    /// `pbf_mtime`, `mpee_version`, `build_date`) når den finnes.
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new_bound(py);
-        d.set_item("distance_m", resp.distance_m)?;
-        d.set_item("distance_km", resp.distance_m / 1000.0)?;
-        d.set_item("duration_s", resp.duration_s)?;
-        d.set_item("duration_min", resp.duration_s / 60.0)?;
-        d.set_item("source_snapped", (resp.source_snapped.0, resp.source_snapped.1))?;
-        d.set_item("destination_snapped", (resp.destination_snapped.0, resp.destination_snapped.1))?;
-        if geometry {
-            let geo: Vec<(f32, f32)> = resp.geometry;
-            d.set_item("geometry", geo)?;
+        d.set_item("version", env!("CARGO_PKG_VERSION"))?;
+        d.set_item("pp_path", &self.pp_path)?;
+        d.set_item("ch_path", self.ch_path.as_deref())?;
+        d.set_item("nodes", self.routing.node_count())?;
+        d.set_item("has_routing", self.routing.has_routing())?;
+        d.set_item("has_names", self.routing.has_names())?;
+        d.set_item("has_addresses", self.routing.has_addresses())?;
+        d.set_item("has_ferries", self.routing.has_ferries())?;
+        d.set_item("ferries", self.routing.ferries().len())?;
+        match &self.meta {
+            Some(m) => {
+                let md = PyDict::new_bound(py);
+                md.set_item("schema", m.schema)?;
+                md.set_item("profile", &m.profile)?;
+                md.set_item("pbf_size", m.pbf_size)?;
+                md.set_item("pbf_mtime", m.pbf_mtime)?;
+                md.set_item("mpee_version", &m.mpee_version)?;
+                md.set_item("build_date", &m.build_date)?;
+                d.set_item("meta", md)?;
+            }
+            None => d.set_item("meta", py.None())?,
         }
         Ok(d)
     }
@@ -686,22 +863,47 @@ impl Router {
         Ok(d)
     }
 
-    /// Full duration+distance table among `points` (list of (lat, lon)).
-    /// Returns {"n", "durations_s": flat n×n, "distances_m": flat n×n}.
-    #[pyo3(signature = (points, matrix_budget_mb = 500))]
+    /// Duration+distance table. `table(points)` gives the full n×n table among
+    /// `points` as before: `{"n", "durations_s": flat n×n, "distances_m": flat n×n}`.
+    /// With `destinations` it is `sources × destinations` (row-major), and the
+    /// dict also has `n_sources`/`n_destinations`. GIL slippes mens tabellen regnes.
+    ///
+    /// Merk: tabellen gir vekten rutevalget bruker (som `weight_s` i `route()`),
+    /// altså med ferjeventing og adgangsfaktor på kart med slike regler.
+    /// Bruk `route()`/`route_many()` for sann tid og ferjeben.
+    #[pyo3(signature = (sources = None, destinations = None, matrix_budget_mb = 500, points = None))]
     fn table<'py>(
         &self,
         py: Python<'py>,
-        points: Vec<(f32, f32)>,
+        sources: Option<Vec<(f32, f32)>>,
+        destinations: Option<Bound<'py, PyAny>>,
         matrix_budget_mb: u64,
+        points: Option<Vec<(f32, f32)>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.require_routing()?;
-        let budget = dijeng::budget::resolve_matrix_budget_mb(matrix_budget_mb);
-        let (durs, dists, _, _) =
-            self.routing
-                .matrix_with_distance_budgeted_full(&points, &points, budget);
+        // `points=` er det gamle navnet; `table(points, 300)` (budsjett som andre
+        // posisjonsargument) virker også som før.
+        let srcs = sources.or(points).ok_or_else(|| PyRuntimeError::new_err("table() needs sources"))?;
+        let (dsts, budget_mb) = match destinations {
+            None => (None, matrix_budget_mb),
+            Some(obj) if obj.is_none() => (None, matrix_budget_mb),
+            Some(obj) => match obj.extract::<u64>() {
+                Ok(b) => (None, b),
+                Err(_) => (Some(obj.extract::<Vec<(f32, f32)>>()?), matrix_budget_mb),
+            },
+        };
+        let budget = dijeng::budget::resolve_matrix_budget_mb(budget_mb);
+        let same = dsts.is_none();
+        let dst_ref: &[(f32, f32)] = dsts.as_deref().unwrap_or(&srcs);
+        let (durs, dists, _, _) = py.allow_threads(|| {
+            self.routing.matrix_with_distance_budgeted_full(&srcs, dst_ref, budget)
+        });
         let d = PyDict::new_bound(py);
-        d.set_item("n", points.len())?;
+        if same {
+            d.set_item("n", srcs.len())?;
+        }
+        d.set_item("n_sources", srcs.len())?;
+        d.set_item("n_destinations", dst_ref.len())?;
         d.set_item("durations_s", durs)?;
         d.set_item("distances_m", dists)?;
         Ok(d)
@@ -922,13 +1124,16 @@ impl Router {
     /// (multi-dim; a pickup-only job is a backhaul), `skills`, `time_windows`,
     /// `service`, `setup`, `priority`, `release` (earliest service, s), `prize`
     /// (finite ⇒ optional/prize-collecting), and `group` (visit exactly one).
+    /// Top-level `shipments` (`{pickup, delivery, amount, skills, priority}`, de
+    /// to halvdelene som jobber med `location`) rutes også: hentingen kommer alltid
+    /// før leveringen i samme bil. Stoppene får `type` (`job`/`pickup`/`delivery`)
+    /// og `shipment_index`; uplasserte sendinger står i `unassigned_shipments`.
     ///
     /// Keyword args: `constraints=[...]` (DSL strings and/or Python callables),
     /// `max_vehicles`, `fairness_weight` + `fairness_metric` ("duration"/"load"),
     /// `use_gpu`, `time_limit_s`, `objective` (`"scalar"` | `"lexicographic"` | a
     /// list of level names) and `dimensions` (list of dicts in the JSON
-    /// `options.dimensions` schema). (Top-level `shipments` are not yet routed by
-    /// this binding — model each half as a job, or use the Rust API.)
+    /// `options.dimensions` schema).
     ///
     /// Locations carry `[lon, lat]` coords and
     /// are snapped + turned into a routing matrix here. Returns a dict with
@@ -960,18 +1165,6 @@ impl Router {
         } else {
             Some(brooom::DimensionGuard::install(dims))
         };
-
-        // The Python binding routes only `jobs` (it snaps/indexes jobs + vehicle
-        // depots, and the result builder surfaces job stops). Top-level VROOM
-        // `shipments` are supported by the Rust core but not yet wired through
-        // this binding — error loudly rather than silently dropping them.
-        if !problem.shipments.is_empty() {
-            return Err(PyRuntimeError::new_err(
-                "shipments (paired pickup→delivery) aren't yet routed by the Python solve(); \
-                 model each half as a job for now, or use the brooom Rust API which supports \
-                 shipments natively",
-            ));
-        }
 
         let fairness_metric = match fairness_metric {
             "load" => brooom::FairnessMetric::Load,
@@ -1011,9 +1204,9 @@ impl Router {
         // Snap every vehicle start/end + job coord, build the matrix, and
         // rewrite the problem's Locations to matrix indices (off the GIL).
         let budget = dijeng::budget::resolve_matrix_budget_mb(matrix_budget_mb);
-        let (sol, ji, vs, ve, snapped, n, dur_i, dist_i, solve_s) =
+        let (sol, ji, si, vs, ve, snapped, n, dur_i, dist_i, solve_s) =
             py.allow_threads(|| -> Result<_, String> {
-                let (coords, vs, ve, ji) = collect_coords(&problem).map_err(|e| e.to_string())?;
+                let (coords, vs, ve, ji, si) = collect_coords(&problem).map_err(|e| e.to_string())?;
                 let n = coords.len();
                 let (dur_i, dist_i, snapped, _) = self.routing.matrix_with_distance_budgeted_mapped(
                     &coords,
@@ -1027,7 +1220,7 @@ impl Router {
                     durations: dur_i.clone(),
                     distances: Some(dist_i.clone()),
                 };
-                rebind_to_indices(&mut problem, &vs, &ve, &ji);
+                rebind_to_indices(&mut problem, &vs, &ve, &ji, &si);
                 let cfg = brooom::solver::SolverConfig {
                     multi_start: 4,
                     granular_k: Some(40),
@@ -1060,7 +1253,7 @@ impl Router {
                 }
                 let t = std::time::Instant::now();
                 let sol = brooom::solver::solve_with_matrix(&problem, &matrix, &cfg);
-                Ok((sol, ji, vs, ve, snapped, n, dur_i, dist_i, t.elapsed().as_secs_f64()))
+                Ok((sol, ji, si, vs, ve, snapped, n, dur_i, dist_i, t.elapsed().as_secs_f64()))
             }).map_err(PyRuntimeError::new_err)?;
 
         // Assemble the Python result, keyed by the caller's job ids.
@@ -1077,8 +1270,14 @@ impl Router {
             let (mut td, mut tt) = (0i64, 0i64);
             let mut prev = start_mi;
             for (order, step) in r.steps.iter().enumerate() {
-                let jidx = match step { brooom::solution::TaskRef::Job(j) => *j, _ => continue };
-                let mi = ji[jidx];
+                use brooom::solution::TaskRef;
+                // (matriseindeks, id, type, sendingsindeks)
+                let (mi, id, kind, ship) = match step {
+                    TaskRef::Job(j) => (ji[*j], problem.jobs[*j].id, "job", None),
+                    TaskRef::Pickup(k) => (si[*k].0, problem.shipments[*k].pickup.id, "pickup", Some(*k)),
+                    TaskRef::Delivery(k) => (si[*k].1, problem.shipments[*k].delivery.id, "delivery", Some(*k)),
+                    TaskRef::Reload => continue,
+                };
                 if let Some(p) = prev {
                     td += dist_i[p * n + mi] as i64;
                     tt += dur_i[p * n + mi] as i64;
@@ -1087,7 +1286,11 @@ impl Router {
                 let (la, lo) = snapped[mi];
                 let sd = PyDict::new_bound(py);
                 sd.set_item("order", order)?;
-                sd.set_item("job_id", problem.jobs[jidx].id)?;
+                sd.set_item("job_id", id)?;
+                sd.set_item("type", kind)?;
+                if let Some(k) = ship {
+                    sd.set_item("shipment_index", k)?;
+                }
                 sd.set_item("lat", la)?;
                 sd.set_item("lon", lo)?;
                 stops_list.append(sd)?;
@@ -1109,6 +1312,13 @@ impl Router {
         let unassigned: Vec<u64> = sol.unassigned.iter().filter_map(|t| match t {
             brooom::solution::TaskRef::Job(j) => Some(problem.jobs[*j].id), _ => None,
         }).collect();
+        // En uplassert sending kan stå med både henting og levering; vis den én gang.
+        let mut unassigned_ships: Vec<usize> = sol.unassigned.iter().filter_map(|t| match t {
+            brooom::solution::TaskRef::Pickup(k) | brooom::solution::TaskRef::Delivery(k) => Some(*k),
+            _ => None,
+        }).collect();
+        unassigned_ships.sort_unstable();
+        unassigned_ships.dedup();
         // Categorise each unassigned job by *why* it couldn't be placed.
         let unassigned_detail = PyList::empty_bound(py);
         for t in &sol.unassigned {
@@ -1122,6 +1332,20 @@ impl Router {
                 unassigned_detail.append(sd)?;
             }
         }
+        let unassigned_shipments = PyList::empty_bound(py);
+        for &k in &unassigned_ships {
+            let sh = &problem.shipments[k];
+            // Grunnen fra den halvdelen som er verst stilt (uoppnåelig før kapasitet).
+            let rp = unassigned_reason(&sh.pickup, si[k].0, n, &dist_i, &problem.vehicles, &vs, &ve);
+            let rd = unassigned_reason(&sh.delivery, si[k].1, n, &dist_i, &problem.vehicles, &vs, &ve);
+            let reason = if rp == "unreachable" || rd == "unreachable" { "unreachable" } else { rp };
+            let sd = PyDict::new_bound(py);
+            sd.set_item("shipment_index", k)?;
+            sd.set_item("pickup_id", sh.pickup.id)?;
+            sd.set_item("delivery_id", sh.delivery.id)?;
+            sd.set_item("reason", reason)?;
+            unassigned_shipments.append(sd)?;
+        }
 
         let out = PyDict::new_bound(py);
         let vehicles_used = routes_list.len();
@@ -1134,6 +1358,7 @@ impl Router {
         out.set_item("total_duration_min", grand_t as f64 / 60.0)?;
         out.set_item("unassigned", unassigned)?;
         out.set_item("unassigned_detail", unassigned_detail)?;
+        out.set_item("unassigned_shipments", unassigned_shipments)?;
         out.set_item("solve_s", solve_s)?;
         Ok(out)
     }
@@ -1318,7 +1543,7 @@ fn solve_in_process(args: &SolverArgs, state: &Arc<RwLock<AppState>>) -> anyhow:
     let ch = dijeng::cache_ch::load_mmap(&args.ch)
         .with_context(|| format!("load CH cache {}", args.ch))?;
 
-    let (coords, vehicle_starts, vehicle_ends, job_indices) = collect_coords(&problem)?;
+    let (coords, vehicle_starts, vehicle_ends, job_indices, _) = collect_coords(&problem)?;
     let n_points = coords.len();
     set_phase(state, "snap", &format!("{} coords ready", n_points), 0.15);
 
@@ -1375,7 +1600,7 @@ fn solve_in_process(args: &SolverArgs, state: &Arc<RwLock<AppState>>) -> anyhow:
         .filter_map(|(j, &idx)| if drop_set.contains(&j) { None } else { Some(coords[idx]) }).collect();
     problem.jobs = problem.jobs.into_iter().enumerate()
         .filter_map(|(j, job)| if drop_set.contains(&j) { None } else { Some(job) }).collect();
-    rebind_to_indices(&mut problem, &vehicle_starts, &vehicle_ends, &kept_job_indices);
+    rebind_to_indices(&mut problem, &vehicle_starts, &vehicle_ends, &kept_job_indices, &[]);
 
     let chunk_ms: u64 = match args.n_jobs {
         0..=200 => 800,
@@ -1923,9 +2148,15 @@ fn build_sweep_warm_start(
     Solution { routes, unassigned: Vec::new(), summary: Summary::default() }
 }
 
+/// Matriseindeksene til hver sendings (henting, levering).
+type ShipIdx = Vec<(usize, usize)>;
+
+/// Samle koordinatene som skal i matrisen: kjøretøyenes start/slutt, jobbene og
+/// så sendingenes henting og levering. Gir indeksene for hver av dem.
+#[allow(clippy::type_complexity)]
 fn collect_coords(
     problem: &brooom::Problem,
-) -> anyhow::Result<(Vec<(f32, f32)>, Vec<Option<usize>>, Vec<Option<usize>>, Vec<usize>)> {
+) -> anyhow::Result<(Vec<(f32, f32)>, Vec<Option<usize>>, Vec<Option<usize>>, Vec<usize>, ShipIdx)> {
     let mut coords: Vec<(f32, f32)> = Vec::new();
     let push = |coords: &mut Vec<(f32, f32)>, lonlat: [f64; 2]| -> usize {
         let idx = coords.len();
@@ -1944,14 +2175,29 @@ fn collect_coords(
         let c = j.location.coord.ok_or_else(|| anyhow::anyhow!("job {} missing coord", j.id))?;
         ji.push(push(&mut coords, c));
     }
-    Ok((coords, vs, ve, ji))
+    let mut si = Vec::with_capacity(problem.shipments.len());
+    for (k, sh) in problem.shipments.iter().enumerate() {
+        let p = sh.pickup.location.coord
+            .ok_or_else(|| anyhow::anyhow!("shipment {k} pickup {} missing coord", sh.pickup.id))?;
+        let d = sh.delivery.location.coord
+            .ok_or_else(|| anyhow::anyhow!("shipment {k} delivery {} missing coord", sh.delivery.id))?;
+        si.push((push(&mut coords, p), push(&mut coords, d)));
+    }
+    Ok((coords, vs, ve, ji, si))
 }
 
 fn rebind_to_indices(
     problem: &mut brooom::Problem,
     vs: &[Option<usize>], ve: &[Option<usize>],
     kept_job_indices: &[usize],
+    shipment_indices: &[(usize, usize)],
 ) {
+    for (sh, &(p, d)) in problem.shipments.iter_mut().zip(shipment_indices) {
+        sh.pickup.location.coord = None;
+        sh.pickup.location.index = Some(p);
+        sh.delivery.location.coord = None;
+        sh.delivery.location.index = Some(d);
+    }
     for (v, vh) in problem.vehicles.iter_mut().enumerate() {
         if let (Some(start), Some(idx)) = (vh.start.as_mut(), vs[v]) {
             start.coord = None; start.index = Some(idx);

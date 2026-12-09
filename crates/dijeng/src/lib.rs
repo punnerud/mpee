@@ -21,6 +21,7 @@ pub mod ch;
 #[cfg(feature = "native")]
 pub mod delta_step;
 pub mod dijeng;
+pub mod edge_info;
 #[cfg(feature = "native")]
 pub mod duan;
 #[cfg(feature = "native")]

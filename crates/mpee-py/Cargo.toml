@@ -1,6 +1,6 @@
 [package]
 name = "mpee-py"
-version = "0.4.5"
+version = "0.5.1"
 edition = "2021"
 description = "PyO3 bindings that expose the mpee in-process VRP solver to Python. Build with `maturin develop --release`."
 license = "MIT"
@@ -20,6 +20,8 @@ crate-type = ["cdylib"]
 # solver thread populated.
 brooom     = { path = "../brooom", default-features = false, features = ["parallel", "gpu", "pyspell-python"] }  # no ONNX/OSRM/clap — keep rayon + wgpu + the constraint DSL
 dijeng = { path = "../dijeng" }
+# route_many regner rutene parallelt (samme rayon som dijeng/brooom allerede bruker).
+rayon = "1"
 
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py38"] }
 

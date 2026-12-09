@@ -25,6 +25,14 @@ pub struct BuildResult {
     pub names_path: PathBuf,
     /// House-number address sidecar for offline address geocoding.
     pub addr_path: PathBuf,
+    /// Ferjer og noder uten snapping (finnes bare når profilen har ferjer).
+    pub ferry_path: PathBuf,
+    /// Kanter med adgangsfaktor (finnes bare når profilen har adgangsregler).
+    pub restrict_path: PathBuf,
+    /// Metadata om bygget (skjemaversjon, profil, pbf, versjon, dato).
+    pub meta_path: PathBuf,
+    /// Antall ferjer i kartet (0 når kartet ble gjenbrukt uten `.ferry`).
+    pub ferries: usize,
     pub nodes: usize,
     pub edges: usize,
     /// Wall time of the CH-contraction step, in seconds (0.0 when reused).
@@ -123,25 +131,44 @@ pub fn build_cache_dem(
     let ch_path = PathBuf::from(format!("{base}.ch"));
     let names_path = PathBuf::from(format!("{base}.names"));
     let addr_path = PathBuf::from(format!("{base}.addr"));
+    let ferry_path = PathBuf::from(format!("{base}.ferry"));
+    let restrict_path = PathBuf::from(format!("{base}.restrict"));
+    let meta_path = PathBuf::from(format!("{base}.meta"));
+
+    // Et gammelt kart gjenbrukes bare når `.meta` har riktig skjemaversjon og
+    // profil. Kart uten `.meta` (bygd før 0.5.0) gjenbrukes som før, unntatt
+    // for profiler med ferjer/adgangsregler, som trenger sidefilene.
+    let meta_ok = match crate::edge_info::load_meta(&meta_path) {
+        Some(m) => m.schema == crate::edge_info::SCHEMA_VERSION && m.profile == profile.name(),
+        None => !profile.has_edge_rules(),
+    };
 
     // Reuse an existing cache unless asked to rebuild — repeated library calls
     // (e.g. from an agent) then return instantly instead of re-contracting.
-    if !force && pp_path.is_file() && ch_path.is_file() {
+    if !force && meta_ok && pp_path.is_file() && ch_path.is_file() {
         let nodes = cache_pp::load_mmap(&pp_path)
             .map(|p| p.coords.as_slice().len())
             .unwrap_or(0);
+        let ferries = crate::edge_info::load_ferry(&ferry_path, nodes).map(|(f, _)| f.len()).unwrap_or(0);
         return Ok(BuildResult {
             csr_path,
             pp_path,
             ch_path,
             names_path,
             addr_path,
+            ferry_path,
+            restrict_path,
+            meta_path,
+            ferries,
             nodes,
             edges: 0,
             build_secs: 0.0,
             cached: true,
         });
     }
+
+    // Et nytt bygg er ikke gyldig før `.meta` er skrevet på slutten.
+    let _ = std::fs::remove_file(&meta_path);
 
     // Suppress the engine's progress chatter when not wanted.
     let _silencer = StdoutSilencer::new(!progress);
@@ -158,6 +185,7 @@ pub fn build_cache_dem(
         name_pool,
         street_nodes,
         addresses,
+        mut edge_info,
     } = osm::load_osm_routing_par(pbf, profile.clone()).map_err(|e| format!("osm load: {e}"))?;
     if keep_csr {
         if let Err(e) = cache::save(&csr_path, &graph, &coords, edge_dist.as_slice()) {
@@ -290,6 +318,28 @@ pub fn build_cache_dem(
         }
     }
 
+    // Ferje- og adgangssidefiler i `.pp`-nummereringen. Profiler uten slike
+    // regler får ingen filer, og gamle filer med samme navn fjernes.
+    edge_info.renumber(pre.new_id.as_slice());
+    let n_ferries = edge_info.ferries.len();
+    if edge_info.ferries.is_empty() && edge_info.no_snap.is_empty() {
+        let _ = std::fs::remove_file(&ferry_path);
+    } else {
+        crate::edge_info::save_ferry(&ferry_path, &edge_info).map_err(|e| format!("ferry save: {e}"))?;
+    }
+    if edge_info.restrict.is_empty() {
+        let _ = std::fs::remove_file(&restrict_path);
+    } else {
+        crate::edge_info::save_restrict(&restrict_path, &edge_info.restrict)
+            .map_err(|e| format!("restrict save: {e}"))?;
+    }
+    if progress && !edge_info.is_empty() {
+        println!(
+            "[build] edge sidecars: {n_ferries} ferries, {} restricted edges",
+            edge_info.restrict.len()
+        );
+    }
+
     // House-number address sidecar (independent of the routing graph — its own
     // coords + grid, so no node permutation applies). Deletable like .names.
     match crate::addresses::save(&addr_path, &addresses) {
@@ -304,12 +354,20 @@ pub fn build_cache_dem(
         let _ = std::fs::remove_file(&csr_path);
     }
 
+    // `.meta` skrives sist, så et avbrutt bygg aldri ser gyldig ut.
+    crate::edge_info::save_meta(&meta_path, &crate::edge_info::meta_for(pbf, profile.name()))
+        .map_err(|e| format!("meta save: {e}"))?;
+
     Ok(BuildResult {
         csr_path,
         pp_path,
         ch_path,
         names_path,
         addr_path,
+        ferry_path,
+        restrict_path,
+        meta_path,
+        ferries: n_ferries,
         nodes: pre.graph.n,
         edges: pre.graph.m(),
         build_secs,

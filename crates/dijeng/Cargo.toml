@@ -2,6 +2,7 @@
 name = "dijeng"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 # Native deps are optional and behind the default `native` feature, so the
 # query + geocoding subset of the engine compiles to wasm32 with

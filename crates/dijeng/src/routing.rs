@@ -93,6 +93,39 @@ pub struct RoutingService {
     /// Optional plain road adjacency (the `.pp` forward CSR, same node order as
     /// `coords`/`names`). Used by `street_segments` to draw a whole street.
     road_graph: Option<crate::graph::CsrGraph>,
+    /// Ferjer og adgangsfaktorer fra `.ferry`/`.restrict` (se [`Self::set_edge_info`]).
+    edges: EdgeRules,
+}
+
+/// Oppslagstabeller bygd fra [`crate::edge_info::EdgeInfo`].
+#[derive(Default)]
+struct EdgeRules {
+    ferries: Vec<crate::edge_info::FerryWay>,
+    /// Rettet kant → (ferjeindeks, segmentindeks).
+    ferry_edge: std::collections::HashMap<(u32, u32), (u32, u32)>,
+    /// Rettet kant → adgangsfaktor.
+    restrict: std::collections::HashMap<(u32, u32), f32>,
+    /// Noder som bare ligger på ferjer. Et ferjeben fortsetter gjennom dem når
+    /// ferja er delt i flere OSM-veier.
+    ferry_only: std::collections::HashSet<u32>,
+    /// Satt når sidefiler er lagt til; da regnes sann tid langs ruten.
+    active: bool,
+}
+
+/// Ett ferjeben i en rute.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FerryLeg {
+    pub way_id: i64,
+    pub name: String,
+    pub rref: String,
+    /// Kaien ferja går fra og kaien den kommer til (lat, lon).
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    /// Kjøretid siden forrige ferje (eller starten), sekunder.
+    pub drive_before_s: f32,
+    /// Sann overfartstid, uten ventekostnad.
+    pub crossing_s: f32,
+    pub distance_m: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +143,53 @@ pub struct RouteResponse {
     /// The route's road nodes (CSR ids), parallel to `geometry`. Feed to
     /// [`RoutingService::annotate_path`] for per-segment annotations.
     pub path_csr: Vec<u32>,
+    /// Ferjeben i rekkefølge (tom uten `.ferry`-sidefil eller uten ferje på ruten).
+    pub ferry_legs: Vec<FerryLeg>,
+    /// Kjøretid etter siste ferje (hele kjøretiden når ruten ikke har ferje).
+    pub drive_after_s: f32,
+    /// Vekten rutevalget brukte: `duration_s` pluss ferjeventing og
+    /// adgangsfaktor. Lik `duration_s` for kart uten slike regler.
+    pub weight_s: f32,
+    /// Kjøreretning ut fra start og inn mot mål, i grader fra nord med klokka
+    /// (0–360), målt over de første/siste ca. [`HEADING_M`] meterne av ruten.
+    /// `None` når ruten er kortere enn noen få meter (start og mål i samme node).
+    pub start_heading_deg: Option<f32>,
+    pub end_heading_deg: Option<f32>,
+}
+
+/// Hvor langt inn i ruten kjøreretningen ved start og mål måles (meter).
+pub const HEADING_M: f32 = 30.0;
+
+/// Kurs (grader fra nord med klokka) fra `a` til `b`.
+fn bearing_deg(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (la1, la2) = ((a.0 as f64).to_radians(), (b.0 as f64).to_radians());
+    let dlon = (b.1 as f64 - a.1 as f64).to_radians();
+    let y = dlon.sin() * la2.cos();
+    let x = la1.cos() * la2.sin() - la1.sin() * la2.cos() * dlon.cos();
+    (y.atan2(x).to_degrees().rem_euclid(360.0)) as f32
+}
+
+/// Første punkt i `pts` og det første punktet som ligger minst `HEADING_M`
+/// langs ruten derfra (eller det siste). `None` når alt ligger innen 1 m.
+fn heading_span<'a>(mut pts: impl Iterator<Item = &'a (f32, f32)>) -> Option<((f32, f32), (f32, f32))> {
+    let p0 = *pts.next()?;
+    let (mut prev, mut acc) = (p0, 0.0f32);
+    for &p in pts {
+        acc += haversine_m(prev.0, prev.1, p.0, p.1);
+        prev = p;
+        if acc >= HEADING_M {
+            break;
+        }
+    }
+    (acc >= 1.0).then_some((p0, prev))
+}
+
+/// `(start_heading_deg, end_heading_deg)` for en rutegeometri.
+pub fn route_headings(geometry: &[(f32, f32)]) -> (Option<f32>, Option<f32>) {
+    let start = heading_span(geometry.iter()).map(|(a, b)| bearing_deg(a, b));
+    // Inn mot målet: kursen fra punktet ca. 30 m før målet til målet.
+    let end = heading_span(geometry.iter().rev()).map(|(goal, before)| bearing_deg(before, goal));
+    (start, end)
 }
 
 /// Per-segment route annotations (OSRM `annotations=true` parity). All four
@@ -185,6 +265,166 @@ impl RoutingService {
             names: None,
             addresses: None,
             road_graph: None,
+            edges: EdgeRules::default(),
+        }
+    }
+
+    /// Legg til ferjer og adgangsfaktorer (`.ferry`/`.restrict`, se
+    /// [`crate::edge_info`]). Etterpå gir `route` sann tid (`duration_s`) og
+    /// ferjeben, og noder som bare ligger på ferjer, fjernes fra snappingen.
+    pub fn set_edge_info(&mut self, info: crate::edge_info::EdgeInfo) {
+        let mut rules = EdgeRules { active: true, ..Default::default() };
+        for (fi, f) in info.ferries.iter().enumerate() {
+            for (si, w) in f.nodes.windows(2).enumerate() {
+                rules.ferry_edge.insert((w[0], w[1]), (fi as u32, si as u32));
+                if !f.oneway {
+                    rules.ferry_edge.insert((w[1], w[0]), (fi as u32, si as u32));
+                }
+            }
+        }
+        rules.restrict = info.restrict.iter().map(|&(a, b, f)| ((a, b), f)).collect();
+        rules.ferry_only = info.no_snap.iter().copied().collect();
+        rules.ferries = info.ferries;
+        if !info.no_snap.is_empty() {
+            let skip: std::collections::HashSet<u32> = info.no_snap.iter().copied().collect();
+            let n = self.coords.len();
+            let (ids, pts): (Vec<u32>, Vec<(f32, f32)>) = if self.snap_ids.is_empty() {
+                (0..n as u32).filter(|i| !skip.contains(i)).map(|i| (i, self.coords[i as usize])).unzip()
+            } else {
+                self.snap_ids
+                    .iter()
+                    .zip(&self.snap_coords)
+                    .filter(|(i, _)| !skip.contains(i))
+                    .map(|(&i, &c)| (i, c))
+                    .unzip()
+            };
+            let cell_size_deg = if n > 5_000_000 { 0.01 } else { 0.005 };
+            self.snap_grid = LatLonGrid::from_coords(&pts, cell_size_deg);
+            self.snap_ids = ids;
+            self.snap_coords = pts;
+        }
+        self.edges = rules;
+    }
+
+    /// Les `.ferry`/`.restrict` ved siden av `pp_path` og legg dem til.
+    /// `Ok(false)` når kartet ikke har slike sidefiler (vanlig bilkart).
+    pub fn attach_edge_sidecars(&mut self, pp_path: &std::path::Path) -> std::io::Result<bool> {
+        match crate::edge_info::load_for_pp(pp_path, self.coords.len())? {
+            Some(info) => {
+                self.set_edge_info(info);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Ferjene i kartet (tom uten `.ferry`-sidefil).
+    pub fn ferries(&self) -> &[crate::edge_info::FerryWay] {
+        &self.edges.ferries
+    }
+
+    /// Om kartet har ferjer.
+    pub fn has_ferries(&self) -> bool {
+        !self.edges.ferries.is_empty()
+    }
+
+    /// Vekten til den originale kanten `a → b` (minste parallelle kant), om den finnes.
+    fn edge_weight(&self, a: u32, b: u32) -> Option<f32> {
+        let h = self.ch.as_ref()?;
+        let ai = h.perm[a as usize] as usize;
+        let bi = h.perm[b as usize];
+        let s = h.graph_fwd.head[ai] as usize;
+        let e = h.graph_fwd.head[ai + 1] as usize;
+        let mut best: Option<f32> = None;
+        for k in s..e {
+            if h.graph_fwd.edge_to[k] == bi && h.via_fwd[k] == u32::MAX {
+                let w = h.graph_fwd.edge_w[k];
+                if best.map_or(true, |b| w < b) {
+                    best = Some(w);
+                }
+            }
+        }
+        best
+    }
+
+    /// Sann tid for kanten `a → b`: overfartstid på ferjer, vekt / faktor på
+    /// adgangsbegrensede veier, ellers vekten. `None` hvis kanten mangler.
+    fn true_edge_s(&self, a: u32, b: u32) -> Option<f32> {
+        if let Some(&(fi, si)) = self.edges.ferry_edge.get(&(a, b)) {
+            return Some(self.edges.ferries[fi as usize].seg_s[si as usize]);
+        }
+        let w = self.edge_weight(a, b)?;
+        Some(match self.edges.restrict.get(&(a, b)) {
+            Some(&f) if f > 0.0 => w / f,
+            _ => w,
+        })
+    }
+
+    /// Bygg et `RouteResponse` fra en CH-sti. Uten sidefiler er `duration_s`
+    /// CH-vekten som før; med sidefiler gås stien gjennom kant for kant.
+    fn finish_route(&self, weight_s: f32, path_csr: Vec<u32>, src_csr: u32, dst_csr: u32) -> RouteResponse {
+        let geometry: Vec<(f32, f32)> = path_csr.iter().map(|&csr| self.coords[csr as usize]).collect();
+        let mut distance_m = 0.0_f32;
+        for w in geometry.windows(2) {
+            distance_m += haversine_m(w[0].0, w[0].1, w[1].0, w[1].1);
+        }
+        let mut ferry_legs: Vec<FerryLeg> = Vec::new();
+        let (mut duration_s, mut drive_after_s) = (weight_s, weight_s);
+        if self.edges.active {
+            let (mut drive, mut total) = (0.0f32, 0.0f32);
+            // Indeks for ferja vi er ute på nå (sammenhengende segmenter).
+            let mut open: Option<u32> = None;
+            for w in path_csr.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let (pa, pb) = (self.coords[a as usize], self.coords[b as usize]);
+                let seg_m = haversine_m(pa.0, pa.1, pb.0, pb.1);
+                if let Some(&(fi, si)) = self.edges.ferry_edge.get(&(a, b)) {
+                    let f = &self.edges.ferries[fi as usize];
+                    let s = f.seg_s[si as usize];
+                    // Nytt ben ved ny ferje, men ikke i et skjøtepunkt ute på fjorden.
+                    let joined = open.is_some() && self.edges.ferry_only.contains(&a);
+                    if open != Some(fi) && !joined {
+                        ferry_legs.push(FerryLeg {
+                            way_id: f.way_id,
+                            name: f.name.clone(),
+                            rref: f.rref.clone(),
+                            from: self.coords[a as usize],
+                            to: self.coords[b as usize],
+                            drive_before_s: drive,
+                            crossing_s: 0.0,
+                            distance_m: 0.0,
+                        });
+                        drive = 0.0;
+                    }
+                    open = Some(fi);
+                    let leg = ferry_legs.last_mut().unwrap();
+                    leg.crossing_s += s;
+                    leg.distance_m += seg_m;
+                    leg.to = self.coords[b as usize];
+                    total += s;
+                } else {
+                    open = None;
+                    let s = self.true_edge_s(a, b).unwrap_or(seg_m / 13.9);
+                    drive += s;
+                    total += s;
+                }
+            }
+            duration_s = total;
+            drive_after_s = drive;
+        }
+        let (start_heading_deg, end_heading_deg) = route_headings(&geometry);
+        RouteResponse {
+            start_heading_deg,
+            end_heading_deg,
+            distance_m,
+            duration_s,
+            geometry,
+            source_snapped: self.coords[src_csr as usize],
+            destination_snapped: self.coords[dst_csr as usize],
+            path_csr,
+            ferry_legs,
+            drive_after_s,
+            weight_s,
         }
     }
 
@@ -207,6 +447,7 @@ impl RoutingService {
             names: None,
             addresses: None,
             road_graph: None,
+            edges: EdgeRules::default(),
         }
     }
 
@@ -806,31 +1047,13 @@ impl RoutingService {
         let dst_csr = self.nearest_node(dst_lat, dst_lon);
         let src_int = ch.perm[src_csr as usize];
         let dst_int = ch.perm[dst_csr as usize];
-        // CH weight is duration (seconds). Path is in CH-internal IDs.
-        let (duration_s, path_internal) = ch::query_with_path(ch, src_int, dst_int)?;
+        // CH-vekten er sekunder (med ferjeventing/adgangsfaktor når profilen har det).
+        let (weight_s, path_internal) = ch::query_with_path(ch, src_int, dst_int)?;
         let path_csr: Vec<u32> = path_internal
             .iter()
             .map(|&iid| self.inv_perm[iid as usize])
             .collect();
-        let geometry: Vec<(f32, f32)> =
-            path_csr.iter().map(|&csr| self.coords[csr as usize]).collect();
-        // Sum haversine over consecutive points to get the actual road distance.
-        let mut distance_m = 0.0_f32;
-        for w in geometry.windows(2) {
-            let (la, lo) = w[0];
-            let (lb, lob) = w[1];
-            distance_m += haversine_m(la, lo, lb, lob);
-        }
-        let source_snapped = self.coords[src_csr as usize];
-        let destination_snapped = self.coords[dst_csr as usize];
-        Some(RouteResponse {
-            distance_m,
-            duration_s,
-            geometry,
-            source_snapped,
-            destination_snapped,
-            path_csr,
-        })
+        Some(self.finish_route(weight_s, path_csr, src_csr, dst_csr))
     }
 
     /// Per-segment annotations for an already-computed route geometry-in-CSR
@@ -840,7 +1063,6 @@ impl RoutingService {
     /// whose edge is missing (shouldn't happen on an unpacked path) get the
     /// haversine at nominal speed.
     pub fn annotate_path(&self, path_csr: &[u32]) -> RouteAnnotations {
-        let ch = self.ch.as_ref();
         let n_seg = path_csr.len().saturating_sub(1);
         let mut durations = Vec::with_capacity(n_seg);
         let mut distances = Vec::with_capacity(n_seg);
@@ -851,26 +1073,11 @@ impl RoutingService {
             let (la, lo) = self.coords[a as usize];
             let (lb, lob) = self.coords[b as usize];
             let dist = haversine_m(la, lo, lb, lob);
-            // Original-edge duration: scan a's UPWARD+DOWNWARD original arcs in
-            // the CH graph for the minimum-weight edge a→b. Unpacked paths
-            // step along original edges, so this lookup virtually always hits.
-            let dur = ch
-                .and_then(|h| {
-                    let ai = h.perm[a as usize] as usize;
-                    let bi = h.perm[b as usize];
-                    let s = h.graph_fwd.head[ai] as usize;
-                    let e = h.graph_fwd.head[ai + 1] as usize;
-                    let mut best: Option<f32> = None;
-                    for k in s..e {
-                        if h.graph_fwd.edge_to[k] == bi && h.via_fwd[k] == u32::MAX {
-                            let w = h.graph_fwd.edge_w[k];
-                            if best.map_or(true, |b| w < b) {
-                                best = Some(w);
-                            }
-                        }
-                    }
-                    best
-                })
+            // Original-edge duration: scan a's original arcs in the CH graph for
+            // the minimum-weight edge a→b. Unpacked paths step along original
+            // edges, so this lookup virtually always hits. Med sidefiler er dette
+            // sann tid (overfartstid på ferjer, uten adgangsfaktor).
+            let dur = if self.edges.active { self.true_edge_s(a, b) } else { self.edge_weight(a, b) }
                 .unwrap_or(dist / 13.9);
             durations.push(dur);
             distances.push(dist);
@@ -913,30 +1120,15 @@ impl RoutingService {
         if routes.is_empty() {
             return None;
         }
-        let source_snapped = self.coords[src_csr as usize];
-        let destination_snapped = self.coords[dst_csr as usize];
         Some(
             routes
                 .into_iter()
-                .map(|(duration_s, path_internal)| {
+                .map(|(weight_s, path_internal)| {
                     let path_csr: Vec<u32> = path_internal
                         .iter()
                         .map(|&iid| self.inv_perm[iid as usize])
                         .collect();
-                    let geometry: Vec<(f32, f32)> =
-                        path_csr.iter().map(|&csr| self.coords[csr as usize]).collect();
-                    let mut distance_m = 0.0_f32;
-                    for w in geometry.windows(2) {
-                        distance_m += haversine_m(w[0].0, w[0].1, w[1].0, w[1].1);
-                    }
-                    RouteResponse {
-                        distance_m,
-                        duration_s,
-                        geometry,
-                        source_snapped,
-                        destination_snapped,
-                        path_csr,
-                    }
+                    self.finish_route(weight_s, path_csr, src_csr, dst_csr)
                 })
                 .collect(),
         )
@@ -983,5 +1175,33 @@ mod tests {
         assert_eq!(split_house_number("Main St"), ("Main St", None));
         assert_eq!(split_house_number("Bjørndal"), ("Bjørndal", None));
         assert_eq!(split_house_number("  Foo bar 7 "), ("Foo bar", Some("7")));
+    }
+
+    #[test]
+    fn headings_use_the_first_and_last_30_m() {
+        use super::route_headings;
+        let near = |a: Option<f32>, b: f32| (a.unwrap() - b).abs() < 0.5;
+        // Nord 100 m, så øst 100 m: ut mot nord, inn mot øst.
+        let d = 100.0 / 111_195.0;
+        let lon = d / (61.0f32).to_radians().cos();
+        let g = [(61.0, 7.0), (61.0 + d, 7.0), (61.0 + d, 7.0 + lon)];
+        let (s, e) = route_headings(&g);
+        assert!(near(s, 0.0) || near(s, 360.0), "{s:?}");
+        assert!(near(e, 90.0), "{e:?}");
+        // Mange korte biter: målt over ca. 30 m, ikke bare første bit.
+        let step = 5.0 / 111_195.0;
+        let mut zig = vec![(61.0f32, 7.0f32)];
+        for i in 1..=10 {
+            zig.push((61.0 + step * i as f32, 7.0 + if i == 1 { step * 2.0 } else { 0.0 }));
+        }
+        let (s, e) = route_headings(&zig);
+        assert!(s.unwrap() < 20.0 && near(e, 0.0), "{s:?} {e:?}");
+        // Sørvest og inn mot vest.
+        let (s, e) = route_headings(&[(61.0, 7.0), (61.0 - d, 7.0 - lon), (61.0 - d, 7.0 - 2.0 * lon)]);
+        assert!((s.unwrap() - 225.0).abs() < 1.0 && near(e, 270.0), "{s:?} {e:?}");
+        // Ett punkt eller samme punkt: ingen retning.
+        assert_eq!(route_headings(&[(61.0, 7.0)]), (None, None));
+        assert_eq!(route_headings(&[(61.0, 7.0), (61.0, 7.0)]), (None, None));
+        assert_eq!(route_headings(&[]), (None, None));
     }
 }
