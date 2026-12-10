@@ -1,0 +1,106 @@
+"""Røyktest av ventesteder i Python-pakken mot det syntetiske tettstedet (dijeng/tests/fixtures/tettsted.osm).
+
+Kjør etter `maturin develop --release` (eller med et installert hjul):
+
+    python tests/smoke_spots.py
+
+Bygger kartet med docs/profiles/taxi.profile i en midlertidig mappe og sjekker wait_spot, wait_spots, spots_near,
+has_spots, info, build_spots og at et kart uten `.spots` fortsatt virker. Ingen nettverk.
+"""
+import pathlib
+import shutil
+import socket
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+PBF = ROOT / 'crates/dijeng/tests/fixtures/tettsted.osm.pbf'
+PROFILE = ROOT / 'docs/profiles/taxi.profile'
+RING = (60.0018, 10.0056)        # øst på ringen i enden av Radarveien
+MAIN = (60.00002, 10.0075)       # Hovedveien (tertiary)
+TUNNEL = (60.0000, 10.0175)      # motortrafikkvei i tunnel
+DEAD_END = (59.9988, 10.002)     # Blindveien, snuplass i enden
+
+
+def _no_network(*args, **kwargs):
+    raise ConnectionRefusedError('Nettverk er stengt i testen.')
+
+
+socket.socket.connect = _no_network
+import mpee  # noqa: E402
+
+
+class Spots(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = pathlib.Path(tempfile.mkdtemp(prefix='mpee-spots-'))
+        shutil.copy(PBF, cls.tmp / 'tettsted.osm.pbf')
+        cls.built = mpee.Router.build(str(cls.tmp / 'tettsted.osm.pbf'), profile=str(PROFILE), progress=False, force=True)
+        cls.r = mpee.Router(cls.built['pp_path'], cls.built['ch_path'])
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_build_and_info(self):
+        self.assertTrue(pathlib.Path(self.built['spots_path']).is_file())
+        self.assertTrue(self.r.has_spots())
+        info = self.r.info()
+        self.assertEqual(info['version'], '0.5.2')
+        self.assertTrue(info['has_spots'])
+        self.assertGreaterEqual(info['spots'], 5)
+
+    def test_ring_is_good_place_to_wait(self):
+        w = self.r.wait_spot(*RING)
+        self.assertEqual((w['highway'], w['name'], w['ring'], w['is_through_road'], w['stop_ok']),
+                         ('residential', 'Radarveien', True, False, True))
+        self.assertLess(w['loop_s'], 40)
+        self.assertLess(w['snap_m'], 5)
+        self.assertEqual(w['spot']['kind'], 'loop_road')
+        self.assertTrue(w['has_spots'])
+
+    def test_through_road_tunnel_and_turning_circle(self):
+        main, tunnel, dead = self.r.wait_spots([MAIN, TUNNEL, DEAD_END], max_loop_s=60)
+        self.assertEqual(main['highway'], 'tertiary')
+        self.assertTrue(main['is_through_road'])
+        self.assertIsNone(main['loop_s'])
+        self.assertEqual(tunnel['highway'], 'trunk')
+        self.assertTrue(tunnel['tunnel'])
+        self.assertFalse(tunnel['stop_ok'])
+        self.assertLess(dead['loop_s'], 30)
+        self.assertEqual(dead['spot']['kind'], 'turning_circle')
+        with self.assertRaises(ValueError):
+            self.r.wait_spot(*MAIN, max_loop_s=-1)
+
+    def test_spots_near(self):
+        found = self.r.spots_near(60.0, 10.005, 300)
+        kinds = {s['kind'] for s in found}
+        self.assertTrue({'taxi', 'parking', 'bus_bay', 'loop_road'} <= kinds, kinds)
+        self.assertEqual([s['distance_m'] for s in found], sorted(s['distance_m'] for s in found))
+        taxi = self.r.spots_near(60.0, 10.005, 300, kinds=['taxi'])
+        self.assertEqual([(t['name'], t['capacity'], t['osm_type'], t['access']) for t in taxi], [('Taxi Sentrum', 4, 'node', 'public')])
+        with self.assertRaises(ValueError):
+            self.r.spots_near(60.0, 10.005, 300, kinds=['nope'])
+
+    def test_rebuild_sidecar_and_old_map(self):
+        spots = pathlib.Path(self.built['spots_path'])
+        before = spots.read_bytes()
+        res = mpee.Router.build_spots(str(self.tmp / 'tettsted.osm.pbf'), self.built['pp_path'], profile=str(PROFILE))
+        self.assertEqual(spots.read_bytes(), before)
+        self.assertEqual(res['per_kind']['taxi'], 1)
+        self.assertEqual(res['edges'], res['edges_tagged'])
+        spots.rename(spots.with_suffix('.bak'))
+        try:
+            old = mpee.Router(self.built['pp_path'], self.built['ch_path'])
+            self.assertFalse(old.has_spots())
+            self.assertEqual(old.spots_near(60.0, 10.005, 300), [])
+            w = old.wait_spot(*RING)
+            self.assertIsNone(w['highway'])
+            self.assertFalse(w['has_spots'])
+            self.assertLess(w['loop_s'], 40)
+        finally:
+            spots.with_suffix('.bak').rename(spots)
+
+
+if __name__ == '__main__':
+    unittest.main()

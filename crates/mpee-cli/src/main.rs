@@ -563,6 +563,9 @@ fn cmd_build(pbf: &Path, profile: &str, progress: bool, force: bool, keep_csr: b
     if res.restrict_path.is_file() {
         eprintln!("  restrict: {}", res.restrict_path.display());
     }
+    if res.spots_path.is_file() {
+        eprintln!("  spots: {} (road class per edge + taxi/parking/turning places for wait_spot)", res.spots_path.display());
+    }
     Ok(())
 }
 

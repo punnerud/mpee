@@ -219,7 +219,7 @@ yes/permissive/designated. `explicit_or_classified` (0.5.1) also takes ways with
 A `duration` that implies less than 1 km/h (a short piece of a split ferry way that
 carries the whole crossing's duration) is ignored and `ferry_speed` is used instead.
 
-Such a build also writes `.ferry`, `.restrict` and `.meta` next to the cache;
+Such a build also writes `.ferry`, `.restrict`, `.spots` and `.meta` next to the cache;
 `Router` loads them automatically.
 
 ```python
@@ -239,7 +239,30 @@ r.route_alternatives(lat1, lon1, lat2, lon2, alts=2, max_stretch=0.25, max_share
 r.route_many([(lat1, lon1, lat2, lon2), ...])   # parallel, GIL released; None where no route
 r.table(sources, destinations)                  # sources × destinations (table(points) as before)
 r.suggest("karl jo", 5)                         # street-name type-ahead
-r.ferries(); r.has_ferries(); r.info()          # ferry list, map metadata (.meta)
+r.ferries(); r.has_ferries(); r.info()          # ferry list, map metadata (.meta), has_spots
+```
+
+### Waiting spots for taxis (0.5.2)
+
+Every build now also writes `<map>.spots`: the OSM road class and flags (tunnel, bridge,
+closed way, roundabout, parking aisle, driveway, oneway, street parking) for every edge,
+plus tagged places — `amenity=taxi`, `highway=turning_circle|turning_loop|mini_roundabout`,
+public `amenity=parking` (not private, underground or multi-storey), `parking_entrance`,
+bus stops with `bus_bay`, lay-bys, and `loop_road` (a closed residential/service way at
+most 400 m around, e.g. a turning loop around an island of houses; one point per ~30 m).
+For a map built before 0.5.2, `Router.build_spots(pbf, pp_path, profile)` writes the
+sidecar without a rebuild (two fast PBF passes: ~10 s and ~1.9 GB for Norway). Without it
+everything works as before; `wait_spot` then reports `highway=None`.
+
+```python
+w = r.wait_spot(59.8787, 10.8053, max_loop_s=180)
+w["highway"], w["name"], w["speed_kmh"], w["oneway"], w["is_through_road"], w["stop_ok"]
+w["loop_s"], w["loop_m"]   # shortest drive out of the spot and back without a U-turn on the spot
+                           # (U-turns only at tagged turning circles); None above max_loop_s
+w["ring"], w["turning"], w["street_parking"], w["spot"]   # nearest tagged place within 50 m
+r.wait_spots([(lat, lon), ...])                 # parallel, GIL released (~0.3 ms for 10 points)
+r.spots_near(lat, lon, radius_m=150, kinds=["taxi", "loop_road"])   # nearest first
+mpee.Router.build_spots("norway.osm.pbf", "norway.osm.pbf.taxi.pp", profile="taxi.profile")
 ```
 
 `table()` returns the route-choice weight (like `weight_s`); use `route()` /

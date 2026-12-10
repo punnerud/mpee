@@ -1,0 +1,166 @@
+//! Integrasjonstest for ventesteder (`.spots` og `spots::wait_spot`) på det syntetiske
+//! tettstedet i `tests/fixtures/tettsted.osm` (bygd til `.pbf` med `regen.sh`).
+//!
+//! Kartet: Hovedveien (tertiary, 50) langs lat 60.000 og Ringveien (primary, 60) langs
+//! 60.004, koblet i vest og øst (et kvartal på ca. 2 km rundt). Radarveien går nord fra
+//! Hovedveien og ender i en lukket ring (snusløyfe), Blindveien går sør og ender i en
+//! snuplass, Stikkveien går sør uten snuplass. Tunnelen er motortrafikkvei østover.
+//! Steder: taxiholdeplass, offentlig parkering (område), privat parkering og parkering under
+//! bakken (skal ikke med), busstopp med busslomme og et vanlig busstopp (skal ikke med).
+
+use dijeng::osm_profile::ProfileSpec;
+use dijeng::routing::RoutingService;
+use dijeng::spots::{self, class, flag, kind, Spots, WaitSpot};
+use std::path::{Path, PathBuf};
+
+fn manifest() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+struct Town {
+    svc: RoutingService,
+    pp: dijeng::cache_pp::PpFull,
+    spots: Option<Spots>,
+    res: dijeng::build::BuildResult,
+    dir: PathBuf,
+}
+
+impl Drop for Town {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn spec() -> ProfileSpec {
+    ProfileSpec::from_arg(manifest().join("../../docs/profiles/taxi.profile").to_str().unwrap()).unwrap()
+}
+
+fn town(tag: &str) -> Town {
+    // progress = true: StdoutSilencer bytter fd 1 for hele prosessen og er ikke trygg når testene bygger samtidig.
+    let dir = std::env::temp_dir().join(format!("mpee-spots-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(manifest().join("tests/fixtures/tettsted.osm.pbf"), dir.join("tettsted.osm.pbf")).unwrap();
+    let res = dijeng::build::build_cache(&dir.join("tettsted.osm.pbf"), spec(), true, true, false).unwrap();
+    let pp = dijeng::cache_pp::load_mmap(&res.pp_path).unwrap();
+    let ch = dijeng::cache_ch::load_mmap(&res.ch_path).unwrap();
+    let mut svc = RoutingService::new(ch, dijeng::buffer::Buffer::from(pp.coords.as_slice().to_vec()));
+    svc.attach_edge_sidecars(&res.pp_path).unwrap();
+    if let Ok(nt) = dijeng::names::NameTable::load_mmap(&res.names_path, pp.coords.len()) {
+        svc.set_names(nt);
+    }
+    let spots = Spots::load_for_pp(&res.pp_path, pp.graph.n, pp.graph.m()).unwrap();
+    Town { svc, pp, spots, res, dir }
+}
+
+fn ask(t: &Town, lat: f32, lon: f32, max_loop_s: f32) -> WaitSpot {
+    spots::wait_spot(&t.svc, &t.pp.graph, Some(&t.pp.reverse), t.pp.edge_dist.as_slice(), t.spots.as_ref(), lat, lon, max_loop_s)
+        .expect("veistykke")
+}
+
+#[test]
+fn build_writes_spots_with_classes_and_places() {
+    let t = town("build");
+    assert!(t.res.spots_path.is_file());
+    let s = t.spots.as_ref().expect(".spots");
+    // Alle kanter er vanlige veier (ingen ferjer), så alle får klasse.
+    assert!(s.class.iter().all(|&c| c != class::UNKNOWN), "{:?}", s.class.as_slice());
+    let kinds: Vec<(u8, i64)> = s.spots.iter().filter(|x| x.kind != kind::LOOP_ROAD).map(|x| (x.kind, x.osm_id)).collect();
+    // Taxi 700, snuplass 502, parkering 800 (område), busslomme 830. Ikke privat (810),
+    // under bakken (820) eller busstopp uten lomme (831).
+    let mut want = vec![(kind::TAXI, 700), (kind::TURNING_CIRCLE, 502), (kind::PARKING, 800), (kind::BUS_BAY, 830)];
+    want.sort();
+    let mut got = kinds.clone();
+    got.sort();
+    assert_eq!(got, want);
+    let p = s.spots.iter().find(|x| x.osm_id == 800).unwrap();
+    assert!(p.osm_way && p.capacity == 20 && p.name == "P Sentrum");
+    assert!((p.lat - 59.9994).abs() < 1e-4 && (p.lon - 10.0065).abs() < 1e-4, "midtpunkt {p:?}");
+    let taxi = s.spots.iter().find(|x| x.kind == kind::TAXI).unwrap();
+    assert_eq!((taxi.name.as_str(), taxi.capacity, taxi.node), ("Taxi Sentrum", 4, u32::MAX));
+    // Snuplassen ligger på veinoden i enden av Blindveien.
+    let tc = s.spots.iter().find(|x| x.kind == kind::TURNING_CIRCLE).unwrap();
+    assert_eq!(t.svc.coords[tc.node as usize], (59.9985, 10.002));
+    assert!(s.is_turn_node(tc.node));
+    // Ringen i enden av Radarveien (ca. 200 m rundt, 8 noder) gir et sted på minst hver 30. meter, alle på veinoder.
+    let ring: Vec<_> = s.spots.iter().filter(|x| x.kind == kind::LOOP_ROAD).collect();
+    assert!((3..=8).contains(&ring.len()), "{ring:?}");
+    assert!(ring.iter().all(|x| x.osm_id == 6 && x.osm_way && x.node != u32::MAX && x.name == "Radarveien"));
+
+    // Samme fil når den lages på nytt for det ferdige kartet (uten nytt CH-bygg).
+    let before = std::fs::read(&t.res.spots_path).unwrap();
+    let again = spots::build_for_pp(&t.dir.join("tettsted.osm.pbf"), &t.res.pp_path, &spec(), false).unwrap();
+    assert_eq!(std::fs::read(&again.path).unwrap(), before);
+    assert_eq!((again.edges, again.edges_tagged, again.spots), (s.class.len(), s.class.len(), 4 + ring.len()));
+    assert_eq!(again.per_kind[kind::LOOP_ROAD as usize], ring.len());
+}
+
+#[test]
+fn ring_at_end_of_street_is_a_short_loop() {
+    let t = town("ring");
+    // Øst på ringen ved Radarveien.
+    let w = ask(&t, 60.0018, 10.0056, 180.0);
+    assert_eq!(w.class_name(), "residential");
+    assert!(w.has(flag::RING) && !w.through && w.stop_ok, "{w:?}");
+    assert_eq!(w.name.as_deref(), Some("Radarveien"));
+    assert!(w.snap_m < 5.0, "{w:?}");
+    let (s, m) = (w.loop_s.unwrap(), w.loop_m.unwrap());
+    // Ringen er ca. 200 m rundt.
+    assert!(m > 150.0 && m < 260.0 && s < 40.0, "loop {s} s {m} m");
+    // Stikkveien inn til ringen har gateparkering merket.
+    let stub = ask(&t, 60.0008, 10.0050, 180.0);
+    assert!(stub.has(flag::STREET_PARKING) && !stub.has(flag::RING) && !stub.oneway, "{stub:?}");
+    // Fra stikkveien går turen inn, rundt ringen og ut igjen.
+    assert!(stub.loop_s.unwrap() < 80.0, "{stub:?}");
+}
+
+#[test]
+fn through_roads_dead_ends_and_tunnels() {
+    let t = town("through");
+    let main = ask(&t, 60.00002, 10.0075, 60.0);
+    assert_eq!(main.class_name(), "tertiary");
+    assert!(main.through && main.stop_ok, "{main:?}");
+    // Rundt kvartalet er ca. 2 km: lenger enn 60 s.
+    assert_eq!(main.loop_s, None);
+    assert!(ask(&t, 60.00002, 10.0075, 600.0).loop_s.is_some());
+
+    // Blindvei med snuplass: kjør til enden, snu, kom tilbake.
+    let dead = ask(&t, 59.9988, 10.002, 60.0);
+    assert_eq!(dead.class_name(), "residential");
+    let ls = dead.loop_s.expect("snuplass gir tur");
+    assert!(ls < 30.0, "{dead:?}");
+    let (d, sp) = dead.spot.as_ref().expect("snuplassen er nær");
+    assert!(sp.kind == kind::TURNING_CIRCLE && *d < 40.0);
+    // Uten snuplass: ingen kort tur.
+    let stikk = ask(&t, 59.9991, 10.008, 60.0);
+    assert_eq!(stikk.loop_s, None, "{stikk:?}");
+    assert!(stikk.degree <= 2);
+
+    let tunnel = ask(&t, 60.0000, 10.0175, 60.0);
+    assert_eq!(tunnel.class, class::TRUNK);
+    assert!(tunnel.has(flag::TUNNEL) && tunnel.through && !tunnel.stop_ok, "{tunnel:?}");
+}
+
+#[test]
+fn spots_near_and_old_map_without_sidecar() {
+    let t = town("near");
+    let s = t.spots.as_ref().unwrap();
+    let near = s.near(60.0, 10.005, 300.0, &[]);
+    let ids: Vec<i64> = near.iter().map(|x| x.1.osm_id).collect();
+    assert!(ids.contains(&700) && ids.contains(&800) && ids.contains(&830), "{ids:?}");
+    assert!(near.windows(2).all(|w| w[0].0 <= w[1].0));
+    assert_eq!(s.near(60.0, 10.005, 300.0, &[kind::TAXI]).len(), 1);
+    assert!(s.near(60.0, 10.005, 50.0, &[kind::BUS_BAY]).is_empty());
+    // Ringen kommer én gang, med punktet nærmest.
+    let ring = s.near(60.0011, 10.0050, 300.0, &[kind::LOOP_ROAD]);
+    assert_eq!(ring.len(), 1, "{ring:?}");
+    assert!(ring[0].0 < 50.0 && ring[0].1.lat < 60.0018, "{ring:?}");
+
+    // Eldre kart uten `.spots`: klassen er ukjent, men turen og farten regnes fortsatt.
+    std::fs::remove_file(&t.res.spots_path).unwrap();
+    assert!(Spots::load_for_pp(&t.res.pp_path, t.pp.graph.n, t.pp.graph.m()).unwrap().is_none());
+    let w = spots::wait_spot(&t.svc, &t.pp.graph, Some(&t.pp.reverse), t.pp.edge_dist.as_slice(), None, 60.0018, 10.0056, 180.0)
+        .unwrap();
+    assert_eq!((w.class, w.flags), (class::UNKNOWN, 0));
+    assert!(w.loop_s.unwrap() < 40.0 && w.spot.is_none() && w.stop_ok);
+}

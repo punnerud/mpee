@@ -260,6 +260,60 @@ struct Router {
     ch_path: Option<String>,
     /// `.meta` for kartet, når den finnes (bygd med 0.5.0 eller nyere).
     meta: Option<dijeng::edge_info::Meta>,
+    /// Veiklasse per kant og merkede ventesteder (`.spots`, 0.5.2), når den finnes.
+    spots: Option<dijeng::spots::Spots>,
+}
+
+/// Python-dict for et merket sted (`spots_near`, og `spot` i `wait_spot`).
+fn spot_dict<'py>(py: Python<'py>, dist_m: f32, s: &dijeng::spots::Spot) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("kind", dijeng::spots::kind::name(s.kind))?;
+    d.set_item("lat", s.lat)?;
+    d.set_item("lon", s.lon)?;
+    d.set_item("distance_m", dist_m)?;
+    d.set_item("name", if s.name.is_empty() { None } else { Some(s.name.as_str()) })?;
+    d.set_item("capacity", if s.capacity == 0 { None } else { Some(s.capacity) })?;
+    d.set_item("access", if s.access == dijeng::spots::access::PUBLIC { "public" } else { "limited" })?;
+    d.set_item("osm_type", if s.osm_way { "way" } else { "node" })?;
+    d.set_item("osm_id", s.osm_id)?;
+    Ok(d)
+}
+
+/// Python-dict for `wait_spot`.
+fn wait_dict<'py>(py: Python<'py>, w: dijeng::spots::WaitSpot, spots: Option<&dijeng::spots::Spots>) -> PyResult<Bound<'py, PyDict>> {
+    use dijeng::spots::{class, flag};
+    let d = PyDict::new_bound(py);
+    d.set_item("snapped", w.snapped)?;
+    d.set_item("snap_m", w.snap_m)?;
+    d.set_item("highway", if w.class == class::UNKNOWN { None } else { Some(w.class_name()) })?;
+    d.set_item("name", w.name.as_deref())?;
+    d.set_item("speed_kmh", w.speed_kmh)?;
+    d.set_item("oneway", w.oneway)?;
+    d.set_item("degree", w.degree)?;
+    d.set_item("dead_end", w.degree == 1)?;
+    d.set_item("rank_pct", w.rank_pct)?;
+    d.set_item("is_through_road", w.through)?;
+    for (key, f) in [
+        ("tunnel", flag::TUNNEL),
+        ("bridge", flag::BRIDGE),
+        ("ring", flag::RING),
+        ("roundabout", flag::ROUNDABOUT),
+        ("parking_aisle", flag::PARKING_AISLE),
+        ("driveway", flag::DRIVEWAY),
+        ("street_parking", flag::STREET_PARKING),
+    ] {
+        d.set_item(key, w.has(f))?;
+    }
+    d.set_item("turning", spots.is_some_and(|s| s.is_turn_node(w.node)))?;
+    d.set_item("loop_s", w.loop_s)?;
+    d.set_item("loop_m", w.loop_m)?;
+    match &w.spot {
+        Some((m, sp)) => d.set_item("spot", spot_dict(py, *m, sp)?)?,
+        None => d.set_item("spot", py.None())?,
+    }
+    d.set_item("stop_ok", w.stop_ok)?;
+    d.set_item("has_spots", spots.is_some())?;
+    Ok(d)
 }
 
 /// Python-dict for et rutesvar (felles for `route` og `route_many`).
@@ -463,12 +517,21 @@ impl Router {
             .attach_edge_sidecars(pp_p)
             .map_err(|e| PyRuntimeError::new_err(format!("load ferry/restrict sidecars for {pp_path}: {e}")))?;
         let meta = dijeng::edge_info::load_meta(&dijeng::edge_info::sidecar_path(pp_p, "meta"));
+        // Ventesteder (`.spots`) er valgfrie: mangler eller ikke passer de, virker alt annet som før.
+        let spots = match dijeng::spots::Spots::load_for_pp(pp_p, pp.graph.n, pp.graph.m()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[mpee] ignoring spots sidecar for {pp_path}: {e}");
+                None
+            }
+        };
         Ok(Self {
             routing,
             _pp: pp,
             pp_path: pp_path.to_string(),
             ch_path: ch_path.map(|s| s.to_string()),
             meta,
+            spots,
         })
     }
 
@@ -558,6 +621,7 @@ impl Router {
         d.set_item("ferry_path", res.ferry_path.to_string_lossy().to_string())?;
         d.set_item("restrict_path", res.restrict_path.to_string_lossy().to_string())?;
         d.set_item("meta_path", res.meta_path.to_string_lossy().to_string())?;
+        d.set_item("spots_path", res.spots_path.to_string_lossy().to_string())?;
         d.set_item("ferries", res.ferries)?;
         d.set_item("nodes", res.nodes)?;
         d.set_item("edges", res.edges)?;
@@ -672,6 +736,103 @@ impl Router {
         self.routing.has_ferries()
     }
 
+    /// Om kartet har ventesteder (`.spots`: veiklasse per kant og merkede steder). Nytt i 0.5.2.
+    fn has_spots(&self) -> bool {
+        self.spots.is_some()
+    }
+
+    /// Hvor godt egnet er punktet for en taxi å vente og hente på? Snapper til nærmeste
+    /// kjørbare veistykke og gir en dict (eller `None` for et tomt kart) med:
+    /// `snapped` (lat, lon), `snap_m`, `highway` (OSM-klassen, `None` uten `.spots`), `name`,
+    /// `speed_kmh` (profilens fart), `oneway`, `degree` (naboer til nærmeste node), `dead_end`,
+    /// `rank_pct` (CH-rang 0–1 for noden; svakt tegn, formnoder får lav rang), `is_through_road`
+    /// (motorvei til `tertiary` med ramper, eller fart over 55 km/t; uten `.spots`: fart fra
+    /// 45 km/t), flaggene `tunnel`,
+    /// `bridge`, `ring` (lukket vei, f.eks. snusløyfe), `roundabout`, `parking_aisle`,
+    /// `driveway`, `street_parking`, `turning` (noden er en merket snuplass), `loop_s`/`loop_m`
+    /// (korteste tur ut fra punktet og tilbake uten å snu på stedet; snu går bare på merkede
+    /// snuplasser; `None` over `max_loop_s`), `spot` (nærmeste merkede sted innen 50 m, som i
+    /// `spots_near`), `stop_ok` (ikke motorvei/motortrafikkvei, tunnel, bru eller rundkjøring,
+    /// og høyst 50 km/t) og `has_spots`. `loop_s` er rutevekt (sann tid unntatt adgangsfaktor).
+    /// Nytt i 0.5.2. GIL slippes.
+    #[pyo3(signature = (lat, lon, max_loop_s = 180.0))]
+    fn wait_spot<'py>(&self, py: Python<'py>, lat: f32, lon: f32, max_loop_s: f32) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let max_loop_s = check_loop(max_loop_s)?;
+        let w = py.allow_threads(|| self.wait_one(lat, lon, max_loop_s));
+        w.map(|w| wait_dict(py, w, self.spots.as_ref())).transpose()
+    }
+
+    /// `wait_spot` for mange punkter (`[(lat, lon), …]`) i ett kall, parallelt og uten GIL.
+    /// Gir en liste i samme rekkefølge. Nytt i 0.5.2.
+    #[pyo3(signature = (points, max_loop_s = 180.0))]
+    fn wait_spots<'py>(&self, py: Python<'py>, points: Vec<(f32, f32)>, max_loop_s: f32) -> PyResult<Bound<'py, PyList>> {
+        use rayon::prelude::*;
+        let max_loop_s = check_loop(max_loop_s)?;
+        let found: Vec<Option<dijeng::spots::WaitSpot>> =
+            py.allow_threads(|| points.par_iter().map(|&(la, lo)| self.wait_one(la, lo, max_loop_s)).collect());
+        let out = PyList::empty_bound(py);
+        for w in found {
+            match w {
+                Some(w) => out.append(wait_dict(py, w, self.spots.as_ref())?)?,
+                None => out.append(py.None())?,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Merkede steder fra OSM innen `radius_m` (luftlinje), nærmeste først: liste med `kind`
+    /// (`taxi`, `turning_circle`, `turning_loop`, `mini_roundabout`, `parking`,
+    /// `parking_entrance`, `bus_bay`, `layby`, `loop_road`: lukket boliggate/tjenestevei på høyst
+    /// 400 m rundt, med punktet på ringen nærmest), `lat`, `lon`, `distance_m`, `name`, `capacity`,
+    /// `access` (`public` | `limited`: kunder/beboere o.l.), `osm_type` og `osm_id`. Private
+    /// parkeringer og parkering under bakken/i hus er ikke med. `kinds` begrenser slagene.
+    /// Tom uten `.spots`. Nytt i 0.5.2.
+    #[pyo3(signature = (lat, lon, radius_m = 150.0, kinds = None))]
+    fn spots_near<'py>(
+        &self, py: Python<'py>, lat: f32, lon: f32, radius_m: f32, kinds: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        if !(radius_m.is_finite() && (0.0..=5000.0).contains(&radius_m)) {
+            return Err(PyValueError::new_err("radius_m må være mellom 0 og 5000"));
+        }
+        let mut ks: Vec<u8> = Vec::new();
+        for k in kinds.unwrap_or_default() {
+            ks.push(dijeng::spots::kind::of(&k).ok_or_else(|| PyValueError::new_err(format!("ukjent kind: {k}")))?);
+        }
+        let out = PyList::empty_bound(py);
+        if let Some(s) = &self.spots {
+            for (m, sp) in s.near(lat, lon, radius_m, &ks) {
+                out.append(spot_dict(py, m, sp)?)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lag `.spots` for et kart som allerede er bygd (`pp_path`), fra samme PBF og profil,
+    /// uten nytt CH-bygg (to raske pass over PBF-en). Filen skrives ved siden av `.pp`
+    /// (`<kart>.spots`). Gir `path`, `edges`, `edges_tagged`, `spots`, `per_kind` og `secs`.
+    /// Nytt i 0.5.2. GIL slippes.
+    #[staticmethod]
+    #[pyo3(signature = (pbf, pp_path, profile = "car", progress = false))]
+    fn build_spots<'py>(py: Python<'py>, pbf: &str, pp_path: &str, profile: &str, progress: bool) -> PyResult<Bound<'py, PyDict>> {
+        let prof = dijeng::osm_profile::ProfileSpec::from_arg(profile).map_err(PyRuntimeError::new_err)?;
+        let (pbf, pp) = (pbf.to_string(), pp_path.to_string());
+        let res = py
+            .allow_threads(move || dijeng::spots::build_for_pp(std::path::Path::new(&pbf), std::path::Path::new(&pp), &prof, progress))
+            .map_err(|e| PyRuntimeError::new_err(format!("build_spots: {e}")))?;
+        let d = PyDict::new_bound(py);
+        d.set_item("path", res.path.to_string_lossy().to_string())?;
+        d.set_item("edges", res.edges)?;
+        d.set_item("edges_tagged", res.edges_tagged)?;
+        d.set_item("spots", res.spots)?;
+        let pk = PyDict::new_bound(py);
+        for (i, n) in res.per_kind.iter().enumerate().skip(1) {
+            pk.set_item(dijeng::spots::kind::name(i as u8), *n)?;
+        }
+        d.set_item("per_kind", pk)?;
+        d.set_item("secs", res.secs)?;
+        Ok(d)
+    }
+
     /// Opplysninger om kartet: stier, antall noder, hvilke sidefiler som er
     /// lastet, og innholdet i `.meta` (`schema`, `profile`, `pbf_size`,
     /// `pbf_mtime`, `mpee_version`, `build_date`) når den finnes.
@@ -686,6 +847,8 @@ impl Router {
         d.set_item("has_addresses", self.routing.has_addresses())?;
         d.set_item("has_ferries", self.routing.has_ferries())?;
         d.set_item("ferries", self.routing.ferries().len())?;
+        d.set_item("has_spots", self.spots.is_some())?;
+        d.set_item("spots", self.spots.as_ref().map_or(0, |s| s.spots.len()))?;
         match &self.meta {
             Some(m) => {
                 let md = PyDict::new_bound(py);
@@ -1411,7 +1574,29 @@ fn unassigned_reason(
     }
 }
 
+/// `max_loop_s` må være et endelig tall mellom 0 og 900 s.
+fn check_loop(max_loop_s: f32) -> PyResult<f32> {
+    if max_loop_s.is_finite() && (0.0..=900.0).contains(&max_loop_s) {
+        Ok(max_loop_s)
+    } else {
+        Err(PyValueError::new_err("max_loop_s må være mellom 0 og 900"))
+    }
+}
+
 impl Router {
+    fn wait_one(&self, lat: f32, lon: f32, max_loop_s: f32) -> Option<dijeng::spots::WaitSpot> {
+        dijeng::spots::wait_spot(
+            &self.routing,
+            &self._pp.graph,
+            Some(&self._pp.reverse),
+            self._pp.edge_dist.as_slice(),
+            self.spots.as_ref(),
+            lat,
+            lon,
+            max_loop_s,
+        )
+    }
+
     /// Error out if this Router was opened geocoding-only (no `.ch`), so the
     /// routing methods give a clear message instead of a confusing failure.
     fn require_routing(&self) -> PyResult<()> {

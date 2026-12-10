@@ -328,6 +328,25 @@ impl RoutingService {
         !self.edges.ferries.is_empty()
     }
 
+    /// Adgangsfaktoren (≥ 1) på kanten `a → b`; 1 uten `.restrict` eller uten regel.
+    pub fn access_factor(&self, a: u32, b: u32) -> f32 {
+        self.edges.restrict.get(&(a, b)).copied().filter(|&f| f > 0.0).unwrap_or(1.0)
+    }
+
+    /// CH-rangen til noden som andel av nodene (0 = trukket sammen først, nær 1 =
+    /// viktig for gjennomgangstrafikk). Gjelder rangsorterte `.ch` (intern id =
+    /// n − 1 − rang, se [`crate::ch::old_to_new_id`]). `None` uten `.ch`.
+    pub fn node_rank_pct(&self, node: u32) -> Option<f32> {
+        let h = self.ch.as_ref()?;
+        let n = h.perm.len().max(2);
+        h.perm.get(node as usize).map(|&i| 1.0 - i as f32 / (n - 1) as f32)
+    }
+
+    /// Gatenavnet på noden (`.names`), om det finnes.
+    pub fn node_name(&self, node: u32) -> Option<&str> {
+        self.names.as_ref()?.name_of(node)
+    }
+
     /// Vekten til den originale kanten `a → b` (minste parallelle kant), om den finnes.
     fn edge_weight(&self, a: u32, b: u32) -> Option<f32> {
         let h = self.ch.as_ref()?;

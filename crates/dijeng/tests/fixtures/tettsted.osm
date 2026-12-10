@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Syntetisk tettsted for ventesteder (tests/spots.rs): gjennomkjøringsveier rundt et kvartal, en stikkvei som ender i
+     en lukket ring (snusløyfe), en blindvei med snuplass og en uten, en tunnel på motortrafikkvei, taxiholdeplass,
+     parkering (offentlig, privat og under bakken) og busstopp med og uten busslomme.
+     Endre her og kjør regen.sh for å lage tettsted.osm.pbf på nytt. -->
+<osm version="0.6" generator="handskrevet">
+  <node id="100" version="1" lat="60.0000000" lon="10.0000000"/>
+  <node id="101" version="1" lat="60.0000000" lon="10.0010000"/>
+  <node id="102" version="1" lat="60.0000000" lon="10.0020000"/>
+  <node id="103" version="1" lat="60.0000000" lon="10.0030000"/>
+  <node id="104" version="1" lat="60.0000000" lon="10.0040000"/>
+  <node id="105" version="1" lat="60.0000000" lon="10.0050000"/>
+  <node id="106" version="1" lat="60.0000000" lon="10.0060000"/>
+  <node id="107" version="1" lat="60.0000000" lon="10.0070000"/>
+  <node id="108" version="1" lat="60.0000000" lon="10.0080000"/>
+  <node id="109" version="1" lat="60.0000000" lon="10.0090000"/>
+  <node id="110" version="1" lat="60.0000000" lon="10.0100000"/>
+  <node id="200" version="1" lat="60.0040000" lon="10.0000000"/>
+  <node id="201" version="1" lat="60.0040000" lon="10.0010000"/>
+  <node id="202" version="1" lat="60.0040000" lon="10.0020000"/>
+  <node id="203" version="1" lat="60.0040000" lon="10.0030000"/>
+  <node id="204" version="1" lat="60.0040000" lon="10.0040000"/>
+  <node id="205" version="1" lat="60.0040000" lon="10.0050000"/>
+  <node id="206" version="1" lat="60.0040000" lon="10.0060000"/>
+  <node id="207" version="1" lat="60.0040000" lon="10.0070000"/>
+  <node id="208" version="1" lat="60.0040000" lon="10.0080000"/>
+  <node id="209" version="1" lat="60.0040000" lon="10.0090000"/>
+  <node id="210" version="1" lat="60.0040000" lon="10.0100000"/>
+  <node id="301" version="1" lat="60.0010000" lon="10.0000000"/>
+  <node id="302" version="1" lat="60.0020000" lon="10.0000000"/>
+  <node id="303" version="1" lat="60.0030000" lon="10.0000000"/>
+  <node id="311" version="1" lat="60.0010000" lon="10.0100000"/>
+  <node id="312" version="1" lat="60.0020000" lon="10.0100000"/>
+  <node id="313" version="1" lat="60.0030000" lon="10.0100000"/>
+  <node id="400" version="1" lat="60.0005000" lon="10.0050000"/>
+  <node id="401" version="1" lat="60.0010000" lon="10.0050000"/>
+  <node id="410" version="1" lat="60.0015000" lon="10.0050000"/>
+  <node id="411" version="1" lat="60.0015879" lon="10.0054243"/>
+  <node id="412" version="1" lat="60.0018000" lon="10.0056000"/>
+  <node id="413" version="1" lat="60.0020121" lon="10.0054243"/>
+  <node id="414" version="1" lat="60.0021000" lon="10.0050000"/>
+  <node id="415" version="1" lat="60.0020121" lon="10.0045757"/>
+  <node id="416" version="1" lat="60.0018000" lon="10.0044000"/>
+  <node id="417" version="1" lat="60.0015879" lon="10.0045757"/>
+  <node id="500" version="1" lat="59.9995000" lon="10.0020000"/>
+  <node id="501" version="1" lat="59.9990000" lon="10.0020000"/>
+  <node id="502" version="1" lat="59.9985000" lon="10.0020000">
+    <tag k="highway" v="turning_circle"/>
+  </node>
+  <node id="600" version="1" lat="59.9995000" lon="10.0080000"/>
+  <node id="601" version="1" lat="59.9990000" lon="10.0080000"/>
+  <node id="700" version="1" lat="60.0001000" lon="10.0035000">
+    <tag k="amenity" v="taxi"/>
+    <tag k="name" v="Taxi Sentrum"/>
+    <tag k="capacity" v="4"/>
+  </node>
+  <node id="801" version="1" lat="59.9992000" lon="10.0060000"/>
+  <node id="802" version="1" lat="59.9992000" lon="10.0070000"/>
+  <node id="803" version="1" lat="59.9996000" lon="10.0070000"/>
+  <node id="804" version="1" lat="59.9996000" lon="10.0060000"/>
+  <node id="811" version="1" lat="60.0022000" lon="10.0020000"/>
+  <node id="812" version="1" lat="60.0022000" lon="10.0030000"/>
+  <node id="813" version="1" lat="60.0026000" lon="10.0030000"/>
+  <node id="814" version="1" lat="60.0026000" lon="10.0020000"/>
+  <node id="820" version="1" lat="60.0003000" lon="10.0045000">
+    <tag k="amenity" v="parking"/>
+    <tag k="parking" v="underground"/>
+  </node>
+  <node id="830" version="1" lat="59.9999000" lon="10.0080000">
+    <tag k="highway" v="bus_stop"/>
+    <tag k="bus_bay" v="right"/>
+    <tag k="name" v="Sentrum"/>
+  </node>
+  <node id="831" version="1" lat="60.0001000" lon="10.0010000">
+    <tag k="highway" v="bus_stop"/>
+    <tag k="name" v="Vest"/>
+  </node>
+  <node id="900" version="1" lat="60.0000000" lon="10.0150000"/>
+  <node id="901" version="1" lat="60.0000000" lon="10.0200000"/>
+  <way id="1" version="1">
+    <nd ref="100"/>
+    <nd ref="101"/>
+    <nd ref="102"/>
+    <nd ref="103"/>
+    <nd ref="104"/>
+    <nd ref="105"/>
+    <nd ref="106"/>
+    <nd ref="107"/>
+    <nd ref="108"/>
+    <nd ref="109"/>
+    <nd ref="110"/>
+    <tag k="highway" v="tertiary"/>
+    <tag k="maxspeed" v="50"/>
+    <tag k="name" v="Hovedveien"/>
+  </way>
+  <way id="2" version="1">
+    <nd ref="200"/>
+    <nd ref="201"/>
+    <nd ref="202"/>
+    <nd ref="203"/>
+    <nd ref="204"/>
+    <nd ref="205"/>
+    <nd ref="206"/>
+    <nd ref="207"/>
+    <nd ref="208"/>
+    <nd ref="209"/>
+    <nd ref="210"/>
+    <tag k="highway" v="primary"/>
+    <tag k="maxspeed" v="60"/>
+    <tag k="name" v="Ringveien"/>
+  </way>
+  <way id="3" version="1">
+    <nd ref="100"/>
+    <nd ref="301"/>
+    <nd ref="302"/>
+    <nd ref="303"/>
+    <nd ref="200"/>
+    <tag k="highway" v="tertiary"/>
+    <tag k="maxspeed" v="50"/>
+    <tag k="name" v="Vestveien"/>
+  </way>
+  <way id="4" version="1">
+    <nd ref="110"/>
+    <nd ref="311"/>
+    <nd ref="312"/>
+    <nd ref="313"/>
+    <nd ref="210"/>
+    <tag k="highway" v="tertiary"/>
+    <tag k="maxspeed" v="50"/>
+    <tag k="name" v="Østveien"/>
+  </way>
+  <way id="5" version="1">
+    <nd ref="105"/>
+    <nd ref="400"/>
+    <nd ref="401"/>
+    <nd ref="410"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Radarveien"/>
+    <tag k="parking:both" v="lane"/>
+  </way>
+  <way id="6" version="1">
+    <nd ref="410"/>
+    <nd ref="411"/>
+    <nd ref="412"/>
+    <nd ref="413"/>
+    <nd ref="414"/>
+    <nd ref="415"/>
+    <nd ref="416"/>
+    <nd ref="417"/>
+    <nd ref="410"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Radarveien"/>
+  </way>
+  <way id="7" version="1">
+    <nd ref="102"/>
+    <nd ref="500"/>
+    <nd ref="501"/>
+    <nd ref="502"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Blindveien"/>
+  </way>
+  <way id="8" version="1">
+    <nd ref="108"/>
+    <nd ref="600"/>
+    <nd ref="601"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Stikkveien"/>
+  </way>
+  <way id="9" version="1">
+    <nd ref="110"/>
+    <nd ref="900"/>
+    <nd ref="901"/>
+    <tag k="highway" v="trunk"/>
+    <tag k="maxspeed" v="80"/>
+    <tag k="tunnel" v="yes"/>
+    <tag k="name" v="Tunnelen"/>
+  </way>
+  <way id="800" version="1">
+    <nd ref="801"/>
+    <nd ref="802"/>
+    <nd ref="803"/>
+    <nd ref="804"/>
+    <nd ref="801"/>
+    <tag k="amenity" v="parking"/>
+    <tag k="parking" v="surface"/>
+    <tag k="capacity" v="20"/>
+    <tag k="name" v="P Sentrum"/>
+  </way>
+  <way id="810" version="1">
+    <nd ref="811"/>
+    <nd ref="812"/>
+    <nd ref="813"/>
+    <nd ref="814"/>
+    <nd ref="811"/>
+    <tag k="amenity" v="parking"/>
+    <tag k="access" v="private"/>
+  </way>
+</osm>

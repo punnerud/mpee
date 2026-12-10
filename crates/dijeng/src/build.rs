@@ -31,6 +31,9 @@ pub struct BuildResult {
     pub restrict_path: PathBuf,
     /// Metadata om bygget (skjemaversjon, profil, pbf, versjon, dato).
     pub meta_path: PathBuf,
+    /// Veiklasse per kant og merkede ventesteder (`spots::build_for_pp`); finnes
+    /// ikke for et gjenbrukt kart bygd før 0.5.2.
+    pub spots_path: PathBuf,
     /// Antall ferjer i kartet (0 når kartet ble gjenbrukt uten `.ferry`).
     pub ferries: usize,
     pub nodes: usize,
@@ -134,6 +137,7 @@ pub fn build_cache_dem(
     let ferry_path = PathBuf::from(format!("{base}.ferry"));
     let restrict_path = PathBuf::from(format!("{base}.restrict"));
     let meta_path = PathBuf::from(format!("{base}.meta"));
+    let spots_path = PathBuf::from(format!("{base}.spots"));
 
     // Et gammelt kart gjenbrukes bare når `.meta` har riktig skjemaversjon og
     // profil. Kart uten `.meta` (bygd før 0.5.0) gjenbrukes som før, unntatt
@@ -159,6 +163,7 @@ pub fn build_cache_dem(
             ferry_path,
             restrict_path,
             meta_path,
+            spots_path,
             ferries,
             nodes,
             edges: 0,
@@ -297,6 +302,7 @@ pub fn build_cache_dem(
     let h = ch::build_with_dist(&pre.graph, pre.edge_dist.as_slice());
     let build_secs = t.elapsed().as_secs_f64();
     cache_ch::save(ch_path.as_path(), &h).map_err(|e| format!("ch save: {e}"))?;
+    drop(h);
 
     // Street-name + intersection sidecar for offline geocoding (deletable when
     // only routing is needed — it never affects route/solve).
@@ -354,6 +360,21 @@ pub fn build_cache_dem(
         let _ = std::fs::remove_file(&csr_path);
     }
 
+    // Veiklasse per kant og merkede ventesteder (`.spots`). Leser PBF-en på nytt (to
+    // raske pass) og finner nodene i `.pp` via koordinatene; det store minnet slippes først.
+    let (pp_n, pp_m) = (pre.graph.n, pre.graph.m());
+    drop(pre);
+    drop(reverse);
+    drop(rev_edge_dist);
+    drop(graph);
+    match crate::spots::build_for_pp(pbf, &pp_path, &profile, progress) {
+        Ok(_) => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(&spots_path);
+            eprintln!("[build] failed to write spots sidecar: {e}");
+        }
+    }
+
     // `.meta` skrives sist, så et avbrutt bygg aldri ser gyldig ut.
     crate::edge_info::save_meta(&meta_path, &crate::edge_info::meta_for(pbf, profile.name()))
         .map_err(|e| format!("meta save: {e}"))?;
@@ -367,9 +388,10 @@ pub fn build_cache_dem(
         ferry_path,
         restrict_path,
         meta_path,
+        spots_path,
         ferries: n_ferries,
-        nodes: pre.graph.n,
-        edges: pre.graph.m(),
+        nodes: pp_n,
+        edges: pp_m,
         build_secs,
         cached: false,
     })

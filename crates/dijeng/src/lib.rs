@@ -45,6 +45,8 @@ pub mod rubik;
 #[cfg(feature = "native")]
 pub mod snap;
 #[cfg(feature = "native")]
+pub mod spots;
+#[cfg(feature = "native")]
 pub mod synth;
 #[cfg(feature = "native")]
 pub mod varint;
