@@ -5,7 +5,8 @@ Kjør etter `maturin develop --release` (eller med et installert hjul):
     python tests/smoke_spots.py
 
 Bygger kartet med docs/profiles/taxi.profile i en midlertidig mappe og sjekker wait_spot, wait_spots, spots_near,
-has_spots, info, build_spots, access_s/pull_in og roadside_spots (0.5.3) og at et kart uten `.spots` fortsatt virker.
+has_spots, info, build_spots, access_s/pull_in og roadside_spots (0.5.3), junction_spots (0.5.4) og at et kart uten `.spots`
+fortsatt virker.
 Ingen nettverk.
 """
 import pathlib
@@ -48,7 +49,7 @@ class Spots(unittest.TestCase):
         self.assertTrue(pathlib.Path(self.built['spots_path']).is_file())
         self.assertTrue(self.r.has_spots())
         info = self.r.info()
-        self.assertEqual(info['version'], '0.5.3')
+        self.assertEqual(info['version'], '0.5.4')
         self.assertTrue(info['has_spots'])
         self.assertGreaterEqual(info['spots'], 5)
 
@@ -105,6 +106,25 @@ class Spots(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.r.roadside_spots(60.0, 10.005, 5000)
 
+    def test_junction_spots(self):
+        found = self.r.junction_spots(60.002, 9.998, 150)
+        self.assertEqual([tuple(round(v, 4) for v in x['junction_point']) for x in found], [(60.002, 9.9985), (60.002, 9.997)])
+        a = found[0]
+        self.assertEqual((a['kind'], a['junction_degree'], a['arm_name'], a['streets']), ('junction', 4, 'Kryssveien', ['Kryssveien', 'Tverrveien']))
+        self.assertAlmostEqual(a['arm_m'], 10, delta=0.1)
+        self.assertAlmostEqual(a['heading_deg'], 90, delta=1)
+        self.assertIsNone(a['road_heading_deg'])
+        self.assertLess(a['access_s'], found[1]['access_s'])
+        self.assertTrue(a['stop_ok'] and not a['is_through_road'])
+        self.assertAlmostEqual(self.r.junction_spots(60.002, 9.998, 150, arm_m=20)[1]['arm_m'], 20, delta=0.1)
+        ring = self.r.junction_spots(60.0015, 10.005, 100)
+        self.assertEqual([(x['name'], x['junction_degree'], round(x['heading_deg'])) for x in ring], [('Radarveien', 3, 180)])
+        self.assertNotIn('junction_point', self.r.roadside_spots(60.0008, 10.005, 150)[0])
+        self.assertEqual(self.r.junction_spots(60.004, 10.005, 150), [])
+        for bad in ({'radius_m': 5000}, {'arm_m': 5}, {'arm_m': 31}):
+            with self.assertRaises(ValueError):
+                self.r.junction_spots(60.002, 9.998, **bad)
+
     def test_rebuild_sidecar_and_old_map(self):
         spots = pathlib.Path(self.built['spots_path'])
         before = spots.read_bytes()
@@ -118,6 +138,7 @@ class Spots(unittest.TestCase):
             self.assertFalse(old.has_spots())
             self.assertEqual(old.spots_near(60.0, 10.005, 300), [])
             self.assertEqual(old.roadside_spots(60.0, 10.005, 300), [])
+            self.assertEqual(old.junction_spots(60.002, 9.998, 150), [])
             w = old.wait_spot(*RING)
             self.assertIsNone(w['highway'])
             self.assertFalse(w['has_spots'])

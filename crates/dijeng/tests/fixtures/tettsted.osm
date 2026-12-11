@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Syntetisk tettsted for ventesteder (tests/spots.rs): gjennomkjøringsveier rundt et kvartal, en stikkvei som ender i
      en lukket ring (snusløyfe), en blindvei med snuplass og en uten, en tunnel på motortrafikkvei, taxiholdeplass,
-     parkering (offentlig, privat og under bakken) og busstopp med og uten busslomme.
+     parkering (offentlig, privat og under bakken) og busstopp med og uten busslomme. Vest for Vestveien et felt med kryss
+     mellom boliggater (0.5.4, junction_spots): Kryssveien inn fra Vestveien, et firevegskryss med Tverrveien, et T-kryss
+     med Teigen, et kryss bare 10 m lenger nord (Smalveien), en tjenestevei nær Vestveien med et kryss
+     bare mellom tjenesteveier (ikke et kryssted), og en innkjørsel.
      Endre her og kjør regen.sh for å lage tettsted.osm.pbf på nytt. -->
 <osm version="0.6" generator="handskrevet">
   <node id="100" version="1" lat="60.0000000" lon="10.0000000"/>
@@ -77,6 +80,20 @@
   </node>
   <node id="900" version="1" lat="60.0000000" lon="10.0150000"/>
   <node id="901" version="1" lat="60.0000000" lon="10.0200000"/>
+  <node id="1001" version="1" lat="60.0020000" lon="9.9985000"/>
+  <node id="1002" version="1" lat="60.0020000" lon="9.9970000"/>
+  <node id="1003" version="1" lat="60.0020000" lon="9.9955000"/>
+  <node id="1004" version="1" lat="60.0020000" lon="9.9992000"/>
+  <node id="1005" version="1" lat="60.0020000" lon="9.9996500"/>
+  <node id="1006" version="1" lat="60.0024000" lon="9.9996500"/>
+  <node id="1007" version="1" lat="60.0017000" lon="9.9992000"/>
+  <node id="1008" version="1" lat="60.0028000" lon="9.9996500"/>
+  <node id="1009" version="1" lat="60.0024000" lon="9.9990000"/>
+  <node id="1011" version="1" lat="60.0028000" lon="9.9985000"/>
+  <node id="1012" version="1" lat="60.0012000" lon="9.9985000"/>
+  <node id="1021" version="1" lat="60.0026000" lon="9.9970000"/>
+  <node id="1022" version="1" lat="60.0020900" lon="9.9970000"/>
+  <node id="1023" version="1" lat="60.0020900" lon="9.9960000"/>
   <way id="1" version="1">
     <nd ref="100"/>
     <nd ref="101"/>
@@ -174,6 +191,54 @@
     <tag k="maxspeed" v="80"/>
     <tag k="tunnel" v="yes"/>
     <tag k="name" v="Tunnelen"/>
+  </way>
+  <way id="10" version="1">
+    <nd ref="302"/>
+    <nd ref="1005"/>
+    <nd ref="1004"/>
+    <nd ref="1001"/>
+    <nd ref="1002"/>
+    <nd ref="1003"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Kryssveien"/>
+  </way>
+  <way id="11" version="1">
+    <nd ref="1011"/>
+    <nd ref="1001"/>
+    <nd ref="1012"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Tverrveien"/>
+  </way>
+  <way id="12" version="1">
+    <nd ref="1002"/>
+    <nd ref="1022"/>
+    <nd ref="1021"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Teigen"/>
+  </way>
+  <way id="13" version="1">
+    <nd ref="1022"/>
+    <nd ref="1023"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Smalveien"/>
+  </way>
+  <way id="14" version="1">
+    <nd ref="1005"/>
+    <nd ref="1006"/>
+    <nd ref="1008"/>
+    <tag k="highway" v="service"/>
+    <tag k="name" v="Gårdstunet"/>
+  </way>
+  <way id="16" version="1">
+    <nd ref="1006"/>
+    <nd ref="1009"/>
+    <tag k="highway" v="service"/>
+  </way>
+  <way id="15" version="1">
+    <nd ref="1004"/>
+    <nd ref="1007"/>
+    <tag k="highway" v="service"/>
+    <tag k="service" v="driveway"/>
   </way>
   <way id="800" version="1">
     <nd ref="801"/>

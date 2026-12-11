@@ -6,7 +6,8 @@
 //! Hovedveien og ender i en lukket ring (snusløyfe), Blindveien går sør og ender i en
 //! snuplass, Stikkveien går sør uten snuplass. Tunnelen er motortrafikkvei østover.
 //! Steder: taxiholdeplass, offentlig parkering (område), privat parkering og parkering under
-//! bakken (skal ikke med), busstopp med busslomme og et vanlig busstopp (skal ikke med).
+//! bakken (skal ikke med), busstopp med busslomme og et vanlig busstopp (skal ikke med). Vest for Vestveien ligger et
+//! felt med kryss mellom boliggater (Kryssveien, Tverrveien, Teigen, Smalveien) for `junction_spots`.
 
 use dijeng::osm_profile::ProfileSpec;
 use dijeng::routing::RoutingService;
@@ -244,4 +245,56 @@ fn roadside_and_access_without_sidecar() {
     // Uten den omvendte grafen finnes ingen access_s.
     let w = spots::wait_spot(&t.svc, &t.pp.graph, None, t.pp.edge_dist.as_slice(), None, 60.0018, 10.0056, 180.0).unwrap();
     assert_eq!((w.access_s, w.junction_m), (None, None));
+}
+
+fn junctions(t: &Town, lat: f32, lon: f32, radius_m: f32, arm_m: f32) -> Vec<spots::Roadside> {
+    spots::junction_spots(&t.svc, &t.pp.graph, Some(&t.pp.reverse), t.pp.edge_dist.as_slice(), t.spots.as_ref(), lat, lon, radius_m, arm_m, 120.0)
+}
+
+#[test]
+fn junction_spots_sit_a_few_metres_out_on_the_arm_toward_the_main_road() {
+    let t = town("junction");
+    // Feltet vest for Vestveien: firevegskrysset Kryssveien/Tverrveien (1001) og T-krysset med Teigen (1002).
+    let js = junctions(&t, 60.002, 9.998, 150.0, 10.0);
+    let pts: Vec<(f32, f32)> = js.iter().map(|r| r.junction.as_ref().unwrap().point).collect();
+    assert_eq!(pts, vec![(60.002, 9.9985), (60.002, 9.997)], "{js:?}");
+    assert!(js.iter().all(|r| r.kind == "junction" && r.info.stop_ok && !r.info.through && r.road_heading_deg.is_none()));
+    // 10 m ut på armen mot Vestveien (østover), ikke i krysset.
+    let (a, ja) = (&js[0], js[0].junction.as_ref().unwrap());
+    assert!((a.point.0 - 60.002).abs() < 1e-5 && (a.point.1 - 9.99868).abs() < 2e-5, "{a:?}");
+    assert!((ja.arm_m - 10.0).abs() < 0.1 && ja.degree == 4 && (a.heading_deg.unwrap() - 90.0).abs() < 1.0, "{a:?}");
+    assert_eq!((a.info.name.as_deref(), ja.streets.clone()), (Some("Kryssveien"), vec!["Kryssveien".to_string(), "Tverrveien".to_string()]));
+    // Armen mot gjennomkjøringsveien har kortest kjøring inn og ut; de andre armene ligger dypere.
+    let acc = a.info.access_s.unwrap();
+    for (la, lo) in [(60.002, 9.99832), (60.00209, 9.9985), (60.00191, 9.9985)] {
+        assert!(ask(&t, la, lo, 120.0).access_s.unwrap() > acc + 2.0, "{la} {lo}");
+    }
+    let (b, jb) = (&js[1], js[1].junction.as_ref().unwrap());
+    assert!(jb.degree == 3 && (b.heading_deg.unwrap() - 90.0).abs() < 1.0 && b.info.access_s.unwrap() > acc, "{b:?}");
+    assert!(jb.streets.contains(&"Teigen".to_string()) && b.info.name.as_deref() == Some("Kryssveien"), "{b:?}");
+    // Ikke med: Smalveien-krysset 10 m nord for Teigen-krysset (samme kryss), krysset med Gårdstunet 20 m inn fra
+    // Vestveien (munningen dekker det), krysset bare mellom tjenesteveier nord på Gårdstunet og noden med innkjørselen
+    // (bare to armer).
+    assert_eq!(roadside(&t, 60.002, 9.998, 150.0).iter().map(|r| r.kind).collect::<Vec<_>>(), vec!["side_street_mouth"]);
+
+    // arm_m styrer avstanden (8–30 m).
+    let far = junctions(&t, 60.002, 9.998, 150.0, 20.0);
+    let f = far.iter().find(|r| r.junction.as_ref().unwrap().degree == 4).unwrap();
+    assert!((f.junction.as_ref().unwrap().arm_m - 20.0).abs() < 0.1 && (f.point.1 - 9.99886).abs() < 2e-5, "{far:?}");
+    assert!((junctions(&t, 60.002, 9.998, 150.0, 2.0)[0].junction.as_ref().unwrap().arm_m - 8.0).abs() < 0.1);
+
+    // Ringen i enden av Radarveien: T-krysset der stikkveien møter ringen gir et sted 10 m sør på stikkveien.
+    let ring = junctions(&t, 60.0015, 10.005, 100.0, 10.0);
+    assert_eq!(ring.len(), 1, "{ring:?}");
+    let r = &ring[0];
+    assert!((r.point.0 - 60.00141).abs() < 1e-5 && (r.point.1 - 10.005).abs() < 1e-6, "{r:?}");
+    assert!((r.heading_deg.unwrap() - 180.0).abs() < 1.0 && r.junction.as_ref().unwrap().degree == 3);
+    assert_eq!(r.junction.as_ref().unwrap().streets, vec!["Radarveien".to_string()]);
+    assert!(r.info.loop_s.unwrap() < 40.0 && r.info.access_s.unwrap() < ask(&t, 60.0018, 10.0056, 180.0).access_s.unwrap());
+
+    // Kryssene ved gjennomkjøringsveiene er munninger, og uten `.spots` er det ingen.
+    assert!(junctions(&t, 60.004, 10.005, 150.0, 10.0).is_empty());
+    assert!(junctions(&t, 60.0, 10.005, 150.0, 10.0).is_empty());
+    assert!(spots::junction_spots(&t.svc, &t.pp.graph, Some(&t.pp.reverse), t.pp.edge_dist.as_slice(), None, 60.002, 9.998, 150.0, 10.0, 120.0)
+        .is_empty());
 }

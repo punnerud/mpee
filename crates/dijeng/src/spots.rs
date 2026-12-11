@@ -1027,18 +1027,31 @@ impl Net<'_> {
     /// stykker videre langs veien (samme klasse) til hver side.
     fn edge_name(&self, k: usize, a: u32, b: u32) -> Option<String> {
         let name = |x: u32| self.svc.node_name(x).map(str::to_string);
-        let plain = |x: u32| self.neighbors(x).len() <= 2 && self.svc.node_name(x).is_some();
+        // Innkjørsler og parkeringsgater gjør ikke en node til et kryss (de har sjelden eget navn).
+        let plain = |x: u32| self.svc.node_name(x).is_some() && (self.neighbors(x).len() <= 2 || self.arms(x).len() <= 2);
         // To kryss rett etter hverandre (forskjøvet kryss) har gjerne sideveiens navn begge to.
         if self.svc.node_name(a) == self.svc.node_name(b) && (plain(a) || plain(b)) {
             return name(a);
         }
+        let coords = self.svc.coords.as_slice();
         for (from, start) in [(a, b), (b, a)] {
             let (mut prev, mut cur) = (from, start);
             for _ in 0..4 {
                 if plain(cur) {
                     return name(cur);
                 }
-                let next = self.out(cur).find(|&j| self.g.edge_to[j] != prev && self.class(j) == self.class(k));
+                // Videre langs veien (samme klasse): den eneste slike kanten, ellers den som går rettest fram
+                // (høyst 30° av), ellers stopp; i et kryss mellom like veier er en tilfeldig arm feil gate.
+                let ahead = bearing_deg(coords[prev as usize], coords[cur as usize]);
+                let turn = |j: usize| {
+                    let d = (bearing_deg(coords[cur as usize], coords[self.g.edge_to[j] as usize]) - ahead).rem_euclid(360.0);
+                    d.min(360.0 - d)
+                };
+                let same: Vec<usize> = self.out(cur).filter(|&j| self.g.edge_to[j] != prev && self.class(j) == self.class(k)).collect();
+                let next = match same.len() {
+                    1 => Some(same[0]),
+                    _ => same.into_iter().map(|j| (turn(j), j)).filter(|x| x.0 <= 30.0).min_by(|x, y| x.0.total_cmp(&y.0)).map(|x| x.1),
+                };
                 let Some(j) = next else { break };
                 (prev, cur) = (cur, self.g.edge_to[j]);
             }
@@ -1118,6 +1131,32 @@ impl Net<'_> {
         None
     }
 
+    /// Kjøring fra punktet (andel `t` fra `a` på kanten `k = a → b`) ut til og inn fra nærmeste gjennomkjøringsvei,
+    /// som [`Net::to_through`] gir den: `(ut, inn)`.
+    #[allow(clippy::type_complexity)]
+    fn access_at(&self, k: usize, a: u32, b: u32, t: f32, skip: &dyn Fn(usize) -> bool) -> (Option<(f32, f32, u32)>, Option<(f32, f32, u32)>) {
+        let (wk, dk) = (self.time(k, a, b), self.meters(k));
+        let (mut out_seeds, mut in_seeds) = (vec![(b, (1.0 - t) * wk, (1.0 - t) * dk)], vec![(a, t * wk, t * dk)]);
+        if let Some(j) = edge_between(self.g, b, a) {
+            let wj = self.time(j, b, a);
+            out_seeds.push((a, t * wj, t * self.meters(j)));
+            in_seeds.push((b, (1.0 - t) * wj, (1.0 - t) * self.meters(j)));
+        }
+        (self.to_through(&out_seeds, true, skip, ACCESS_MAX_S), self.to_through(&in_seeds, false, skip, ACCESS_MAX_S))
+    }
+
+    /// Kjørbar kant mellom `u` og naboen `x` (helst `u → x`) som teller som en arm i et kryss: med veiklasse
+    /// (ikke ferje), ikke innkjørsel eller parkeringsgate.
+    fn arm_edge(&self, u: u32, x: u32) -> Option<usize> {
+        let ok = |k: &usize| self.class(*k) != class::UNKNOWN && self.flags(*k) & (flag::DRIVEWAY | flag::PARKING_AISLE) == 0;
+        edge_between(self.g, u, x).filter(ok).or_else(|| edge_between(self.g, x, u).filter(ok))
+    }
+
+    /// Armene ut fra `u`: `(nabo, kant)`.
+    fn arms(&self, u: u32) -> Vec<(u32, usize)> {
+        self.neighbors(u).into_iter().filter_map(|x| self.arm_edge(u, x).map(|k| (x, k))).collect()
+    }
+
     /// Nærmeste gjennomkjøringskant innen `max_m` (luftlinje) fra `p`: `(meter, kant, a, b)`.
     fn through_near(&self, p: (f32, f32), max_m: f32) -> Option<(f32, usize, u32, u32)> {
         let coords = self.svc.coords.as_slice();
@@ -1174,15 +1213,7 @@ impl Net<'_> {
             access = Some((0.0, 0.0));
             junction = Some((0.0, snapped));
         } else if self.rev.is_some() {
-            let (wk, dk) = (self.time(k, a, b), self.meters(k));
-            let (mut out_seeds, mut in_seeds) = (vec![(b, (1.0 - t) * wk, (1.0 - t) * dk)], vec![(a, t * wk, t * dk)]);
-            if let Some(j) = kb {
-                let wj = self.time(j, b, a);
-                out_seeds.push((a, t * wj, t * self.meters(j)));
-                in_seeds.push((b, (1.0 - t) * wj, (1.0 - t) * self.meters(j)));
-            }
-            let out = self.to_through(&out_seeds, true, &skip, ACCESS_MAX_S);
-            let inn = self.to_through(&in_seeds, false, &skip, ACCESS_MAX_S);
+            let (out, inn) = self.access_at(k, a, b, t, &skip);
             if let (Some(o), Some(i)) = (out, inn) {
                 access = Some((o.0 + i.0, o.1 + i.1));
             }
@@ -1301,6 +1332,22 @@ pub struct Roadside {
     pub heading_deg: Option<f32>,
     pub road_heading_deg: Option<f32>,
     pub info: WaitSpot,
+    /// Bare for `junction` ([`junction_spots`]): krysset stedet hører til.
+    pub junction: Option<Junction>,
+}
+
+/// Krysset et `junction`-sted ligger ved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Junction {
+    /// Kryssnoden (`.pp`-nummer) og koordinaten.
+    pub node: u32,
+    pub point: (f32, f32),
+    /// Kjørbare armer (uten innkjørsler og parkeringsgater): 3 = T-kryss, 4 = firevegskryss.
+    pub degree: u32,
+    /// Kjøreavstand (m) langs armen fra kryssnoden til stedet.
+    pub arm_m: f32,
+    /// Gatenavnene på armene, armen stedet ligger på først.
+    pub streets: Vec<String>,
 }
 
 /// Sideveier som kan få et munningssted: rolige kjørbare veier, ikke innkjørsel, tunnel, bru eller rundkjøring.
@@ -1309,6 +1356,65 @@ fn is_side(net: &Net, k: usize) -> bool {
     matches!(c, class::RESIDENTIAL | class::SERVICE | class::UNCLASSIFIED | class::LIVING_STREET)
         && !net.is_through(k)
         && net.flags(k) & (flag::DRIVEWAY | flag::TUNNEL | flag::BRIDGE | flag::ROUNDABOUT) == 0
+}
+
+/// En munning: kryssnoden `j`, første kant `k0` inn i sideveien, punktet (`k = a → b`, andel `t`), og
+/// gjennomkjøringsveiens retning i krysset.
+struct Mouth {
+    j: u32,
+    k0: usize,
+    k: usize,
+    a: u32,
+    b: u32,
+    t: f32,
+    p: (f32, f32),
+    road_heading: Option<f32>,
+}
+
+/// Munningene fra kryssene `nodes` med en gjennomkjøringsvei (ikke motorvei): ca. [`MOUTH_M`] inn i hver sidevei,
+/// gjennom noder uten avkjørsler.
+fn mouths(net: &Net, nodes: &[u32]) -> Vec<Mouth> {
+    let (g, coords) = (net.g, net.svc.coords.as_slice());
+    let mut out = Vec::new();
+    for &j in nodes {
+        let main: Vec<usize> = net.out(j).filter(|&k| net.is_through(k)).collect();
+        let main_in = net.in_edges(j).into_iter().filter(|&(k, _)| net.is_through(k)).map(|x| x.0);
+        let all_main: Vec<usize> = main.iter().copied().chain(main_in).collect();
+        if all_main.is_empty() || all_main.iter().all(|&k| matches!(net.class(k), class::MOTORWAY | class::MOTORWAY_LINK)) {
+            continue;
+        }
+        let road_heading = all_main.first().map(|&k| {
+            let (x, y) = if main.contains(&k) { (j, g.edge_to[k]) } else { (net.in_edges(j).iter().find(|e| e.0 == k).unwrap().1, j) };
+            bearing_deg(coords[x as usize], coords[y as usize])
+        });
+        for k0 in net.out(j) {
+            if !is_side(net, k0) {
+                continue;
+            }
+            // Følg sideveien gjennom noder uten avkjørsler til ca. MOUTH_M inn.
+            let (mut prev, mut cur, mut k, mut acc) = (j, g.edge_to[k0], k0, 0.0f32);
+            let at = loop {
+                let len = net.meters(k);
+                if acc + len >= MOUTH_M {
+                    break Some((k, prev, cur, ((MOUTH_M - acc) / len.max(1e-3)).clamp(0.0, 1.0)));
+                }
+                acc += len;
+                let nb = net.neighbors(cur);
+                let next = if nb.len() == 2 { nb.iter().copied().find(|&x| x != prev) } else { None };
+                match next.and_then(|x| edge_between(g, cur, x).map(|e| (x, e))) {
+                    Some((x, e)) if is_side(net, e) => {
+                        (prev, cur, k) = (cur, x, e);
+                    }
+                    _ => break (acc >= MOUTH_MIN_M).then_some((k, prev, cur, 1.0)),
+                }
+            };
+            let Some((k, a, b, t)) = at else { continue };
+            let (pa, pb) = (coords[a as usize], coords[b as usize]);
+            let p = (pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t);
+            out.push(Mouth { j, k0, k, a, b, t, p, road_heading });
+        }
+    }
+    out
 }
 
 /// Steder der en taxi kan stoppe rett ved gjennomkjøringsveiene innen `radius_m` (luftlinje fra
@@ -1338,53 +1444,18 @@ pub fn roadside_spots(
     nodes.sort_unstable();
 
     // Munninger: fra hvert kryss med en gjennomkjøringsvei (ikke motorvei) inn i hver sidevei.
-    for &j in &nodes {
-        let main: Vec<usize> = net.out(j).filter(|&k| net.is_through(k)).collect();
-        let main_in = net.in_edges(j).into_iter().filter(|&(k, _)| net.is_through(k)).map(|x| x.0);
-        let all_main: Vec<usize> = main.iter().copied().chain(main_in).collect();
-        if all_main.is_empty() || all_main.iter().all(|&k| matches!(net.class(k), class::MOTORWAY | class::MOTORWAY_LINK)) {
+    for Mouth { j, k0, k, a, b, t, p, road_heading } in mouths(&net, &nodes) {
+        let d = haversine_m(lat, lon, p.0, p.1);
+        if d > radius_m {
             continue;
         }
-        let road_heading = all_main.first().map(|&k| {
-            let (x, y) = if main.contains(&k) { (j, g.edge_to[k]) } else { (net.in_edges(j).iter().find(|e| e.0 == k).unwrap().1, j) };
-            bearing_deg(coords[x as usize], coords[y as usize])
-        });
-        for k0 in net.out(j) {
-            if !is_side(&net, k0) {
-                continue;
-            }
-            // Følg sideveien gjennom noder uten avkjørsler til ca. MOUTH_M inn.
-            let (mut prev, mut cur, mut k, mut acc) = (j, g.edge_to[k0], k0, 0.0f32);
-            let at = loop {
-                let len = net.meters(k);
-                if acc + len >= MOUTH_M {
-                    break Some((k, prev, cur, ((MOUTH_M - acc) / len.max(1e-3)).clamp(0.0, 1.0)));
-                }
-                acc += len;
-                let nb = net.neighbors(cur);
-                let next = if nb.len() == 2 { nb.iter().copied().find(|&x| x != prev) } else { None };
-                match next.and_then(|x| edge_between(g, cur, x).map(|e| (x, e))) {
-                    Some((x, e)) if is_side(&net, e) => {
-                        (prev, cur, k) = (cur, x, e);
-                    }
-                    _ => break (acc >= MOUTH_MIN_M).then_some((k, prev, cur, 1.0)),
-                }
-            };
-            let Some((k, a, b, t)) = at else { continue };
-            let (pa, pb) = (coords[a as usize], coords[b as usize]);
-            let p = (pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t);
-            let d = haversine_m(lat, lon, p.0, p.1);
-            if d > radius_m {
-                continue;
-            }
-            let info = net.describe(k, a, b, t, p, 0.0, p, max_loop_s);
-            if !info.stop_ok {
-                continue;
-            }
-            let kind = if net.flags(k0) & flag::PARKING_AISLE != 0 { "parking_mouth" } else { "side_street_mouth" };
-            let heading = Some(bearing_deg(coords[j as usize], p));
-            out.push(Roadside { kind, point: p, distance_m: d, heading_deg: heading, road_heading_deg: road_heading, info });
+        let info = net.describe(k, a, b, t, p, 0.0, p, max_loop_s);
+        if !info.stop_ok {
+            continue;
         }
+        let kind = if net.flags(k0) & flag::PARKING_AISLE != 0 { "parking_mouth" } else { "side_street_mouth" };
+        let heading = Some(bearing_deg(coords[j as usize], p));
+        out.push(Roadside { kind, point: p, distance_m: d, heading_deg: heading, road_heading_deg: road_heading, info, junction: None });
     }
 
     // Gateparkering på gjennomkjøringsveien: punktet på kanten nærmest spørrepunktet.
@@ -1401,7 +1472,7 @@ pub fn roadside_spots(
             let info = net.describe(k, u, v, t, p, 0.0, p, max_loop_s);
             if info.stop_ok {
                 let heading = Some(bearing_deg(coords[u as usize], coords[v as usize]));
-                out.push(Roadside { kind: "street_parking", point: p, distance_m: d, heading_deg: None, road_heading_deg: heading, info });
+                out.push(Roadside { kind: "street_parking", point: p, distance_m: d, heading_deg: None, road_heading_deg: heading, info, junction: None });
             }
         }
     }
@@ -1411,7 +1482,7 @@ pub fn roadside_spots(
         let Some((snap_m, k, a, b, snapped, t)) = net.snap(sp.lat, sp.lon) else { continue };
         let info = net.describe(k, a, b, t, snapped, snap_m, (sp.lat, sp.lon), max_loop_s);
         if info.pull_in != pull::NONE && info.pull_in <= pull::PARKING {
-            out.push(Roadside { kind: kind::name(sp.kind), point: (sp.lat, sp.lon), distance_m: d, heading_deg: None, road_heading_deg: None, info });
+            out.push(Roadside { kind: kind::name(sp.kind), point: (sp.lat, sp.lon), distance_m: d, heading_deg: None, road_heading_deg: None, info, junction: None });
         }
     }
 
@@ -1428,6 +1499,169 @@ pub fn roadside_spots(
         }
     }
     kept
+}
+
+/// Hvor langt ut på armen fra kryssnoden et `junction`-sted legges (standard), og grensene for `arm_m`.
+pub const JUNCTION_ARM_M: f32 = 10.0;
+pub const JUNCTION_ARM_MIN_M: f32 = 8.0;
+pub const JUNCTION_ARM_MAX_M: f32 = 30.0;
+/// Stans er forbudt i krysset og nærmere enn 5 m fra kanten av den kryssende kjørebanen (trafikkreglene § 17);
+/// kanten ligger ca. 3 m fra midtlinjen, så stedet holdes minst 8 m fra neste kryssnode på armen.
+const JUNCTION_CLEAR_M: f32 = 8.0;
+/// Kryss og steder så nær hverandre (eller en munning) er ett sted.
+const JUNCTION_MERGE_M: f32 = 15.0;
+/// En arm som er tjenestevei (ofte inn til garasjer eller parkering) velges bare når den sparer mer enn så mye `access_s`.
+const JUNCTION_SERVICE_S: f32 = 10.0;
+
+/// Et punkt på en arm: `(kant a → b, a, b, t, punkt, meter fra krysset)`.
+type ArmAt = (usize, u32, u32, f32, (f32, f32), f32);
+/// Rangering av armene: `(access_s med påslag, tjenestevei, enveis, kant)`, lavest først.
+type ArmKey = (f32, u8, bool, usize);
+
+/// Rolige veier et kryssted kan ligge på.
+fn is_quiet(c: u8) -> bool {
+    matches!(c, class::RESIDENTIAL | class::LIVING_STREET | class::UNCLASSIFIED | class::SERVICE)
+}
+
+/// Punktet `want_m` ut på armen fra krysset `j` mot naboen `x` (gjennom noder med to armer; innkjørsler teller
+/// ikke), men aldri nærmere neste kryss enn [`JUNCTION_CLEAR_M`]: `(kant a → b, a, b, t, punkt, meter fra krysset)`.
+/// `None` når det blir kortere enn [`JUNCTION_ARM_MIN_M`], eller armen fram til punktet går gjennom tunnel, bru,
+/// rundkjøring eller ikke er en rolig vei.
+fn arm_point(net: &Net, j: u32, x: u32, want_m: f32) -> Option<ArmAt> {
+    let mut segs: Vec<(u32, u32, usize, f32)> = Vec::new();
+    let (mut prev, mut cur, mut acc) = (j, x, 0.0f32);
+    let end_clear = loop {
+        let k = net.arm_edge(prev, cur)?;
+        let len = net.meters(k);
+        segs.push((prev, cur, k, len));
+        acc += len;
+        if acc >= want_m + JUNCTION_CLEAR_M || segs.len() > 64 {
+            break 0.0;
+        }
+        let arms = net.arms(cur);
+        match arms.len() {
+            1 => break 0.0,
+            2 if cur != j => (prev, cur) = (cur, arms.iter().find(|a| a.0 != prev).map_or(prev, |a| a.0)),
+            _ => break JUNCTION_CLEAR_M,
+        }
+    };
+    let pos = want_m.min(acc - end_clear);
+    if pos < JUNCTION_ARM_MIN_M {
+        return None;
+    }
+    let mut s = 0.0f32;
+    for &(u, v, k, len) in &segs {
+        if net.is_through(k) || !is_quiet(net.class(k)) || net.flags(k) & (flag::TUNNEL | flag::BRIDGE | flag::ROUNDABOUT) != 0 {
+            return None;
+        }
+        if s + len >= pos {
+            let f = ((pos - s) / len.max(1e-3)).clamp(0.0, 1.0);
+            let (pu, pv) = (net.svc.coords[u as usize], net.svc.coords[v as usize]);
+            let p = (pu.0 + (pv.0 - pu.0) * f, pu.1 + (pv.1 - pu.1) * f);
+            // Kanten i gangretningen når den finnes, ellers den motsatte (enveis mot krysset).
+            return Some(match edge_between(net.g, u, v) {
+                Some(e) => (e, u, v, f, p, pos),
+                None => (k, v, u, 1.0 - f, p, pos),
+            });
+        }
+        s += len;
+    }
+    None
+}
+
+/// Steder like ved kryss mellom rolige gater inne i et felt (T-kryss og firevegskryss mellom boliggater o.l.): lette
+/// å finne, og bilen kan komme fra begge kanter og snu i krysset. For hvert kryss innen `radius_m` med minst tre
+/// kjørbare armer (ikke innkjørsel, parkeringsgate eller rundkjøring), minst to av dem gater (ikke tjenestevei), og uten
+/// gjennomkjøringsvei (de har munningene i [`roadside_spots`]) legges ett sted `arm_m` (8–30 m, standard 10) ut på den
+/// armen som gir kortest kjøring inn fra og ut til gjennomkjøringsveiene (`access_s`; en tjenestevei må spare over 10 s),
+/// aldri nærmere neste kryss enn 8 m og ikke i tunnel eller på bru. Kryss
+/// som ligger innen 15 m fra hverandre er ett (det med lavest `access_s` vinner), og et sted innen 15 m fra en munning
+/// er munningen. Nærmeste først, med `WaitSpot` for punktet og [`Junction`]. Tom uten `.spots`.
+#[allow(clippy::too_many_arguments)]
+pub fn junction_spots(
+    svc: &crate::routing::RoutingService,
+    g: &CsrGraph,
+    rev: Option<&CsrGraph>,
+    dist: &[f32],
+    spots: Option<&Spots>,
+    lat: f32,
+    lon: f32,
+    radius_m: f32,
+    arm_m: f32,
+    max_loop_s: f32,
+) -> Vec<Roadside> {
+    if spots.is_none() {
+        return Vec::new();
+    }
+    let net = Net { svc, g, rev, dist, spots };
+    let coords = svc.coords.as_slice();
+    let arm_m = if arm_m.is_finite() { arm_m.clamp(JUNCTION_ARM_MIN_M, JUNCTION_ARM_MAX_M) } else { JUNCTION_ARM_M };
+    let mut nodes = svc.nodes_within(lat, lon, radius_m + arm_m + 10.0);
+    nodes.sort_unstable();
+    let skip = |k: usize| net.flags(k) & flag::DRIVEWAY != 0;
+    let through_arm = |j: u32, x: u32| [edge_between(g, j, x), edge_between(g, x, j)].into_iter().flatten().any(|k| net.is_through(k));
+    let roundabout = |j: u32| net.out(j).chain(net.in_edges(j).into_iter().map(|e| e.0)).any(|k| net.flags(k) & flag::ROUNDABOUT != 0);
+
+    // Beste arm per kryss: (access_s, kryss, armene, punktet).
+    let mut found: Vec<(f32, u32, Vec<(u32, usize)>, ArmAt)> = Vec::new();
+    for &j in &nodes {
+        let arms = net.arms(j);
+        // Minst to armer er gater (ikke tjenestevei): kryss bare mellom tjenesteveier ligger gjerne i garasje- og parkeringsanlegg.
+        let streets = arms.iter().filter(|&&(_, k)| net.class(k) != class::SERVICE).count();
+        if arms.len() < 3 || streets < 2 || arms.iter().any(|&(x, _)| through_arm(j, x)) || roundabout(j) {
+            continue;
+        }
+        let mut best: Option<(ArmKey, ArmAt)> = None;
+        for &(x, _) in &arms {
+            let Some(at) = arm_point(&net, j, x, arm_m) else { continue };
+            let (k, a, b, t) = (at.0, at.1, at.2, at.3);
+            let service = net.class(k) == class::SERVICE;
+            let access = match net.access_at(k, a, b, t, &skip) {
+                (Some(o), Some(i)) => o.0 + i.0 + if service { JUNCTION_SERVICE_S } else { 0.0 },
+                _ => f32::INFINITY,
+            };
+            // Kortest inn og ut (tjenestevei med påslag); så gate før tjenestevei, toveis før enveis.
+            let key = (access, service as u8, edge_between(g, b, a).is_none(), k);
+            if best.as_ref().is_none_or(|(bk, _)| key.0 < bk.0 - 1e-3 || ((key.0 - bk.0).abs() <= 1e-3 && (key.1, key.2, key.3) < (bk.1, bk.2, bk.3))) {
+                best = Some((key, at));
+            }
+        }
+        if let Some((key, at)) = best {
+            found.push((key.0, j, arms, at));
+        }
+    }
+    found.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+
+    let mut near_nodes = svc.nodes_within(lat, lon, radius_m + arm_m + MOUTH_M + JUNCTION_MERGE_M + 10.0);
+    near_nodes.sort_unstable();
+    let mouth_pts: Vec<(f32, f32)> = mouths(&net, &near_nodes).into_iter().map(|m| m.p).collect();
+    let close = |p: (f32, f32), q: (f32, f32)| haversine_m(p.0, p.1, q.0, q.1) < JUNCTION_MERGE_M;
+    let mut out: Vec<Roadside> = Vec::new();
+    for (_, j, arms, (k, a, b, t, p, pos)) in found {
+        let jp = coords[j as usize];
+        let merged = out.iter().any(|r| r.junction.as_ref().is_some_and(|x| close(x.point, jp)) || close(r.point, p));
+        if merged || mouth_pts.iter().any(|&m| close(m, p)) {
+            continue;
+        }
+        let info = net.describe(k, a, b, t, p, 0.0, p, max_loop_s);
+        if !info.stop_ok {
+            continue;
+        }
+        let mut streets: Vec<String> = info.name.iter().cloned().collect();
+        for &(x, e) in &arms {
+            let (u, v) = if g.edge_to[e] == x { (j, x) } else { (x, j) };
+            if let Some(n) = net.edge_name(e, u, v).filter(|n| !streets.contains(n)) {
+                streets.push(n);
+            }
+        }
+        let junction = Junction { node: j, point: jp, degree: arms.len() as u32, arm_m: pos, streets };
+        let (d, heading) = (haversine_m(lat, lon, p.0, p.1), Some(bearing_deg(jp, p)));
+        out.push(Roadside { kind: "junction", point: p, distance_m: d, heading_deg: heading, road_heading_deg: None, info, junction: Some(junction) });
+    }
+    // Kryssene ble hentet litt utenfor radien (punktet kan ligge innenfor); bare punkter innenfor tas med.
+    out.retain(|r| r.distance_m <= radius_m);
+    out.sort_by(|x, y| x.distance_m.total_cmp(&y.distance_m));
+    out
 }
 
 #[cfg(test)]

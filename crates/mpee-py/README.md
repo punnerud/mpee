@@ -287,6 +287,28 @@ At Radarveien 15 in Oslo the ring deep in the estate has `access_s` 55 s / 462 m
 mouths of the side streets off Raschs vei 4.8 s / 40 m; `wait_spots` for 10 points plus
 `roadside_spots` takes 1.5 ms (warm, median).
 
+0.5.4 adds pickup points next to junctions *inside* an estate (T-junctions and crossings
+between residential streets): easy to find, and the taxi can come from either side and turn
+in the junction. Norwegian traffic rules forbid stopping in a junction or within 5 m of the
+crossing carriageway, so the point sits `arm_m` out on one arm:
+
+```python
+r.junction_spots(lat, lon, radius_m=150, arm_m=10)   # nearest first; each a wait_spot dict for
+    # the point + kind="junction", lat, lon, distance_m, heading_deg (out along the arm),
+    # junction_point, junction_degree (drivable arms: 3 = T), arm_m, arm_name, streets
+```
+
+A junction needs at least 3 drivable arms (no driveways or parking aisles, no roundabout),
+at least 2 of them streets (not `service`), and no through road (those already have a
+`side_street_mouth` in `roadside_spots`). The arm is the one with the lowest `access_s`,
+i.e. toward the through road (a `service` arm must save more than 10 s). The point is never
+closer than 8 m to the next junction node, and never in a tunnel or on a bridge. Junctions
+within 15 m of each other count as one, and a point within 15 m of a mouth is dropped. Street
+names along arms are also better in 0.5.4: driveways no longer make a node a junction, and
+at a junction between equal roads the name walk goes straight on (at most 30 degrees off)
+instead of taking an arbitrary arm. At Radarveien 30/49/69 the nearest junction point is
+13–27 m from the address; `junction_spots` takes 0.2–1.0 ms (warm).
+
 `table()` returns the route-choice weight (like `weight_s`); use `route()` /
 `route_many()` when you need the true duration and the ferry legs.
 `solve()` also accepts top-level VROOM `shipments` (pickup before delivery in

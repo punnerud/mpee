@@ -327,6 +327,26 @@ fn wait_dict<'py>(py: Python<'py>, w: dijeng::spots::WaitSpot, spots: Option<&di
     Ok(d)
 }
 
+/// Python-dict for et sted fra `roadside_spots`/`junction_spots`: `wait_spot`-dicten for punktet pluss stedet.
+fn roadside_dict<'py>(py: Python<'py>, r: dijeng::spots::Roadside, spots: Option<&dijeng::spots::Spots>) -> PyResult<Bound<'py, PyDict>> {
+    let arm_name = r.info.name.clone();
+    let d = wait_dict(py, r.info, spots)?;
+    d.set_item("kind", r.kind)?;
+    d.set_item("lat", r.point.0)?;
+    d.set_item("lon", r.point.1)?;
+    d.set_item("distance_m", r.distance_m)?;
+    d.set_item("heading_deg", r.heading_deg)?;
+    d.set_item("road_heading_deg", r.road_heading_deg)?;
+    if let Some(j) = r.junction {
+        d.set_item("junction_point", j.point)?;
+        d.set_item("junction_degree", j.degree)?;
+        d.set_item("arm_m", j.arm_m)?;
+        d.set_item("arm_name", arm_name)?;
+        d.set_item("streets", j.streets)?;
+    }
+    Ok(d)
+}
+
 /// Python-dict for et rutesvar (felles for `route` og `route_many`).
 fn route_dict<'py>(
     py: Python<'py>,
@@ -857,14 +877,48 @@ impl Router {
         });
         let out = PyList::empty_bound(py);
         for r in found {
-            let d = wait_dict(py, r.info, self.spots.as_ref())?;
-            d.set_item("kind", r.kind)?;
-            d.set_item("lat", r.point.0)?;
-            d.set_item("lon", r.point.1)?;
-            d.set_item("distance_m", r.distance_m)?;
-            d.set_item("heading_deg", r.heading_deg)?;
-            d.set_item("road_heading_deg", r.road_heading_deg)?;
-            out.append(d)?;
+            out.append(roadside_dict(py, r, self.spots.as_ref())?)?;
+        }
+        Ok(out)
+    }
+
+    /// Steder like ved kryss mellom rolige gater inne i et felt (T-kryss og firevegskryss mellom boliggater,
+    /// tjenesteveier o.l.) innen `radius_m` (luftlinje): lette å finne, og bilen kan komme fra begge kanter og snu i
+    /// krysset. Kryss med minst tre kjørbare armer (ikke innkjørsel, parkeringsgate eller rundkjøring) og uten
+    /// gjennomkjøringsvei (de har `side_street_mouth` i `roadside_spots`) gir ett sted `arm_m` (8–30 m, standard 10;
+    /// stans er forbudt i krysset og nærmere enn 5 m fra kanten av kryssende kjørebane) ut på armen med kortest
+    /// kjøring inn fra og ut til gjennomkjøringsveiene (`access_s`), aldri nærmere neste kryss enn 8 m, ikke i tunnel
+    /// eller på bru. Kryss innen 15 m fra hverandre er ett, og et sted innen 15 m fra en munning tas ikke med.
+    /// Nærmeste først; hver er en `wait_spot`-dict for punktet pluss `kind` (`junction`), `lat`, `lon`, `distance_m`,
+    /// `heading_deg` (fra krysset ut langs armen), `road_heading_deg` (`None`), `junction_point` (lat, lon),
+    /// `junction_degree` (kjørbare armer: 3 = T-kryss), `arm_m` (meter fra kryssnoden), `arm_name` (gata stedet
+    /// ligger i) og `streets` (gatenavnene i krysset, armen først). Tom uten `.spots`. Nytt i 0.5.4. GIL slippes.
+    #[pyo3(signature = (lat, lon, radius_m = 150.0, arm_m = 10.0, max_loop_s = 120.0))]
+    fn junction_spots<'py>(&self, py: Python<'py>, lat: f32, lon: f32, radius_m: f32, arm_m: f32, max_loop_s: f32) -> PyResult<Bound<'py, PyList>> {
+        if !(radius_m.is_finite() && (0.0..=1000.0).contains(&radius_m)) {
+            return Err(PyValueError::new_err("radius_m må være mellom 0 og 1000"));
+        }
+        if !(arm_m.is_finite() && (8.0..=30.0).contains(&arm_m)) {
+            return Err(PyValueError::new_err("arm_m må være mellom 8 og 30"));
+        }
+        let max_loop_s = check_loop(max_loop_s)?;
+        let found = py.allow_threads(|| {
+            dijeng::spots::junction_spots(
+                &self.routing,
+                &self._pp.graph,
+                Some(&self._pp.reverse),
+                self._pp.edge_dist.as_slice(),
+                self.spots.as_ref(),
+                lat,
+                lon,
+                radius_m,
+                arm_m,
+                max_loop_s,
+            )
+        });
+        let out = PyList::empty_bound(py);
+        for r in found {
+            out.append(roadside_dict(py, r, self.spots.as_ref())?)?;
         }
         Ok(out)
     }
