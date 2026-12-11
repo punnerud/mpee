@@ -987,6 +987,44 @@ impl Router {
         self.routing.coords[csr as usize]
     }
 
+    /// Nærmeste punkt på gata `name` innen `max_m` meter fra (lat, lon): `(lat, lon, avstand_m)`, eller `None`
+    /// når navnet ikke finnes på kartet, ingen kant av gata er nær nok, eller kartet mangler `.names`.
+    ///
+    /// Navnet må være likt (uten forskjell på store/små bokstaver og mellomrom), ikke en delstreng. Punktet kan
+    /// ligge midt på en kant (projisert), ikke bare i en node; `distances_from` starter da fra begge endene av
+    /// gatekanten. Med `node=True` er svaret i stedet noden på gata nærmest det punktet, til `table` (som
+    /// snapper til nærmeste node).
+    /// Brukes til å starte gangavstanden på gata i den søkte adressen i stedet for nærmeste vei, som kan være en
+    /// nabos. Nytt i 0.5.5. GIL slippes.
+    #[pyo3(signature = (lat, lon, name, max_m = 80.0, node = false))]
+    fn snap_street(&self, py: Python<'_>, lat: f32, lon: f32, name: &str, max_m: f32, node: bool) -> Option<(f32, f32, f32)> {
+        let names = self.routing.names()?;
+        let g = &self._pp.graph;
+        let coords = self.routing.coords.as_slice();
+        py.allow_threads(|| {
+            if node {
+                dijeng::names::snap_to_street_node(names, g.head.as_slice(), g.edge_to.as_slice(), coords, lat, lon, name, max_m)
+                    .map(|(_, la, lo, d)| (la, lo, d))
+            } else {
+                dijeng::names::snap_to_street(names, g.head.as_slice(), g.edge_to.as_slice(), coords, lat, lon, name, max_m)
+            }
+        })
+    }
+
+    /// Korte avstander fra (lat, lon) til hvert punkt i `points` langs grafen, med et avgrenset Dijkstra-søk i
+    /// `.pp` (ikke CH): `[(meter, vekt_s, snap_m) | None]` i samme rekkefølge, `None` når punktet ikke nås innen
+    /// `max_m` meter. Start og mål snappes til endene av nærmeste kant (og kanter høyst 10 m lenger unna, med
+    /// stykket langs kanten) og til noder høyst 10 m lenger unna enn grafen (høyst 8, med luftlinjen). Da velges
+    /// gata i stedet for et fortau som er kartlagt for seg (og bare koblet ved overgangene), og et punkt midt på
+    /// en lang gatekant kan gå begge veier. `snap_m` er målets avstand til grafen (bruk `snap()` for starten). `vekt_s` er rutevalgets vekt (med adgangsfaktor). Til gangavstander på gangkartet:
+    /// 1×40 tar ca. 1–3 ms der `table()` bruker ca. 80 ms. Nytt i 0.5.5. GIL slippes.
+    #[pyo3(signature = (lat, lon, points, max_m = 3000.0))]
+    fn distances_from(&self, py: Python<'_>, lat: f32, lon: f32, points: Vec<(f32, f32)>, max_m: f32) -> Vec<Option<(f32, f32, f32)>> {
+        let pp = &self._pp;
+        let svc = &self.routing;
+        py.allow_threads(|| dijeng::walk::distances_from(svc, &pp.graph, pp.edge_dist.as_slice(), lat, lon, &points, max_m.max(0.0)))
+    }
+
     /// Reverse-geocode: the street name nearest to a (lat, lon). Returns the
     /// street name string, or `None` if no `.names` sidecar is loaded or the
     /// nearest road node has no name. The sidecar is produced automatically by

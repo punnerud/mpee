@@ -827,6 +827,11 @@ fn read_way(w: &osmpbf::Way, profile: &ProfileSpec, acc: &mut ParseAcc) {
             "hgv" => t.hgv = Some(v),
             "motorcycle" => t.motorcycle = Some(v),
             "capacity:cars" | "capacity:motorcar" => t.capacity_cars = Some(v),
+            // Bare gangprofilen leser disse (privat grunn, innkjørsler, områder, motortrafikkvei).
+            "foot" => t.foot = Some(v),
+            "service" => t.service = Some(v),
+            "area" => t.area = v == "yes",
+            "motorroad" => t.motorroad = v == "yes",
             _ if k.starts_with("charge:motor") || k.starts_with("charge:car") => t.car_charge = true,
             _ => NodeAddr::read(k, v, &mut addr),
         }

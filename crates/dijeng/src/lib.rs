@@ -58,5 +58,7 @@ pub mod isochrone;
 // RoutingService::trip is native-gated.
 #[cfg(feature = "native")]
 pub mod matching;
+#[cfg(feature = "native")]
+pub mod walk;
 pub mod trip;
 pub mod wordladder;

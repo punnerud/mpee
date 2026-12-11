@@ -455,7 +455,14 @@ fn read_way(w: &osmpbf::Way, profile: &ProfileSpec, acc: &mut Acc) {
             "taxi" => t.taxi = Some(v),
             "tunnel" => tunnel = !falsy(v),
             "bridge" => bridge = !falsy(v),
-            "service" => service = Some(v),
+            "service" => {
+                service = Some(v);
+                t.service = Some(v);
+            }
+            // Samme merker som osm::read_way gir gangprofilen, så kantene stemmer med `.pp`.
+            "foot" => t.foot = Some(v),
+            "area" => t.area = v == "yes",
+            "motorroad" => t.motorroad = v == "yes",
             "name" => name = Some(v),
             "amenity" => area |= v == "taxi" || v == "parking",
             "parking:both" | "parking:left" | "parking:right" => street_parking |= is_street_parking_value(v),

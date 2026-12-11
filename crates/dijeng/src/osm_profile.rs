@@ -23,8 +23,9 @@ pub enum Profile {
     Motorcycle,
     /// Bicycle: avoids motorways, prefers cycleway/track, ignores `maxspeed`.
     Bicycle,
-    /// Pedestrian: avoids motorways/trunks, includes pedestrian/footway,
-    /// constant 5 km/h.
+    /// Pedestrian: footway/path/steps/pedestrian and ordinary roads, constant
+    /// 5 km/h. Respects `foot`/`access` (private land is not walkable) and
+    /// ignores `oneway`; see [`foot_classify`].
     Foot,
 }
 
@@ -309,6 +310,14 @@ pub struct WayTags<'a> {
     pub car_charge: bool,
     /// `capacity:cars` eller `capacity:motorcar`.
     pub capacity_cars: Option<&'a str>,
+    /// `foot=*` (bare gangprofilen leser det).
+    pub foot: Option<&'a str>,
+    /// `service=*` (driveway, parking_aisle …; bare gangprofilen leser det).
+    pub service: Option<&'a str>,
+    /// `area=yes`: veien er et område (plass, gårdsrom), ikke en linje å gå langs.
+    pub area: bool,
+    /// `motorroad=yes` (motortrafikkvei: forbudt for gående i Norge).
+    pub motorroad: bool,
 }
 
 impl WayTags<'_> {
@@ -722,6 +731,7 @@ impl ProfileSpec {
     /// har gjort: bare `highway` teller, ingen ferjer og ingen adgangsregler.
     pub fn classify(&self, t: &WayTags) -> Option<WayClass> {
         match self {
+            ProfileSpec::Builtin(Profile::Foot) => foot_classify(t),
             ProfileSpec::Builtin(p) => {
                 let h = t.highway?;
                 p.accepts(h).then(|| WayClass::Road {
@@ -746,6 +756,51 @@ impl ProfileSpec {
             ProfileSpec::Builtin(_) => (20.0, 600.0),
         }
     }
+}
+
+/// Tidsfaktor for gange på innkjørsler (`service=driveway`) uten eget `foot`-merke.
+/// En innkjørsel fører nesten alltid bare til ett hus; faktoren gjør at den ikke
+/// blir en snarvei gjennom en tomt, men den kan fortsatt brukes helt fram til døra.
+pub const FOOT_DRIVEWAY_FACTOR: f32 = 3.0;
+
+/// Gangprofilen (innebygd `foot`) for norske forhold. Bare `highway` + adgang teller:
+///
+/// - Gangveier, stier, trapper, gågater, gatetun, boliggater, tjenesteveier,
+///   skogsbilveier, sykkelveier og vanlige veier (fortau er sjelden kartlagt
+///   for seg, så `primary`–`tertiary` må med).
+/// - Motorvei bare med `foot=yes/designated/permissive`. Stamvei (`trunk`) er med
+///   unntatt motortrafikkvei (`motorroad=yes`) eller `foot=no`, siden riksveier i
+///   bygdene ofte er eneste vei mellom husene.
+/// - `foot=no/private/use_sidepath` stenger alltid. `foot=yes/designated/permissive`
+///   åpner selv om `access=private/no`.
+/// - Uten `foot`: `access=private/no/military` stenger (privat grunn, også
+///   private innkjørsler og hagestier som er merket).
+/// - Områder (`area=yes`) er ute: kanten rundt en plass er ingen ekte gangvei.
+/// - `oneway` gjelder ikke gående. Innkjørsler uten `foot`-merke får
+///   [`FOOT_DRIVEWAY_FACTOR`] i rutevalget.
+pub fn foot_classify(t: &WayTags) -> Option<WayClass> {
+    let h = t.highway?;
+    if t.area {
+        return None;
+    }
+    let foot_yes = t.foot.is_some_and(|v| matches!(v, "yes" | "designated" | "permissive" | "official" | "true" | "1"));
+    let foot_no = t.foot.is_some_and(|v| matches!(v, "no" | "private" | "use_sidepath" | "false" | "0"));
+    if foot_no {
+        return None;
+    }
+    let class_ok = match h {
+        "motorway" | "motorway_link" => foot_yes,
+        "trunk" | "trunk_link" => foot_yes || !t.motorroad,
+        _ => Profile::Foot.accepts(h),
+    };
+    if !class_ok {
+        return None;
+    }
+    if !foot_yes && t.access.is_some_and(|v| matches!(v, "private" | "no" | "military" | "false" | "0")) {
+        return None;
+    }
+    let factor = if t.service == Some("driveway") && t.foot.is_none() { FOOT_DRIVEWAY_FACTOR } else { 1.0 };
+    Some(WayClass::Road { speed_kmh: Profile::Foot.speed_kmh(h, t.maxspeed), dir: Dir::Both, factor })
 }
 
 // ============================================================================
@@ -934,7 +989,10 @@ mod tests {
                 "capacity:cars" | "capacity:motorcar" => t.capacity_cars = Some(v),
                 "oneway" => t.oneway = if v == "yes" { Dir::Forward } else { Dir::Both },
                 "junction" => t.roundabout = v == "roundabout",
-                "foot" => {}
+                "foot" => t.foot = Some(v),
+                "service" => t.service = Some(v),
+                "area" => t.area = v == "yes",
+                "motorroad" => t.motorroad = v == "yes",
                 k if k.starts_with("charge:") => t.car_charge |= k.starts_with("charge:motor") || k.starts_with("charge:car"),
                 _ => panic!("ukjent merke {k}"),
             }
@@ -1059,6 +1117,96 @@ mod tests {
         assert_eq!(dir(&[("highway", "residential")]), Dir::Both);
         assert_eq!(dir(&[("highway", "residential"), ("oneway", "yes")]), Dir::Forward);
         assert_eq!(b.classify(&tags(&[("highway", "footway")])), None);
+    }
+
+    fn walk(kv: &[(&str, &str)]) -> Option<f32> {
+        match ProfileSpec::Builtin(Profile::Foot).classify(&tags(kv)) {
+            Some(WayClass::Road { speed_kmh, dir, factor }) => {
+                assert_eq!((speed_kmh, dir), (5.0, Dir::Both), "{kv:?}");
+                Some(factor)
+            }
+            Some(other) => panic!("{other:?}"),
+            None => None,
+        }
+    }
+
+    #[test]
+    fn foot_walks_the_public_network() {
+        for h in ["footway", "path", "pedestrian", "steps", "living_street", "residential", "service", "unclassified",
+                  "track", "cycleway", "tertiary", "tertiary_link", "secondary", "primary", "road", "bridleway"] {
+            assert_eq!(walk(&[("highway", h)]), Some(1.0), "{h}");
+        }
+        // Stamvei er med (riksvei gjennom bygda), men ikke som motortrafikkvei eller med foot=no.
+        assert_eq!(walk(&[("highway", "trunk")]), Some(1.0));
+        assert_eq!(walk(&[("highway", "trunk"), ("motorroad", "yes")]), None);
+        assert_eq!(walk(&[("highway", "trunk_link"), ("foot", "no")]), None);
+        assert_eq!(walk(&[("highway", "trunk"), ("motorroad", "yes"), ("foot", "yes")]), Some(1.0));
+        // Motorvei bare med eksplisitt foot.
+        assert_eq!(walk(&[("highway", "motorway")]), None);
+        assert_eq!(walk(&[("highway", "motorway_link")]), None);
+        assert_eq!(walk(&[("highway", "motorway"), ("foot", "designated")]), Some(1.0));
+        // Ikke veier.
+        for h in ["construction", "proposed", "raceway", "bus_guideway", "abandoned"] {
+            assert_eq!(walk(&[("highway", h)]), None, "{h}");
+        }
+        assert_eq!(walk(&[("route", "ferry"), ("foot", "yes")]), None);
+        // Sykkelvei uten foot=no er gangbar; med foot=no ikke.
+        assert_eq!(walk(&[("highway", "cycleway"), ("foot", "no")]), None);
+    }
+
+    #[test]
+    fn foot_never_crosses_private_land() {
+        for access in ["private", "no", "military"] {
+            for h in ["footway", "path", "service", "residential", "track", "steps"] {
+                assert_eq!(walk(&[("highway", h), ("access", access)]), None, "{h} access={access}");
+            }
+        }
+        // Privat innkjørsel og hagesti er ute.
+        assert_eq!(walk(&[("highway", "service"), ("service", "driveway"), ("access", "private")]), None);
+        assert_eq!(walk(&[("highway", "footway"), ("access", "private")]), None);
+        assert_eq!(walk(&[("highway", "path"), ("foot", "private")]), None);
+        assert_eq!(walk(&[("highway", "residential"), ("foot", "use_sidepath")]), None);
+        // foot=yes/designated/permissive åpner privat grunn (merket offentlig gangvei).
+        for v in ["yes", "designated", "permissive"] {
+            assert_eq!(walk(&[("highway", "service"), ("access", "private"), ("foot", v)]), Some(1.0), "{v}");
+            assert_eq!(walk(&[("highway", "track"), ("access", "no"), ("foot", v)]), Some(1.0), "{v}");
+        }
+        // Begrensninger for kjøretøy gjelder ikke gående.
+        assert_eq!(walk(&[("highway", "residential"), ("motor_vehicle", "no")]), Some(1.0));
+        assert_eq!(walk(&[("highway", "service"), ("vehicle", "private")]), Some(1.0));
+        assert_eq!(walk(&[("highway", "service"), ("access", "destination")]), Some(1.0));
+        assert_eq!(walk(&[("highway", "service"), ("access", "customers")]), Some(1.0));
+        // Innkjørsel uten adgangsmerke: gangbar, men dyr i rutevalget, så den ikke blir snarvei over en tomt.
+        assert_eq!(walk(&[("highway", "service"), ("service", "driveway")]), Some(FOOT_DRIVEWAY_FACTOR));
+        assert_eq!(walk(&[("highway", "service"), ("service", "driveway"), ("foot", "yes")]), Some(1.0));
+        assert_eq!(walk(&[("highway", "service"), ("service", "parking_aisle")]), Some(1.0));
+    }
+
+    #[test]
+    fn foot_skips_areas_and_ignores_oneway() {
+        assert_eq!(walk(&[("highway", "pedestrian"), ("area", "yes")]), None);
+        assert_eq!(walk(&[("highway", "footway"), ("area", "yes")]), None);
+        assert_eq!(walk(&[("highway", "service"), ("area", "yes")]), None);
+        assert_eq!(walk(&[("highway", "pedestrian"), ("area", "no")]), Some(1.0));
+        // Gående går begge veier i enveiskjørte gater og rundkjøringer (walk() sjekker Dir::Both).
+        assert_eq!(walk(&[("highway", "residential"), ("oneway", "yes")]), Some(1.0));
+        assert_eq!(walk(&[("highway", "primary"), ("junction", "roundabout")]), Some(1.0));
+    }
+
+    #[test]
+    fn car_and_taxi_ignore_the_foot_tags() {
+        let extra: &[(&str, &str)] = &[("foot", "no"), ("service", "driveway"), ("area", "yes"), ("motorroad", "yes")];
+        for kv in [&[("highway", "residential")][..], &[("highway", "service"), ("access", "destination")][..],
+                   &[("highway", "motorway")][..], &[("highway", "footway")][..]] {
+            let mut with = kv.to_vec();
+            with.extend_from_slice(extra);
+            let car = ProfileSpec::Builtin(Profile::Car);
+            assert_eq!(car.classify(&tags(kv)), car.classify(&tags(&with)), "{kv:?}");
+            let t = taxi();
+            assert_eq!(t.classify(&tags(kv)), t.classify(&tags(&with)), "{kv:?}");
+            let b = ProfileSpec::Builtin(Profile::Bicycle);
+            assert_eq!(b.classify(&tags(kv)), b.classify(&tags(&with)), "{kv:?}");
+        }
     }
 
     #[test]

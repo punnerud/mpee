@@ -53,7 +53,7 @@ class FjordSmoke(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def test_version_and_build(self):
-        self.assertEqual(mpee.__version__, '0.5.4')
+        self.assertEqual(mpee.__version__, '0.5.5')
         # A, B, E (delt i to veier) og den umerkede bilferja F med kaibit (explicit_or_classified).
         self.assertEqual(self.built['ferries'], 6)
         self.assertTrue(pathlib.Path(self.built['ferry_path']).is_file())
@@ -132,8 +132,8 @@ class FjordSmoke(unittest.TestCase):
         self.assertEqual(fs[FERRY_B]['name'], 'Austferja')
         self.assertAlmostEqual(fs[FERRY_A]['crossing_s'], 900.0, delta=0.5)
         info = self.r.info()
-        self.assertEqual(info['version'], '0.5.4')
-        self.assertEqual(info['meta']['mpee_version'], '0.5.4')
+        self.assertEqual(info['version'], '0.5.5')
+        self.assertEqual(info['meta']['mpee_version'], '0.5.5')
         self.assertTrue(info['has_ferries'] and info['has_routing'] and info['has_names'])
         self.assertEqual(info['meta']['profile'], 'taxi')
         self.assertEqual(info['meta']['schema'], 1)

@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Syntetisk gangnett for gangprofilen (tests/foot.rs, mpee-py/tests/smoke_foot.py). To parallelle boliggater 67 m fra
+     hverandre: Radarveien (lat 60.0000) og Naboveien (lat 60.0006, enveiskjørt østover), lon 10.000–10.004. De er bare
+     koblet offentlig i vest (Vestveien) og i øst (Trappa, highway=steps). Snarveier som ikke skal brukes til fots: en
+     privat hagesti bak Radarveien 30 (footway, access=private), en privat innkjørsel fra Radarveien som ender i en sti
+     med foot=yes opp til Naboveien, en motorvei i øst og kanten rundt en gågateplass merket area=yes. Et fortau 8 m sør
+     for Radarveien (lon 10.001–10.003) er bare koblet til gata i vest, som et fortau kartlagt for seg.
+     Endre her og kjør regen.sh for å lage gangnett.osm.pbf på nytt. -->
+<osm version="0.6" generator="handskrevet">
+  <node id="100" version="1" lat="60.0000000" lon="10.0000000"/>
+  <node id="200" version="1" lat="60.0006000" lon="10.0000000"/>
+  <node id="101" version="1" lat="60.0000000" lon="10.0010000"/>
+  <node id="201" version="1" lat="60.0006000" lon="10.0010000"/>
+  <node id="102" version="1" lat="60.0000000" lon="10.0020000"/>
+  <node id="202" version="1" lat="60.0006000" lon="10.0020000"/>
+  <node id="103" version="1" lat="60.0000000" lon="10.0030000"/>
+  <node id="203" version="1" lat="60.0006000" lon="10.0030000"/>
+  <node id="104" version="1" lat="60.0000000" lon="10.0040000"/>
+  <node id="204" version="1" lat="60.0006000" lon="10.0040000"/>
+  <node id="301" version="1" lat="60.0003000" lon="10.0030000"/>
+  <node id="302" version="1" lat="60.0003000" lon="10.0010000"/>
+  <node id="602" version="1" lat="59.9999300" lon="10.0020000"/>
+  <node id="603" version="1" lat="59.9999300" lon="10.0030000"/>
+  <node id="401" version="1" lat="60.0000000" lon="10.0060000"/>
+  <node id="402" version="1" lat="60.0006000" lon="10.0060000"/>
+  <node id="501" version="1" lat="59.9990000" lon="10.0020000"/>
+  <node id="502" version="1" lat="59.9990000" lon="10.0030000"/>
+  <node id="503" version="1" lat="59.9995000" lon="10.0030000"/>
+  <way id="1" version="1">
+    <nd ref="100"/>
+    <nd ref="101"/>
+    <nd ref="102"/>
+    <nd ref="103"/>
+    <nd ref="104"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Radarveien"/>
+  </way>
+  <way id="2" version="1">
+    <nd ref="200"/>
+    <nd ref="201"/>
+    <nd ref="202"/>
+    <nd ref="203"/>
+    <nd ref="204"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Naboveien"/>
+    <tag k="oneway" v="yes"/>
+  </way>
+  <way id="3" version="1">
+    <nd ref="100"/>
+    <nd ref="200"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Vestveien"/>
+  </way>
+  <way id="4" version="1">
+    <nd ref="104"/>
+    <nd ref="204"/>
+    <tag k="highway" v="steps"/>
+    <tag k="name" v="Trappa"/>
+  </way>
+  <way id="5" version="1">
+    <nd ref="103"/>
+    <nd ref="301"/>
+    <nd ref="203"/>
+    <tag k="highway" v="footway"/>
+    <tag k="access" v="private"/>
+  </way>
+  <way id="6" version="1">
+    <nd ref="101"/>
+    <nd ref="302"/>
+    <tag k="highway" v="service"/>
+    <tag k="service" v="driveway"/>
+    <tag k="access" v="private"/>
+  </way>
+  <way id="7" version="1">
+    <nd ref="302"/>
+    <nd ref="201"/>
+    <tag k="highway" v="footway"/>
+    <tag k="foot" v="yes"/>
+  </way>
+  <way id="8" version="1">
+    <nd ref="104"/>
+    <nd ref="401"/>
+    <nd ref="402"/>
+    <nd ref="204"/>
+    <tag k="highway" v="motorway"/>
+    <tag k="name" v="Motorveien"/>
+  </way>
+  <way id="9" version="1">
+    <nd ref="102"/>
+    <nd ref="501"/>
+    <nd ref="502"/>
+    <nd ref="503"/>
+    <nd ref="102"/>
+    <tag k="highway" v="pedestrian"/>
+    <tag k="area" v="yes"/>
+    <tag k="name" v="Plassen"/>
+  </way>
+  <way id="10" version="1">
+    <nd ref="101"/>
+    <nd ref="602"/>
+    <nd ref="603"/>
+    <tag k="highway" v="footway"/>
+    <tag k="footway" v="sidewalk"/>
+  </way>
+</osm>

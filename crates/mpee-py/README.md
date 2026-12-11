@@ -239,6 +239,8 @@ r.route_alternatives(lat1, lon1, lat2, lon2, alts=2, max_stretch=0.25, max_share
 r.route_many([(lat1, lon1, lat2, lon2), ...])   # parallel, GIL released; None where no route
 r.table(sources, destinations)                  # sources × destinations (table(points) as before)
 r.suggest("karl jo", 5)                         # street-name type-ahead
+r.snap_street(lat, lon, "Radarveien", max_m=80) # nearest point on that street: (lat, lon, dist_m) | None
+r.distances_from(lat, lon, points, max_m=3000)  # short one-to-many distances: [(m, weight_s, snap_m) | None]
 r.ferries(); r.has_ferries(); r.info()          # ferry list, map metadata (.meta), has_spots
 ```
 
@@ -308,6 +310,36 @@ names along arms are also better in 0.5.4: driveways no longer make a node a jun
 at a junction between equal roads the name walk goes straight on (at most 30 degrees off)
 instead of taking an arbitrary arm. At Radarveien 30/49/69 the nearest junction point is
 13–27 m from the address; `junction_spots` takes 0.2–1.0 ms (warm).
+
+0.5.5 makes the builtin `foot` profile walk where Norwegians actually may walk, and adds
+`snap_street`, so walking distance can start on the street of the searched address instead
+of the nearest road (which may be a neighbour's, behind their garden):
+
+```python
+foot = mpee.Router("norway.osm.pbf.foot.pp", "norway.osm.pbf.foot.ch")   # Router.build(pbf, profile="foot")
+lat, lon, d = r.snap_street(59.8790, 10.8040, "Radarveien", max_m=80)   # or None; exact name, any case
+lat, lon, d = foot.snap_street(59.8790, 10.8040, "Radarveien")   # projected onto the street's nearest edge
+foot.distances_from(lat, lon, candidates, max_m=3000)   # [(metres, weight_s, snap_m) | None], bounded Dijkstra
+nlat, nlon, _ = foot.snap_street(59.8790, 10.8040, "Radarveien", node=True)  # the street's node nearest that point
+t = foot.table([(nlat, nlon)], candidates)        # same via CH: t["distances_m"] (inf = unreachable), but slower
+```
+
+`table()` snaps to the nearest node, so start it from `snap_street(..., node=True)`: the projected point
+can be nearer a node on a footpath or the neighbouring street than to the street's own nodes.
+`distances_from()` snaps both ends to the two ends of the nearest edge (and of edges at most 10 m farther,
+up to 4), adding the hop onto the edge and the stretch along it, plus every node at most 10 m farther than
+the network (up to 8, straight hop). So a point on a street with a separately mapped sidewalk (joined only
+at crossings) can use either, and a point in the middle of a long street edge can walk both ways. On the Norway foot map it takes ~1–3 ms for 1×40 where
+`table()` takes ~80 ms (CH setup over the whole graph).
+
+The foot profile takes footway, path, pedestrian, steps, living_street, residential, service,
+unclassified, track, cycleway, bridleway, road and primary–tertiary (sidewalks are rarely
+mapped separately); trunk unless `motorroad=yes`; motorway only with `foot=yes`. It drops
+`foot=no/private/use_sidepath`, `access=private/no/military` unless `foot=yes/designated/
+permissive`, and `area=yes` polygons; walkers ignore `oneway`; untagged driveways
+(`service=driveway`) cost 3× in route choice so they are never a shortcut across a plot.
+Car, taxi and bicycle are unchanged. The `.names` pool is now padded to 4 bytes; older files
+still load (the street-node tables are then copied instead of mapped).
 
 `table()` returns the route-choice weight (like `weight_s`); use `route()` /
 `route_many()` when you need the true duration and the ferry legs.

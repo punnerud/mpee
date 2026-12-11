@@ -49,7 +49,7 @@ class Spots(unittest.TestCase):
         self.assertTrue(pathlib.Path(self.built['spots_path']).is_file())
         self.assertTrue(self.r.has_spots())
         info = self.r.info()
-        self.assertEqual(info['version'], '0.5.4')
+        self.assertEqual(info['version'], '0.5.5')
         self.assertTrue(info['has_spots'])
         self.assertGreaterEqual(info['spots'], 5)
 

@@ -527,6 +527,11 @@ impl RoutingService {
         self.names = Some(names);
     }
 
+    /// Gatenavnene (`.names`), når de er lastet.
+    pub fn names(&self) -> Option<&crate::names::NameTable> {
+        self.names.as_ref()
+    }
+
     /// Whether a street-name sidecar is loaded (geocoding available).
     pub fn has_names(&self) -> bool {
         self.names.is_some()

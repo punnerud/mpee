@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 /// Øk når `.pp`/`.ch`/sidefilene endrer betydning, så gamle kart bygges på nytt.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Versjonen av MPEE som skrev kartet (følger Python-pakken).
-pub const MPEE_VERSION: &str = "0.5.4";
+pub const MPEE_VERSION: &str = "0.5.5";
 
 const FERRY_MAGIC: &[u8; 8] = b"MPEEFRY1";
 const RESTRICT_MAGIC: &[u8; 8] = b"MPEERST1";
