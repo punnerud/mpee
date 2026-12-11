@@ -164,3 +164,84 @@ fn spots_near_and_old_map_without_sidecar() {
     assert_eq!((w.class, w.flags), (class::UNKNOWN, 0));
     assert!(w.loop_s.unwrap() < 40.0 && w.spot.is_none() && w.stop_ok);
 }
+
+fn roadside(t: &Town, lat: f32, lon: f32, radius_m: f32) -> Vec<spots::Roadside> {
+    spots::roadside_spots(&t.svc, &t.pp.graph, Some(&t.pp.reverse), t.pp.edge_dist.as_slice(), t.spots.as_ref(), lat, lon, radius_m, 120.0)
+}
+
+#[test]
+fn access_from_through_roads_and_pull_in() {
+    let t = town("access");
+    // Ringen ligger ca. 170 m inn i Radarveien: lang vei inn og ut, ingen gjennomkjøringsvei innen 150 m.
+    let ring = ask(&t, 60.0018, 10.0056, 180.0);
+    let (rs, rm) = (ring.access_s.unwrap(), ring.access_m.unwrap());
+    assert!(rm > 380.0 && rm < 480.0 && rs > 30.0, "{ring:?}");
+    assert!(ring.junction_m.unwrap() > 180.0 && ring.through_m.is_none());
+    assert_eq!((ring.junction, ring.pull_in), (Some((60.0, 10.005)), spots::pull::NONE));
+    // 20 m inn fra krysset med Hovedveien: kort vei inn og ut, og gateparkering (merket på Radarveien).
+    let mouth = ask(&t, 60.0002, 10.005, 180.0);
+    assert!((mouth.junction_m.unwrap() - 22.0).abs() < 2.0 && mouth.access_s.unwrap() < 8.0, "{mouth:?}");
+    assert!((mouth.through_m.unwrap() - 22.0).abs() < 2.0);
+    assert_eq!((mouth.through_class, mouth.through_name.as_deref()), (class::TERTIARY, Some("Hovedveien")));
+    assert_eq!((mouth.pull_in, mouth.name.as_deref()), (spots::pull::STREET_PARKING, Some("Radarveien")));
+    // Lenger inn (ca. 90 m) er det ikke lenger «rett ved» hovedveien.
+    let stub = ask(&t, 60.0008, 10.005, 180.0);
+    assert!(stub.junction_m.unwrap() > 80.0 && stub.pull_in == spots::pull::NONE, "{stub:?}");
+    // På selve gjennomkjøringsveien: 0, men ingen lomme å stoppe i.
+    let main = ask(&t, 60.00002, 10.0075, 180.0);
+    assert_eq!((main.access_s, main.access_m, main.junction_m, main.through_m), (Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
+    assert_eq!((main.pull_in, main.through_name.as_deref()), (spots::pull::NONE, Some("Hovedveien")));
+    // Taxiholdeplassen ved Hovedveien og busslomma ved munningen av Stikkveien.
+    assert_eq!(ask(&t, 60.0001, 10.0035, 180.0).pull_in, spots::pull::TAXI);
+    assert_eq!(ask(&t, 59.9999, 10.008, 180.0).pull_in, spots::pull::BUS_BAY);
+    // En blindvei uten lomme 130 m inn.
+    let dead = ask(&t, 59.9988, 10.002, 180.0);
+    assert!(dead.junction_m.unwrap() > 120.0 && dead.pull_in == spots::pull::NONE, "{dead:?}");
+}
+
+#[test]
+fn roadside_spots_are_side_street_mouths_and_places_by_the_main_road() {
+    let t = town("roadside");
+    let near = roadside(&t, 60.0008, 10.005, 150.0);
+    let kinds: Vec<(&str, i32)> = near.iter().map(|r| (r.kind, r.distance_m.round() as i32)).collect();
+    // Munningen av Radarveien (20 m inn fra Hovedveien) og taxiholdeplassen; ikke ringen.
+    assert_eq!(kinds, vec![("side_street_mouth", 69), ("taxi", 114)], "{near:?}");
+    let m = &near[0];
+    assert!((m.point.0 - 60.00018).abs() < 1e-5 && (m.point.1 - 10.005).abs() < 1e-6, "{m:?}");
+    assert!(m.heading_deg.unwrap() < 1.0 || m.heading_deg.unwrap() > 359.0);
+    let rh = m.road_heading_deg.unwrap();
+    assert!((rh - 90.0).abs() < 1.0 || (rh - 270.0).abs() < 1.0, "{rh}");
+    assert_eq!((m.info.name.as_deref(), m.info.through_name.as_deref()), (Some("Radarveien"), Some("Hovedveien")));
+    assert!((m.info.junction_m.unwrap() - 20.0).abs() < 0.5 && m.info.access_s.unwrap() < 8.0);
+    assert_eq!(m.info.pull_in, spots::pull::STREET_PARKING);
+    // Munningen er mye nærmere hovedveien enn ringen er.
+    assert!(m.info.access_s.unwrap() * 5.0 < ask(&t, 60.0018, 10.0056, 180.0).access_s.unwrap());
+
+    let wide = roadside(&t, 60.0, 10.005, 300.0);
+    let got: Vec<&str> = wide.iter().map(|r| r.kind).collect();
+    assert_eq!(got, vec!["side_street_mouth", "taxi", "bus_bay", "side_street_mouth", "side_street_mouth"], "{wide:?}");
+    assert!(wide.windows(2).all(|w| w[0].distance_m <= w[1].distance_m));
+    // Blindveien og Stikkveien går sørover fra Hovedveien.
+    let south: Vec<_> = wide.iter().filter(|r| r.heading_deg.is_some_and(|h| (h - 180.0).abs() < 1.0)).collect();
+    assert_eq!(south.len(), 2);
+    let names: Vec<_> = south.iter().map(|r| r.info.name.as_deref().unwrap()).collect();
+    assert!(names.contains(&"Blindveien") && names.contains(&"Stikkveien"), "{names:?}");
+    // Parkeringsområdet har midtpunktet 67 m fra veien uten vei inn: ikke rett ved. Privat parkering er ikke med.
+    assert!(!got.contains(&"parking"));
+    // Ringveien har ingen sideveier, og kryssene i hjørnene er bare mellom gjennomkjøringsveier.
+    assert!(roadside(&t, 60.004, 10.005, 150.0).is_empty());
+}
+
+#[test]
+fn roadside_and_access_without_sidecar() {
+    let t = town("roadside-old");
+    std::fs::remove_file(&t.res.spots_path).unwrap();
+    // Uten klassene: ingen munninger, men access_s regnes med fartsgrensen for gjennomkjøring (45 km/t).
+    assert!(spots::roadside_spots(&t.svc, &t.pp.graph, Some(&t.pp.reverse), t.pp.edge_dist.as_slice(), None, 60.0, 10.005, 300.0, 120.0)
+        .is_empty());
+    let w = spots::wait_spot(&t.svc, &t.pp.graph, Some(&t.pp.reverse), t.pp.edge_dist.as_slice(), None, 60.0002, 10.005, 180.0).unwrap();
+    assert!((w.junction_m.unwrap() - 22.0).abs() < 2.0 && w.pull_in == spots::pull::SIDE_STREET, "{w:?}");
+    // Uten den omvendte grafen finnes ingen access_s.
+    let w = spots::wait_spot(&t.svc, &t.pp.graph, None, t.pp.edge_dist.as_slice(), None, 60.0018, 10.0056, 180.0).unwrap();
+    assert_eq!((w.access_s, w.junction_m), (None, None));
+}

@@ -260,10 +260,32 @@ w["highway"], w["name"], w["speed_kmh"], w["oneway"], w["is_through_road"], w["s
 w["loop_s"], w["loop_m"]   # shortest drive out of the spot and back without a U-turn on the spot
                            # (U-turns only at tagged turning circles); None above max_loop_s
 w["ring"], w["turning"], w["street_parking"], w["spot"]   # nearest tagged place within 50 m
-r.wait_spots([(lat, lon), ...])                 # parallel, GIL released (~0.3 ms for 10 points)
+r.wait_spots([(lat, lon), ...])                 # parallel, GIL released (~1 ms for 10 points)
 r.spots_near(lat, lon, radius_m=150, kinds=["taxi", "loop_road"])   # nearest first
 mpee.Router.build_spots("norway.osm.pbf", "norway.osm.pbf.taxi.pp", profile="taxi.profile")
 ```
+
+0.5.3 adds how far a spot is from the through roads (motorway..tertiary with links, or
+over 55 km/h) the taxi drives on anyway, computed at query time from the graph and
+`.spots` (no new sidecar):
+
+```python
+w["access_s"], w["access_m"]   # drive in from the nearest through road + back out (true time, no
+                               # access factor); 0 on a through road, None above 300 s each way
+w["junction_m"], w["junction"] # driving distance to the nearest junction with a through road
+w["through_m"], w["through_highway"], w["through_name"]   # straight line to it (None above 150 m)
+w["pull_in"], w["pull_in_kind"]   # can stop right by the through road: taxi | layby | bus_bay |
+                                  # parking_entrance (within 25 m) | parking (50 m) | street_parking |
+                                  # side_street (first 40 m of a side street)
+r.roadside_spots(lat, lon, radius_m=150)   # untagged too: side_street_mouth (~20 m into each side
+                                           # street from a junction), parking_mouth, street_parking,
+                                           # and tagged places by the road; each a wait_spot dict +
+                                           # kind, lat, lon, distance_m, heading_deg, road_heading_deg
+```
+
+At Radarveien 15 in Oslo the ring deep in the estate has `access_s` 55 s / 462 m, the
+mouths of the side streets off Raschs vei 4.8 s / 40 m; `wait_spots` for 10 points plus
+`roadside_spots` takes 1.5 ms (warm, median).
 
 `table()` returns the route-choice weight (like `weight_s`); use `route()` /
 `route_many()` when you need the true duration and the ferry legs.

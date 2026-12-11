@@ -208,11 +208,51 @@ impl LatLonGrid {
         }
         best.into_iter().map(|(_, id)| id).collect()
     }
+
+    /// Alle punkter innen `radius_m` (flat tilnærming) fra `(lat, lon)`, i ukjent rekkefølge.
+    /// Skanner bare cellene som overlapper boksen rundt sirkelen.
+    pub fn within(&self, lat: f32, lon: f32, radius_m: f32, coords: &[(f32, f32)]) -> Vec<u32> {
+        const M_PER_DEG: f32 = 111_195.0;
+        if self.cells.is_empty() || radius_m.is_nan() || radius_m < 0.0 {
+            return Vec::new();
+        }
+        let lon_scale = ((lat as f64).to_radians().cos() as f32).max(1e-6);
+        let (dlat, dlon) = (radius_m / M_PER_DEG, radius_m / M_PER_DEG / lon_scale);
+        let cell = |v: f32, min: f32, n: usize| (((v - min) / self.cell_size_deg).floor() as isize).clamp(0, n as isize - 1) as usize;
+        let (r0, r1) = (cell(lat - dlat, self.min_lat, self.rows), cell(lat + dlat, self.min_lat, self.rows));
+        let (c0, c1) = (cell(lon - dlon, self.min_lon, self.cols), cell(lon + dlon, self.min_lon, self.cols));
+        let r2 = radius_m * radius_m;
+        let mut out = Vec::new();
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                for &id in &self.cells[r * self.cols + c] {
+                    let (la, lo) = coords[id as usize];
+                    let (dy, dx) = ((la - lat) * M_PER_DEG, (lo - lon) * M_PER_DEG * lon_scale);
+                    if dx * dx + dy * dy <= r2 {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn within_radius() {
+        let coords = vec![(60.0, 10.0), (60.001, 10.0), (60.0, 10.002), (60.01, 10.0)];
+        let g = LatLonGrid::from_coords(&coords, 0.005);
+        let mut hits = g.within(60.0, 10.0, 150.0, &coords);
+        hits.sort();
+        // 0 m, 111 m og 111 m (0,002° lengde ved 60° N), ikke 1,1 km.
+        assert_eq!(hits, vec![0, 1, 2]);
+        assert_eq!(g.within(60.0, 10.0, 50.0, &coords), vec![0]);
+        assert!(g.within(60.0, 10.0, -1.0, &coords).is_empty());
+    }
 
     #[test]
     fn nearest_k_orders_by_distance() {

@@ -13,8 +13,12 @@
 //! [`build_for_pp`] lager filen for et kart som allerede er bygd (to raske pass over
 //! PBF-en, uten nytt CH-bygg); nodene finnes igjen i `.pp` via koordinatene, som er
 //! de samme `f32`-verdiene. [`wait_spot`] bruker filen (og klarer seg uten) til å si om
-//! et punkt er et godt sted for en taxi å vente: veiklasse, gjennomkjøringsvei, og
-//! `loop_s`, korteste tur ut fra punktet og tilbake uten å snu på stedet.
+//! et punkt er et godt sted for en taxi å vente: veiklasse, gjennomkjøringsvei,
+//! `loop_s` (korteste tur ut fra punktet og tilbake uten å snu på stedet) og hvor langt
+//! det er til og fra gjennomkjøringsveiene (`access_s`, `junction_m`, `through_m`, `pull_in`).
+//! [`roadside_spots`] finner steder rett ved gjennomkjøringsveiene, også umerkede: de første
+//! ca. 20 m av hver sidevei fra et kryss, gateparkering og merkede lommer ved veien. Alt
+//! regnes ut fra grafen og `.spots` ved spørring (ingen ny sidefil).
 //!
 //! Format (små-endian, uten serde): magi `MPEESPT1`, skjema (u32), antall noder og
 //! kanter i grafen (u32, u32), antall steder (u32), så `m` byte klasse, `m` byte
@@ -752,6 +756,53 @@ pub const STOP_KMH: f32 = 50.5;
 /// Hvor langt unna et merket sted tas med i [`WaitSpot::spot`].
 pub const SPOT_NEAR_M: f32 = 50.0;
 
+/// Lengste kjøring (s) hver vei mellom et sted og en gjennomkjøringsvei som `access_s` leter etter.
+pub const ACCESS_MAX_S: f32 = 300.0;
+/// Lengste luftlinje (m) til en gjennomkjøringsvei som `through_m` leter etter.
+pub const THROUGH_NEAR_M: f32 = 150.0;
+/// Et merket sted (lomme, busslomme, innkjøring, taxi) så nær gjennomkjøringsveien er «rett ved» den.
+pub const PULL_IN_THROUGH_M: f32 = 25.0;
+/// Et punkt i en sidevei så nær (kjøreavstand) krysset med gjennomkjøringsveien er «rett inn fra» den.
+pub const PULL_IN_JUNCTION_M: f32 = 40.0;
+/// Parkeringsområder har koordinaten midt i området, så de får litt lengre grenser.
+const PULL_IN_PARKING_M: f32 = 50.0;
+const PULL_IN_PARKING_JUNCTION_M: f32 = 60.0;
+/// Hvor langt inn i sideveien et munningssted (`roadside_spots`) legges, og korteste som godtas.
+pub const MOUTH_M: f32 = 20.0;
+const MOUTH_MIN_M: f32 = 8.0;
+
+/// Slag stopp rett ved gjennomkjøringsveien (`WaitSpot::pull_in`), best først. 0 = ingen.
+pub mod pull {
+    pub const NONE: u8 = 0;
+    pub const TAXI: u8 = 1;
+    pub const LAYBY: u8 = 2;
+    pub const BUS_BAY: u8 = 3;
+    pub const PARKING_ENTRANCE: u8 = 4;
+    pub const PARKING: u8 = 5;
+    pub const STREET_PARKING: u8 = 6;
+    pub const SIDE_STREET: u8 = 7;
+    pub const NAMES: [&str; 8] = ["", "taxi", "layby", "bus_bay", "parking_entrance", "parking", "street_parking", "side_street"];
+
+    pub fn name(p: u8) -> &'static str {
+        NAMES.get(p as usize).copied().unwrap_or("")
+    }
+
+    /// Merkede steder som er en lomme å stoppe i når de ligger ved gjennomkjøringsveien.
+    pub fn of_kind(k: u8) -> u8 {
+        use super::kind;
+        match k {
+            kind::TAXI => TAXI,
+            kind::LAYBY => LAYBY,
+            kind::BUS_BAY => BUS_BAY,
+            kind::PARKING_ENTRANCE => PARKING_ENTRANCE,
+            kind::PARKING => PARKING,
+            _ => NONE,
+        }
+    }
+}
+
+const PULL_KINDS: [u8; 5] = [kind::TAXI, kind::LAYBY, kind::BUS_BAY, kind::PARKING_ENTRANCE, kind::PARKING];
+
 /// Svar fra [`wait_spot`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct WaitSpot {
@@ -764,6 +815,7 @@ pub struct WaitSpot {
     pub edge: u32,
     pub class: u8,
     pub flags: u8,
+    /// Gatenavnet på veistykket (navnene ligger per node; i et kryss velges noden som ikke er krysset).
     pub name: Option<String>,
     /// Fart på veistykket etter profilen, uten adgangsfaktor.
     pub speed_kmh: f32,
@@ -780,6 +832,26 @@ pub struct WaitSpot {
     /// Nærmeste merkede sted innen [`SPOT_NEAR_M`] fra spørrepunktet: `(meter, sted)`.
     pub spot: Option<(f32, Spot)>,
     pub stop_ok: bool,
+    /// Adgangsfaktor > 1 på veistykket (`destination`, `customers` o.l.).
+    pub limited: bool,
+    /// Kjøring fra nærmeste gjennomkjøringsvei inn til punktet pluss fra punktet ut til en
+    /// gjennomkjøringsvei igjen (sann tid i sekunder, uten adgangsfaktor, og meter). 0 på en gjennomkjøringsvei;
+    /// `None` når en av veiene er lengre enn [`ACCESS_MAX_S`].
+    pub access_s: Option<f32>,
+    pub access_m: Option<f32>,
+    /// Kjøreavstand (m) mellom punktet og nærmeste kryss med en gjennomkjøringsvei (korteste av
+    /// inn og ut), og krysset. 0 og punktet selv på en gjennomkjøringsvei.
+    pub junction_m: Option<f32>,
+    pub junction: Option<(f32, f32)>,
+    /// Luftlinje (m) fra det snappede punktet til nærmeste gjennomkjøringsvei (høyst
+    /// [`THROUGH_NEAR_M`]), og den veiens klasse og navn.
+    pub through_m: Option<f32>,
+    pub through_class: u8,
+    pub through_name: Option<String>,
+    /// Bilen kan stoppe rett ved gjennomkjøringsveien her ([`pull`]): taxiholdeplass, lomme,
+    /// busslomme, innkjøring til parkering eller parkering innen ca. 25 m fra veien,
+    /// gateparkering på eller rett ved den, eller de første 40 m av en sidevei. 0 = nei.
+    pub pull_in: u8,
 }
 
 impl WaitSpot {
@@ -802,6 +874,15 @@ fn project(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> (f32, (f32, f32), f32
     let t = if len2 > 0.0 { (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
     let q = (a.0 + (b.0 - a.0) * t as f32, a.1 + (b.1 - a.1) * t as f32);
     (haversine_m(p.0, p.1, q.0, q.1), q, t as f32)
+}
+
+/// Kompassretning (grader fra nord) fra `a` til `b`.
+pub fn bearing_deg(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (l1, l2) = ((a.0 as f64).to_radians(), (b.0 as f64).to_radians());
+    let dl = ((b.1 - a.1) as f64).to_radians();
+    let y = dl.sin() * l2.cos();
+    let x = l1.cos() * l2.sin() - l1.sin() * l2.cos() * dl.cos();
+    (y.atan2(x).to_degrees().rem_euclid(360.0)) as f32
 }
 
 fn edge_between(g: &CsrGraph, a: u32, b: u32) -> Option<usize> {
@@ -857,12 +938,338 @@ pub fn shortest_loop(
     None
 }
 
+/// Grafen og sidefilene som spørringene trenger, samlet. `rev` er den omvendte grafen (uten den
+/// finnes verken enveiskjørte stykker der nærmeste node er enden, eller `access_s`).
+#[derive(Clone, Copy)]
+pub struct Net<'a> {
+    pub svc: &'a crate::routing::RoutingService,
+    pub g: &'a CsrGraph,
+    pub rev: Option<&'a CsrGraph>,
+    pub dist: &'a [f32],
+    pub spots: Option<&'a Spots>,
+}
+
+/// Snappet punkt: `(meter, kant, a, b, punktet, t)` der kanten er `a → b` og `t` andelen fra `a`.
+type Snap = (f32, usize, u32, u32, (f32, f32), f32);
+
+impl Net<'_> {
+    fn out(&self, u: u32) -> std::ops::Range<usize> {
+        self.g.head[u as usize] as usize..self.g.head[u as usize + 1] as usize
+    }
+
+    /// Kantene inn til `u` som `(kant i g, fra-node)`.
+    fn in_edges(&self, u: u32) -> Vec<(usize, u32)> {
+        let Some(r) = self.rev else { return Vec::new() };
+        (r.head[u as usize] as usize..r.head[u as usize + 1] as usize)
+            .filter_map(|kr| {
+                let v = r.edge_to[kr];
+                edge_between(self.g, v, u).map(|k| (k, v))
+            })
+            .collect()
+    }
+
+    fn class(&self, k: usize) -> u8 {
+        self.spots.map_or(class::UNKNOWN, |s| s.class[k])
+    }
+
+    fn flags(&self, k: usize) -> u8 {
+        self.spots.map_or(0, |s| s.flags[k])
+    }
+
+    fn meters(&self, k: usize) -> f32 {
+        self.dist.get(k).copied().unwrap_or(0.0)
+    }
+
+    /// Fart (km/t) på kanten med adgangsfaktoren med.
+    fn speed(&self, k: usize) -> f32 {
+        let w = self.g.edge_w[k];
+        if w > 0.0 {
+            self.meters(k) / w * 3.6
+        } else {
+            0.0
+        }
+    }
+
+    /// Gjennomkjøringskant: motorvei til `tertiary` med ramper, eller (klassifisert) fart over 55 km/t;
+    /// uten `.spots` fart fra 45 km/t. Samme regel som `WaitSpot::through`.
+    pub fn is_through(&self, k: usize) -> bool {
+        match self.spots {
+            Some(s) => {
+                let c = s.class[k];
+                class::is_main(c) || (c != class::UNKNOWN && self.speed(k) > THROUGH_KMH)
+            }
+            None => self.speed(k) >= THROUGH_KMH_UNKNOWN,
+        }
+    }
+
+    fn has_out_through(&self, u: u32) -> bool {
+        self.out(u).any(|k| self.is_through(k))
+    }
+
+    fn has_in_through(&self, u: u32) -> bool {
+        self.in_edges(u).iter().any(|&(k, _)| self.is_through(k))
+    }
+
+    /// Naboene til `u` i begge retninger, uten `u` selv.
+    fn neighbors(&self, u: u32) -> Vec<u32> {
+        let mut nb: Vec<u32> = self.out(u).map(|k| self.g.edge_to[k]).collect();
+        if let Some(r) = self.rev {
+            nb.extend_from_slice(&r.edge_to[r.head[u as usize] as usize..r.head[u as usize + 1] as usize]);
+        }
+        nb.retain(|&x| x != u);
+        nb.sort_unstable();
+        nb.dedup();
+        nb
+    }
+
+    /// Navnet på veistykket `k = a → b`. Navnene ligger per node, så i et kryss kan noden ha
+    /// sideveiens navn: bruk en ende som ikke er et kryss, ellers den første slike noden et par
+    /// stykker videre langs veien (samme klasse) til hver side.
+    fn edge_name(&self, k: usize, a: u32, b: u32) -> Option<String> {
+        let name = |x: u32| self.svc.node_name(x).map(str::to_string);
+        let plain = |x: u32| self.neighbors(x).len() <= 2 && self.svc.node_name(x).is_some();
+        // To kryss rett etter hverandre (forskjøvet kryss) har gjerne sideveiens navn begge to.
+        if self.svc.node_name(a) == self.svc.node_name(b) && (plain(a) || plain(b)) {
+            return name(a);
+        }
+        for (from, start) in [(a, b), (b, a)] {
+            let (mut prev, mut cur) = (from, start);
+            for _ in 0..4 {
+                if plain(cur) {
+                    return name(cur);
+                }
+                let next = self.out(cur).find(|&j| self.g.edge_to[j] != prev && self.class(j) == self.class(k));
+                let Some(j) = next else { break };
+                (prev, cur) = (cur, self.g.edge_to[j]);
+            }
+        }
+        // Ingen navngitt node uten kryss i nærheten: en ende som ikke er et kryss, kan godt være uten navn
+        // (tjenestevei); da skal ikke kryssets navn (gjennomkjøringsveien) lånes.
+        let deg2 = |x: u32| self.neighbors(x).len() <= 2;
+        if deg2(b) {
+            name(b)
+        } else if deg2(a) {
+            name(a)
+        } else {
+            name(b).or_else(|| name(a))
+        }
+    }
+
+    /// Sann kjøretid (s) på kanten `k = a → b`, uten adgangsfaktoren: en taxi som skal hente
+    /// noen, er ærend-trafikk (`destination`).
+    fn time(&self, k: usize, a: u32, b: u32) -> f32 {
+        self.g.edge_w[k] / self.svc.access_factor(a, b).max(1.0)
+    }
+
+    fn snap(&self, lat: f32, lon: f32) -> Option<Snap> {
+        let p = (lat, lon);
+        let coords = self.svc.coords.as_slice();
+        let mut best: Option<Snap> = None;
+        let mut consider = |k: usize, a: u32, b: u32| {
+            if a == b {
+                return;
+            }
+            let (d, q, t) = project(p, coords[a as usize], coords[b as usize]);
+            if best.as_ref().map_or(true, |x| d < x.0 - 1e-3 || (d <= x.0 + 1e-3 && k < x.1)) {
+                best = Some((d, k, a, b, q, t));
+            }
+        };
+        for (u, _, _) in self.svc.nearest_nodes(lat, lon, 8) {
+            for k in self.out(u) {
+                consider(k, u, self.g.edge_to[k]);
+            }
+            for (k, v) in self.in_edges(u) {
+                consider(k, v, u);
+            }
+        }
+        best
+    }
+
+    /// Kjøring mellom et punkt og nærmeste gjennomkjøringsvei. `forward`: fra punktet ut til en node
+    /// med en utgående gjennomkjøringskant; ellers baklengs, inn fra en node med en inngående.
+    /// `seeds` er `(node, sekunder, meter)` mellom punktet og nodene. Gir `(sekunder, meter, node)`.
+    fn to_through(&self, seeds: &[(u32, f32, f32)], forward: bool, skip: &dyn Fn(usize) -> bool, max_s: f32) -> Option<(f32, f32, u32)> {
+        let mut best: HashMap<u32, f32> = HashMap::new();
+        let mut heap: BinaryHeap<Reverse<(OrderedFloat<f32>, u32, OrderedFloat<f32>)>> = BinaryHeap::new();
+        for &(u, s, m) in seeds {
+            if s <= max_s && best.get(&u).map_or(true, |&b| s < b) {
+                best.insert(u, s);
+                heap.push(Reverse((OrderedFloat(s), u, OrderedFloat(m))));
+            }
+        }
+        while let Some(Reverse((OrderedFloat(c), u, OrderedFloat(m)))) = heap.pop() {
+            if best.get(&u).is_some_and(|&b| c > b) {
+                continue;
+            }
+            if (forward && self.has_out_through(u)) || (!forward && self.has_in_through(u)) {
+                return Some((c, m, u));
+            }
+            let next: Vec<(usize, u32)> =
+                if forward { self.out(u).map(|k| (k, self.g.edge_to[k])).collect() } else { self.in_edges(u) };
+            for (k, v) in next {
+                let nc = c + if forward { self.time(k, u, v) } else { self.time(k, v, u) };
+                if v == u || skip(k) || nc > max_s || best.get(&v).is_some_and(|&b| nc >= b) {
+                    continue;
+                }
+                best.insert(v, nc);
+                heap.push(Reverse((OrderedFloat(nc), v, OrderedFloat(m + self.meters(k)))));
+            }
+        }
+        None
+    }
+
+    /// Nærmeste gjennomkjøringskant innen `max_m` (luftlinje) fra `p`: `(meter, kant, a, b)`.
+    fn through_near(&self, p: (f32, f32), max_m: f32) -> Option<(f32, usize, u32, u32)> {
+        let coords = self.svc.coords.as_slice();
+        let mut best: Option<(f32, usize, u32, u32)> = None;
+        // Kantene er sjelden lengre enn 150 m i tettbygd strøk; begge ender kan da ligge utenfor `max_m`.
+        for u in self.svc.nodes_within(p.0, p.1, max_m + 150.0) {
+            for k in self.out(u) {
+                if !self.is_through(k) {
+                    continue;
+                }
+                let v = self.g.edge_to[k];
+                let d = project(p, coords[u as usize], coords[v as usize]).0;
+                if d <= max_m && best.map_or(true, |b| d < b.0 - 1e-3 || (d <= b.0 + 1e-3 && k < b.1)) {
+                    best = Some((d, k, u, v));
+                }
+            }
+        }
+        best
+    }
+
+    /// `WaitSpot` for punktet `snapped` på kanten `k = a → b` (andel `t` fra `a`); `query` er
+    /// punktet kunden står på (for `spot` og lommene).
+    #[allow(clippy::too_many_arguments)]
+    fn describe(&self, k: usize, a: u32, b: u32, t: f32, snapped: (f32, f32), snap_m: f32, query: (f32, f32), max_loop_s: f32) -> WaitSpot {
+        let (g, spots) = (self.g, self.spots);
+        let node = if t < 0.5 { a } else { b };
+        let (cls, flags) = (self.class(k), self.flags(k));
+        let factor = self.svc.access_factor(a, b);
+        let w = g.edge_w[k] / factor.max(1.0);
+        let speed_kmh = if w > 0.0 { self.meters(k) / w * 3.6 } else { 0.0 };
+        let kb = edge_between(g, b, a);
+        let oneway = kb.is_none();
+        let nb = self.neighbors(node);
+        let rank_pct = self.svc.node_rank_pct(node);
+        // CH-rangen er med i svaret, men er et svakt tegn på formnoder midt på en vei (median ca. 0,68
+        // både for primary og residential i Oslo), så den avgjør ikke gjennomkjøring.
+        let through = class::is_main(cls)
+            || speed_kmh > THROUGH_KMH
+            || (cls == class::UNKNOWN && speed_kmh >= THROUGH_KMH_UNKNOWN);
+        let turn = |x: u32| spots.is_some_and(|s| s.is_turn_node(x));
+        // Innkjørsler til private hus er ingen vei å kjøre rundt på (med mindre punktet ligger på en).
+        let own_driveway = flags & flag::DRIVEWAY != 0;
+        let skip = |j: usize| !own_driveway && spots.is_some_and(|s| s.flags[j] & flag::DRIVEWAY != 0);
+        let lp = shortest_loop(g, self.dist, node, turn, skip, max_loop_s);
+        let spot = spots.and_then(|s| s.near(query.0, query.1, SPOT_NEAR_M, &[]).into_iter().next().map(|(d, sp)| (d, sp.clone())));
+        let stop_ok = !class::is_motorway(cls)
+            && flags & (flag::TUNNEL | flag::BRIDGE | flag::ROUNDABOUT) == 0
+            && speed_kmh <= STOP_KMH;
+
+        // Hvor langt er det til og fra gjennomkjøringsveien?
+        let on_through = self.is_through(k) || kb.is_some_and(|j| self.is_through(j));
+        let (mut access, mut junction) = (None, None);
+        if on_through {
+            access = Some((0.0, 0.0));
+            junction = Some((0.0, snapped));
+        } else if self.rev.is_some() {
+            let (wk, dk) = (self.time(k, a, b), self.meters(k));
+            let (mut out_seeds, mut in_seeds) = (vec![(b, (1.0 - t) * wk, (1.0 - t) * dk)], vec![(a, t * wk, t * dk)]);
+            if let Some(j) = kb {
+                let wj = self.time(j, b, a);
+                out_seeds.push((a, t * wj, t * self.meters(j)));
+                in_seeds.push((b, (1.0 - t) * wj, (1.0 - t) * self.meters(j)));
+            }
+            let out = self.to_through(&out_seeds, true, &skip, ACCESS_MAX_S);
+            let inn = self.to_through(&in_seeds, false, &skip, ACCESS_MAX_S);
+            if let (Some(o), Some(i)) = (out, inn) {
+                access = Some((o.0 + i.0, o.1 + i.1));
+            }
+            junction = [out, inn]
+                .into_iter()
+                .flatten()
+                .min_by(|x, y| x.1.total_cmp(&y.1))
+                .map(|(_, m, n)| (m, self.svc.coords[n as usize]));
+        }
+        let near_road = if on_through { Some((0.0, k, a, b)) } else { self.through_near(snapped, THROUGH_NEAR_M) };
+        let (through_class, through_name) = match near_road {
+            Some((_, j, x, y)) if on_through && !self.is_through(j) => (self.class(kb.unwrap()), self.edge_name(kb.unwrap(), y, x)),
+            Some((_, j, x, y)) => (self.class(j), self.edge_name(j, x, y)),
+            None => (class::UNKNOWN, None),
+        };
+        let through_m = near_road.map(|x| x.0);
+
+        // Kan bilen stoppe rett ved gjennomkjøringsveien?
+        let jm = junction.map(|j| j.0);
+        let close = |through_lim: f32, junction_lim: f32| {
+            on_through || through_m.is_some_and(|d| d <= through_lim) || jm.is_some_and(|d| d <= junction_lim)
+        };
+        let mut pull_in = pull::NONE;
+        let mut take = |p: u8| {
+            if p != pull::NONE && (pull_in == pull::NONE || p < pull_in) {
+                pull_in = p;
+            }
+        };
+        if let Some(s) = spots {
+            for (d, sp) in s.near(query.0, query.1, PULL_IN_PARKING_M, &PULL_KINDS) {
+                let parking = sp.kind == kind::PARKING;
+                let (near_m, junction_lim) =
+                    if parking { (PULL_IN_PARKING_M, PULL_IN_PARKING_JUNCTION_M) } else { (PULL_IN_THROUGH_M, PULL_IN_JUNCTION_M) };
+                // Stedet selv må ligge ved veien: det snappede punktet er ikke langt unna, og det er nær
+                // gjennomkjøringsveien (luftlinje eller kjøring fra krysset).
+                if d <= near_m && snap_m <= near_m && close(near_m, junction_lim) {
+                    take(pull::of_kind(sp.kind));
+                }
+            }
+        }
+        if flags & flag::STREET_PARKING != 0 && stop_ok && close(0.0, PULL_IN_JUNCTION_M) {
+            take(pull::STREET_PARKING);
+        }
+        if flags & flag::PARKING_AISLE != 0 && jm.is_some_and(|d| d <= PULL_IN_PARKING_JUNCTION_M) {
+            take(pull::PARKING);
+        }
+        if !on_through && stop_ok && !own_driveway && jm.is_some_and(|d| d <= PULL_IN_JUNCTION_M) {
+            take(pull::SIDE_STREET);
+        }
+
+        WaitSpot {
+            snapped,
+            snap_m,
+            node,
+            edge: k as u32,
+            class: cls,
+            flags,
+            name: self.edge_name(k, a, b),
+            speed_kmh,
+            oneway,
+            degree: nb.len() as u32,
+            rank_pct,
+            through,
+            loop_s: lp.map(|x| x.0),
+            loop_m: lp.map(|x| x.1),
+            spot,
+            stop_ok,
+            limited: factor > 1.0,
+            access_s: access.map(|x| x.0),
+            access_m: access.map(|x| x.1),
+            junction_m: jm,
+            junction: junction.map(|j| j.1),
+            through_m,
+            through_class,
+            through_name,
+            pull_in,
+        }
+    }
+}
+
 /// Hvor godt egnet er punktet `(lat, lon)` for en taxi å vente/hente på? Snapper til
 /// nærmeste kjørbare veistykke (i snappenettet til `svc`, så samme veier som `route`) og
-/// gir veiklasse, fart, enveis, gjennomkjøring, `loop_s` og nærmeste merkede sted.
+/// gir veiklasse, fart, enveis, gjennomkjøring, `loop_s`, nærmeste merkede sted og hvor
+/// langt det er til gjennomkjøringsveiene (`access_s`, `junction_m`, `through_m`, `pull_in`).
 /// `g`/`dist` er `.pp`-grafen og kantlengdene, `rev` den omvendte grafen (for enveiskjørte
-/// stykker der den nærmeste noden er enden). `spots` kan mangle (eldre kart): da er klassen
-/// ukjent og gjennomkjøring avgjøres av fart og CH-rang. `None` når grafen er tom.
+/// stykker der den nærmeste noden er enden, og for `access_s`). `spots` kan mangle (eldre kart):
+/// da er klassen ukjent og gjennomkjøring avgjøres av fart. `None` når grafen er tom.
 #[allow(clippy::too_many_arguments)]
 pub fn wait_spot(
     svc: &crate::routing::RoutingService,
@@ -874,79 +1281,153 @@ pub fn wait_spot(
     lon: f32,
     max_loop_s: f32,
 ) -> Option<WaitSpot> {
-    let p = (lat, lon);
+    let net = Net { svc, g, rev, dist, spots };
+    let (snap_m, k, a, b, snapped, t) = net.snap(lat, lon)?;
+    Some(net.describe(k, a, b, t, snapped, snap_m, (lat, lon), max_loop_s))
+}
+
+/// Et sted rett ved gjennomkjøringsveien fra [`roadside_spots`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Roadside {
+    /// `side_street_mouth` (ca. 20 m inn i en sidevei fra krysset), `parking_mouth` (det samme inn
+    /// i en parkeringsgate), `street_parking` (gateparkering på gjennomkjøringsveien) eller slaget
+    /// til et merket sted (`taxi`, `layby`, `bus_bay`, `parking_entrance`, `parking`).
+    pub kind: &'static str,
+    /// Der bilen stopper (og kunden går til).
+    pub point: (f32, f32),
+    /// Luftlinje fra spørrepunktet.
+    pub distance_m: f32,
+    /// Munninger: retningen fra krysset inn i sideveien, og gjennomkjøringsveiens retning i krysset.
+    pub heading_deg: Option<f32>,
+    pub road_heading_deg: Option<f32>,
+    pub info: WaitSpot,
+}
+
+/// Sideveier som kan få et munningssted: rolige kjørbare veier, ikke innkjørsel, tunnel, bru eller rundkjøring.
+fn is_side(net: &Net, k: usize) -> bool {
+    let c = net.class(k);
+    matches!(c, class::RESIDENTIAL | class::SERVICE | class::UNCLASSIFIED | class::LIVING_STREET)
+        && !net.is_through(k)
+        && net.flags(k) & (flag::DRIVEWAY | flag::TUNNEL | flag::BRIDGE | flag::ROUNDABOUT) == 0
+}
+
+/// Steder der en taxi kan stoppe rett ved gjennomkjøringsveiene innen `radius_m` (luftlinje fra
+/// punktet til stedet), også der OSM ikke har merket noe: ca. [`MOUTH_M`] inn i hver sidevei
+/// (boliggate, tjenestevei, `unclassified`, gatetun; ikke innkjørsel) fra et kryss med en
+/// gjennomkjøringsvei, gateparkering langs gjennomkjøringsveien, og merkede steder (taxi, lomme,
+/// busslomme, innkjøring, parkering) som ligger rett ved den (`pull_in`). Nærmeste først, med
+/// `WaitSpot` for hvert sted. Tom uten `.spots` (klassene trengs for å skille sidevei fra hovedvei).
+#[allow(clippy::too_many_arguments)]
+pub fn roadside_spots(
+    svc: &crate::routing::RoutingService,
+    g: &CsrGraph,
+    rev: Option<&CsrGraph>,
+    dist: &[f32],
+    spots: Option<&Spots>,
+    lat: f32,
+    lon: f32,
+    radius_m: f32,
+    max_loop_s: f32,
+) -> Vec<Roadside> {
+    let Some(s) = spots else { return Vec::new() };
+    let net = Net { svc, g, rev, dist, spots };
     let coords = svc.coords.as_slice();
-    // (meter, kant, a, b, t)
-    let mut best: Option<(f32, usize, u32, u32, (f32, f32), f32)> = None;
-    let consider = |k: usize, a: u32, b: u32, best: &mut Option<(f32, usize, u32, u32, (f32, f32), f32)>| {
-        if a == b {
-            return;
+    let q = (lat, lon);
+    let mut out: Vec<Roadside> = Vec::new();
+    let mut nodes = svc.nodes_within(lat, lon, radius_m + MOUTH_M + 10.0);
+    nodes.sort_unstable();
+
+    // Munninger: fra hvert kryss med en gjennomkjøringsvei (ikke motorvei) inn i hver sidevei.
+    for &j in &nodes {
+        let main: Vec<usize> = net.out(j).filter(|&k| net.is_through(k)).collect();
+        let main_in = net.in_edges(j).into_iter().filter(|&(k, _)| net.is_through(k)).map(|x| x.0);
+        let all_main: Vec<usize> = main.iter().copied().chain(main_in).collect();
+        if all_main.is_empty() || all_main.iter().all(|&k| matches!(net.class(k), class::MOTORWAY | class::MOTORWAY_LINK)) {
+            continue;
         }
-        let (d, q, t) = project(p, coords[a as usize], coords[b as usize]);
-        if best.as_ref().map_or(true, |x| d < x.0 - 1e-3 || (d <= x.0 + 1e-3 && k < x.1)) {
-            *best = Some((d, k, a, b, q, t));
-        }
-    };
-    for (u, _, _) in svc.nearest_nodes(lat, lon, 8) {
-        for k in g.head[u as usize] as usize..g.head[u as usize + 1] as usize {
-            consider(k, u, g.edge_to[k], &mut best);
-        }
-        if let Some(r) = rev {
-            for kr in r.head[u as usize] as usize..r.head[u as usize + 1] as usize {
-                let v = r.edge_to[kr];
-                if let Some(k) = edge_between(g, v, u) {
-                    consider(k, v, u, &mut best);
+        let road_heading = all_main.first().map(|&k| {
+            let (x, y) = if main.contains(&k) { (j, g.edge_to[k]) } else { (net.in_edges(j).iter().find(|e| e.0 == k).unwrap().1, j) };
+            bearing_deg(coords[x as usize], coords[y as usize])
+        });
+        for k0 in net.out(j) {
+            if !is_side(&net, k0) {
+                continue;
+            }
+            // Følg sideveien gjennom noder uten avkjørsler til ca. MOUTH_M inn.
+            let (mut prev, mut cur, mut k, mut acc) = (j, g.edge_to[k0], k0, 0.0f32);
+            let at = loop {
+                let len = net.meters(k);
+                if acc + len >= MOUTH_M {
+                    break Some((k, prev, cur, ((MOUTH_M - acc) / len.max(1e-3)).clamp(0.0, 1.0)));
                 }
+                acc += len;
+                let nb = net.neighbors(cur);
+                let next = if nb.len() == 2 { nb.iter().copied().find(|&x| x != prev) } else { None };
+                match next.and_then(|x| edge_between(g, cur, x).map(|e| (x, e))) {
+                    Some((x, e)) if is_side(&net, e) => {
+                        (prev, cur, k) = (cur, x, e);
+                    }
+                    _ => break (acc >= MOUTH_MIN_M).then_some((k, prev, cur, 1.0)),
+                }
+            };
+            let Some((k, a, b, t)) = at else { continue };
+            let (pa, pb) = (coords[a as usize], coords[b as usize]);
+            let p = (pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t);
+            let d = haversine_m(lat, lon, p.0, p.1);
+            if d > radius_m {
+                continue;
+            }
+            let info = net.describe(k, a, b, t, p, 0.0, p, max_loop_s);
+            if !info.stop_ok {
+                continue;
+            }
+            let kind = if net.flags(k0) & flag::PARKING_AISLE != 0 { "parking_mouth" } else { "side_street_mouth" };
+            let heading = Some(bearing_deg(coords[j as usize], p));
+            out.push(Roadside { kind, point: p, distance_m: d, heading_deg: heading, road_heading_deg: road_heading, info });
+        }
+    }
+
+    // Gateparkering på gjennomkjøringsveien: punktet på kanten nærmest spørrepunktet.
+    for &u in &nodes {
+        for k in net.out(u) {
+            let v = g.edge_to[k];
+            if !net.is_through(k) || net.flags(k) & flag::STREET_PARKING == 0 {
+                continue;
+            }
+            let (d, p, t) = project(q, coords[u as usize], coords[v as usize]);
+            if d > radius_m {
+                continue;
+            }
+            let info = net.describe(k, u, v, t, p, 0.0, p, max_loop_s);
+            if info.stop_ok {
+                let heading = Some(bearing_deg(coords[u as usize], coords[v as usize]));
+                out.push(Roadside { kind: "street_parking", point: p, distance_m: d, heading_deg: None, road_heading_deg: heading, info });
             }
         }
     }
-    let (snap_m, k, a, b, snapped, t) = best?;
-    let node = if t < 0.5 { a } else { b };
-    let (cls, flags) = spots.map_or((class::UNKNOWN, 0), |s| (s.class[k], s.flags[k]));
-    let factor = svc.access_factor(a, b);
-    let w = g.edge_w[k] / factor.max(1.0);
-    let speed_kmh = if w > 0.0 { dist.get(k).copied().unwrap_or(0.0) / w * 3.6 } else { 0.0 };
-    let oneway = edge_between(g, b, a).is_none();
-    let mut nb: Vec<u32> = g.edge_to[g.head[node as usize] as usize..g.head[node as usize + 1] as usize].to_vec();
-    if let Some(r) = rev {
-        nb.extend_from_slice(&r.edge_to[r.head[node as usize] as usize..r.head[node as usize + 1] as usize]);
+
+    // Merkede steder rett ved gjennomkjøringsveien.
+    for (d, sp) in s.near(lat, lon, radius_m, &PULL_KINDS) {
+        let Some((snap_m, k, a, b, snapped, t)) = net.snap(sp.lat, sp.lon) else { continue };
+        let info = net.describe(k, a, b, t, snapped, snap_m, (sp.lat, sp.lon), max_loop_s);
+        if info.pull_in != pull::NONE && info.pull_in <= pull::PARKING {
+            out.push(Roadside { kind: kind::name(sp.kind), point: (sp.lat, sp.lon), distance_m: d, heading_deg: None, road_heading_deg: None, info });
+        }
     }
-    nb.retain(|&x| x != node);
-    nb.sort_unstable();
-    nb.dedup();
-    let rank_pct = svc.node_rank_pct(node);
-    // CH-rangen er med i svaret, men er et svakt tegn på formnoder midt på en vei (median ca. 0,68
-    // både for primary og residential i Oslo), så den avgjør ikke gjennomkjøring.
-    let through = class::is_main(cls)
-        || speed_kmh > THROUGH_KMH
-        || (cls == class::UNKNOWN && speed_kmh >= THROUGH_KMH_UNKNOWN);
-    let turn = |x: u32| spots.is_some_and(|s| s.is_turn_node(x));
-    // Innkjørsler til private hus er ingen vei å kjøre rundt på (med mindre punktet ligger på en).
-    let own_driveway = flags & flag::DRIVEWAY != 0;
-    let skip = |j: usize| !own_driveway && spots.is_some_and(|s| s.flags[j] & flag::DRIVEWAY != 0);
-    let lp = shortest_loop(g, dist, node, turn, skip, max_loop_s);
-    let spot = spots.and_then(|s| s.near(lat, lon, SPOT_NEAR_M, &[]).into_iter().next().map(|(d, sp)| (d, sp.clone())));
-    let stop_ok = !class::is_motorway(cls)
-        && flags & (flag::TUNNEL | flag::BRIDGE | flag::ROUNDABOUT) == 0
-        && speed_kmh <= STOP_KMH;
-    Some(WaitSpot {
-        snapped,
-        snap_m,
-        node,
-        edge: k as u32,
-        class: cls,
-        flags,
-        name: svc.node_name(node).map(str::to_string),
-        speed_kmh,
-        oneway,
-        degree: nb.len() as u32,
-        rank_pct,
-        through,
-        loop_s: lp.map(|x| x.0),
-        loop_m: lp.map(|x| x.1),
-        spot,
-        stop_ok,
-    })
+
+    out.sort_by(|x, y| x.distance_m.total_cmp(&y.distance_m).then(x.kind.cmp(y.kind)));
+    // Samme slag innen 15 m (f.eks. gateparkering på to kanter av samme vei, eller begge retninger) er ett sted.
+    let mut kept: Vec<Roadside> = Vec::with_capacity(out.len());
+    for r in out {
+        let dup = kept.iter().any(|x| {
+            (x.kind == r.kind && haversine_m(x.point.0, x.point.1, r.point.0, r.point.1) < 15.0)
+                || (r.kind == "street_parking" && x.kind == "street_parking" && x.info.through_name.is_some() && x.info.through_name == r.info.through_name)
+        });
+        if !dup {
+            kept.push(r);
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -1030,5 +1511,16 @@ mod tests {
         assert!(spot_of(&mut tags.iter().copied()).is_none());
         let tags = [("amenity", "parking"), ("access", "private")];
         assert!(spot_of(&mut tags.iter().copied()).is_none());
+    }
+
+    #[test]
+    fn pull_kinds_and_bearing() {
+        assert_eq!(pull::name(pull::SIDE_STREET), "side_street");
+        assert_eq!(pull::of_kind(kind::BUS_BAY), pull::BUS_BAY);
+        assert_eq!(pull::of_kind(kind::LOOP_ROAD), pull::NONE);
+        assert!(pull::TAXI < pull::LAYBY && pull::PARKING < pull::STREET_PARKING && pull::STREET_PARKING < pull::SIDE_STREET);
+        assert!(bearing_deg((60.0, 10.0), (60.001, 10.0)) < 0.01);
+        assert!((bearing_deg((60.0, 10.0), (60.0, 10.001)) - 90.0).abs() < 0.01);
+        assert!((bearing_deg((60.0, 10.0), (59.999, 10.0)) - 180.0).abs() < 0.01);
     }
 }

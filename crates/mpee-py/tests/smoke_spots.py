@@ -5,7 +5,8 @@ Kjør etter `maturin develop --release` (eller med et installert hjul):
     python tests/smoke_spots.py
 
 Bygger kartet med docs/profiles/taxi.profile i en midlertidig mappe og sjekker wait_spot, wait_spots, spots_near,
-has_spots, info, build_spots og at et kart uten `.spots` fortsatt virker. Ingen nettverk.
+has_spots, info, build_spots, access_s/pull_in og roadside_spots (0.5.3) og at et kart uten `.spots` fortsatt virker.
+Ingen nettverk.
 """
 import pathlib
 import shutil
@@ -20,6 +21,7 @@ RING = (60.0018, 10.0056)        # øst på ringen i enden av Radarveien
 MAIN = (60.00002, 10.0075)       # Hovedveien (tertiary)
 TUNNEL = (60.0000, 10.0175)      # motortrafikkvei i tunnel
 DEAD_END = (59.9988, 10.002)     # Blindveien, snuplass i enden
+MOUTH = (60.0002, 10.005)        # Radarveien, 22 m inn fra krysset med Hovedveien
 
 
 def _no_network(*args, **kwargs):
@@ -46,7 +48,7 @@ class Spots(unittest.TestCase):
         self.assertTrue(pathlib.Path(self.built['spots_path']).is_file())
         self.assertTrue(self.r.has_spots())
         info = self.r.info()
-        self.assertEqual(info['version'], '0.5.2')
+        self.assertEqual(info['version'], '0.5.3')
         self.assertTrue(info['has_spots'])
         self.assertGreaterEqual(info['spots'], 5)
 
@@ -82,6 +84,27 @@ class Spots(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.r.spots_near(60.0, 10.005, 300, kinds=['nope'])
 
+    def test_access_and_roadside(self):
+        ring, mouth, main = self.r.wait_spots([RING, MOUTH, MAIN])
+        self.assertGreater(ring['access_s'], 30)
+        self.assertGreater(ring['junction_m'], 180)
+        self.assertIsNone(ring['through_m'])
+        self.assertEqual((ring['pull_in'], ring['pull_in_kind']), (False, None))
+        self.assertLess(mouth['access_s'], 8)
+        self.assertAlmostEqual(mouth['junction_m'], 22, delta=2)
+        self.assertEqual((mouth['through_highway'], mouth['through_name'], mouth['pull_in_kind']), ('tertiary', 'Hovedveien', 'street_parking'))
+        self.assertEqual((main['access_s'], main['junction_m'], main['through_m'], main['pull_in']), (0, 0, 0, False))
+        self.assertEqual(tuple(round(x, 4) for x in main['junction']), (60.0, 10.0075))
+        found = self.r.roadside_spots(60.0008, 10.005, 150)
+        self.assertEqual([(x['kind'], round(x['distance_m'])) for x in found], [('side_street_mouth', 69), ('taxi', 114)])
+        m = found[0]
+        self.assertEqual((m['name'], m['highway'], m['pull_in_kind']), ('Radarveien', 'residential', 'street_parking'))
+        self.assertLess(min(m['heading_deg'], 360 - m['heading_deg']), 1)
+        self.assertEqual(round(m['junction_m']), 20)
+        self.assertEqual(len(self.r.roadside_spots(60.0, 10.005, 300)), 5)
+        with self.assertRaises(ValueError):
+            self.r.roadside_spots(60.0, 10.005, 5000)
+
     def test_rebuild_sidecar_and_old_map(self):
         spots = pathlib.Path(self.built['spots_path'])
         before = spots.read_bytes()
@@ -94,6 +117,7 @@ class Spots(unittest.TestCase):
             old = mpee.Router(self.built['pp_path'], self.built['ch_path'])
             self.assertFalse(old.has_spots())
             self.assertEqual(old.spots_near(60.0, 10.005, 300), [])
+            self.assertEqual(old.roadside_spots(60.0, 10.005, 300), [])
             w = old.wait_spot(*RING)
             self.assertIsNone(w['highway'])
             self.assertFalse(w['has_spots'])

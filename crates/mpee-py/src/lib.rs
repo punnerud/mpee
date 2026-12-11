@@ -313,6 +313,17 @@ fn wait_dict<'py>(py: Python<'py>, w: dijeng::spots::WaitSpot, spots: Option<&di
     }
     d.set_item("stop_ok", w.stop_ok)?;
     d.set_item("has_spots", spots.is_some())?;
+    // 0.5.3: hvor langt er det til og fra gjennomkjøringsveiene?
+    d.set_item("access_limited", w.limited)?;
+    d.set_item("access_s", w.access_s)?;
+    d.set_item("access_m", w.access_m)?;
+    d.set_item("junction_m", w.junction_m)?;
+    d.set_item("junction", w.junction)?;
+    d.set_item("through_m", w.through_m)?;
+    d.set_item("through_highway", if w.through_class == class::UNKNOWN { None } else { Some(class::name(w.through_class)) })?;
+    d.set_item("through_name", w.through_name.as_deref())?;
+    d.set_item("pull_in", w.pull_in != dijeng::spots::pull::NONE)?;
+    d.set_item("pull_in_kind", if w.pull_in == dijeng::spots::pull::NONE { None } else { Some(dijeng::spots::pull::name(w.pull_in)) })?;
     Ok(d)
 }
 
@@ -754,7 +765,16 @@ impl Router {
     /// snuplasser; `None` over `max_loop_s`), `spot` (nærmeste merkede sted innen 50 m, som i
     /// `spots_near`), `stop_ok` (ikke motorvei/motortrafikkvei, tunnel, bru eller rundkjøring,
     /// og høyst 50 km/t) og `has_spots`. `loop_s` er rutevekt (sann tid unntatt adgangsfaktor).
-    /// Nytt i 0.5.2. GIL slippes.
+    /// Nytt i 0.5.3, avstanden til gjennomkjøringsveiene (motorvei til `tertiary` med ramper, eller
+    /// over 55 km/t): `access_s`/`access_m` (kjøring fra nærmeste gjennomkjøringsvei inn til punktet
+    /// pluss ut igjen; 0 på en gjennomkjøringsvei, `None` over 300 s hver vei), `junction_m` og
+    /// `junction` (kjøreavstand til og punktet for nærmeste kryss med en gjennomkjøringsvei),
+    /// `through_m` (luftlinje til nærmeste gjennomkjøringsvei, `None` over 150 m),
+    /// `through_highway`, `through_name`, `pull_in`/`pull_in_kind` (bilen kan stoppe rett ved
+    /// gjennomkjøringsveien: `taxi`, `layby`, `bus_bay`, `parking_entrance` innen 25 m fra veien,
+    /// `parking` innen 50 m, `street_parking` på veien eller innen 40 m inn i en sidevei, eller
+    /// `side_street`: de første 40 m av en sidevei), og `access_limited` (adgangsfaktor på stykket).
+    /// `name` er gatenavnet på veistykket (før 0.5.3: på nærmeste node). Nytt i 0.5.2. GIL slippes.
     #[pyo3(signature = (lat, lon, max_loop_s = 180.0))]
     fn wait_spot<'py>(&self, py: Python<'py>, lat: f32, lon: f32, max_loop_s: f32) -> PyResult<Option<Bound<'py, PyDict>>> {
         let max_loop_s = check_loop(max_loop_s)?;
@@ -803,6 +823,48 @@ impl Router {
             for (m, sp) in s.near(lat, lon, radius_m, &ks) {
                 out.append(spot_dict(py, m, sp)?)?;
             }
+        }
+        Ok(out)
+    }
+
+    /// Steder der en taxi kan stoppe rett ved gjennomkjøringsveiene innen `radius_m` (luftlinje),
+    /// også der OSM ikke har merket noe. Nærmeste først; hver er en `wait_spot`-dict for stedet
+    /// pluss `kind`, `lat`, `lon`, `distance_m`, `heading_deg` og `road_heading_deg`. `kind`:
+    /// `side_street_mouth` (ca. 20 m inn i en sidevei fra et kryss med en gjennomkjøringsvei; boliggate,
+    /// tjenestevei, `unclassified` eller gatetun, ikke innkjørsel), `parking_mouth` (det samme inn i en
+    /// parkeringsgate), `street_parking` (gateparkering på gjennomkjøringsveien, punktet nærmest),
+    /// eller et merket sted rett ved veien (`taxi`, `layby`, `bus_bay`, `parking_entrance`, `parking`).
+    /// `heading_deg` er retningen fra krysset inn i sideveien, `road_heading_deg` gjennomkjøringsveiens
+    /// retning der. Tom uten `.spots`. Nytt i 0.5.3. GIL slippes.
+    #[pyo3(signature = (lat, lon, radius_m = 150.0, max_loop_s = 120.0))]
+    fn roadside_spots<'py>(&self, py: Python<'py>, lat: f32, lon: f32, radius_m: f32, max_loop_s: f32) -> PyResult<Bound<'py, PyList>> {
+        if !(radius_m.is_finite() && (0.0..=1000.0).contains(&radius_m)) {
+            return Err(PyValueError::new_err("radius_m må være mellom 0 og 1000"));
+        }
+        let max_loop_s = check_loop(max_loop_s)?;
+        let found = py.allow_threads(|| {
+            dijeng::spots::roadside_spots(
+                &self.routing,
+                &self._pp.graph,
+                Some(&self._pp.reverse),
+                self._pp.edge_dist.as_slice(),
+                self.spots.as_ref(),
+                lat,
+                lon,
+                radius_m,
+                max_loop_s,
+            )
+        });
+        let out = PyList::empty_bound(py);
+        for r in found {
+            let d = wait_dict(py, r.info, self.spots.as_ref())?;
+            d.set_item("kind", r.kind)?;
+            d.set_item("lat", r.point.0)?;
+            d.set_item("lon", r.point.1)?;
+            d.set_item("distance_m", r.distance_m)?;
+            d.set_item("heading_deg", r.heading_deg)?;
+            d.set_item("road_heading_deg", r.road_heading_deg)?;
+            out.append(d)?;
         }
         Ok(out)
     }

@@ -663,6 +663,15 @@ impl RoutingService {
         hits
     }
 
+    /// Veinoder (de samme som snappingen bruker) innen `radius_m` fra punktet, i ukjent rekkefølge.
+    pub fn nodes_within(&self, lat: f32, lon: f32, radius_m: f32) -> Vec<u32> {
+        if self.snap_ids.is_empty() {
+            self.snap_grid.within(lat, lon, radius_m, self.coords.as_slice())
+        } else {
+            self.snap_grid.within(lat, lon, radius_m, &self.snap_coords).into_iter().map(|i| self.snap_ids[i as usize]).collect()
+        }
+    }
+
     /// Nearest road node by squared planar distance (longitude scaled by
     /// `cos(lat)` for correct ordering). Backed by a uniform grid index;
     /// typically ~50 µs on city/country-scale graphs.
