@@ -1,5 +1,6 @@
-//! Time multi-stop routes: `via_bench <map> <points> <routes>`, where each
-//! line of `points` starts with `lat lon`.
+//! Time multi-stop routes: `via_bench <map> <points> <routes> [far]`,
+//! where each line of `points` starts with `lat lon`. Six stops near each other,
+//! or, with `far`, ten anywhere.
 
 use dijeng::{ch::PathScratch, routing::RoutingService};
 
@@ -23,6 +24,9 @@ fn main() {
         near.sort_by_key(|p| (p.lat - c.lat).abs() as i64 * 2 + (p.lon - c.lon).abs() as i64);
         let mut stops = vec![c];
         stops.extend((0..5).map(|_| near[1 + rng.range(24) as usize]));
+        if a.get(4).is_some_and(|x| x == "far") {
+            stops = (0..10).map(|_| all[rng.range(all.len() as u32) as usize]).collect();
+        }
         let t = std::time::Instant::now();
         let legs = svc.legs(&stops, true).unwrap();
         ms.push(t.elapsed().as_secs_f64() * 1e3);

@@ -78,10 +78,10 @@ impl RoutingService {
         };
         // Road distances from each fix to the next, all at once.
         let roads = |s: usize, t: usize| -> Vec<f32> {
-            match self.table(&candidates[s], &candidates[t]) {
-                Some(table) if !candidates[s].is_empty() && !candidates[t].is_empty() => table.compute(true).1,
-                _ => Vec::new(),
+            if candidates[s].is_empty() || candidates[t].is_empty() {
+                return Vec::new();
             }
+            self.metres_nearby(&candidates[s], &candidates[t]).unwrap_or_default()
         };
         #[cfg(feature = "native")]
         let next: Vec<Vec<f32>> = (1..n).into_par_iter().map(|t| roads(t - 1, t)).collect();

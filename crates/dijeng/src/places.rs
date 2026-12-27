@@ -9,9 +9,10 @@
 use crate::ch::{self, ContractionHierarchy, PathScratch};
 use crate::mmm::{self, Ends, Plan};
 use crate::routing::RoutingService;
-use crate::search::{Seed, ToGo};
+use crate::search::{IdMap, IdSet, NONE, Seed};
 use crate::streets::Snap;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 /// The way from one place to the next.
 #[derive(Clone, Debug)]
@@ -47,6 +48,57 @@ pub struct Piece {
 struct Heading {
     prev: u32,
     from: Seed,
+}
+
+/// See `RoutingService::onward`.
+#[derive(Clone, Copy)]
+struct State {
+    at: u32,
+    /// The node before (near the start) or after (near the end).
+    other: u32,
+    /// To get here from the start, or from here to the end.
+    secs: f32,
+    metres: f32,
+    parent: u32,
+    /// Not replaced by the states beyond it.
+    open: bool,
+}
+
+#[derive(Default)]
+struct Fringe {
+    states: Vec<State>,
+    by_node: IdMap<u32, Vec<usize>>,
+}
+
+impl Fringe {
+    /// Unless there is one as good.
+    fn add(&mut self, s: State) -> Option<usize> {
+        let here = self.by_node.entry(s.at).or_default();
+        if here.iter().any(|&k| self.states[k].other == s.other && self.states[k].secs <= s.secs) {
+            return None;
+        }
+        here.push(self.states.len());
+        self.states.push(s);
+        Some(self.states.len() - 1)
+    }
+
+    fn seeds(&self, ch: &ContractionHierarchy, out: &mut Vec<Seed>) {
+        out.clear();
+        let open = self.states.iter().filter(|s| s.open);
+        out.extend(open.map(|s| Seed { node: ch.perm[s.at as usize], dur: s.secs, dist: s.metres }));
+    }
+
+    /// The state a search that starts or ends at `node` used.
+    fn cheapest(&self, node: u32) -> Option<usize> {
+        let here = self.by_node.get(&node)?.iter().copied().filter(|&k| self.states[k].open);
+        here.min_by(|&a, &b| self.states[a].secs.total_cmp(&self.states[b].secs))
+    }
+
+    /// From a state back to where its side began.
+    fn nodes(&self, k: usize) -> Vec<u32> {
+        let next = |&k: &usize| Some(self.states[k].parent as usize).filter(|&p| p != NONE as usize);
+        std::iter::successors(Some(k), next).map(|k| self.states[k].at).collect()
+    }
 }
 
 impl RoutingService {
@@ -202,115 +254,176 @@ impl RoutingService {
     pub fn legs(&self, stops: &[Snap], straight: bool) -> Option<Vec<Leg>> {
         let ch = self.ch.as_ref()?;
         let mut scratch = PathScratch::default();
+        let free: Vec<Leg> =
+            stops.windows(2).map(|w| self.leg(&w[0], &w[1], &mut scratch)).collect::<Option<_>>()?;
         if !straight || stops.len() < 3 {
-            return stops.windows(2).map(|w| self.leg(&w[0], &w[1], &mut scratch)).collect();
+            return Some(free);
         }
-        // Per way of arriving at the current stop: total time, the legs so
-        // far (as links into `chain`), and the heading.
-        struct State {
-            time: f32,
-            link: usize,
+        // Best first over (stop, heading). Nothing beats the legs taken one by
+        // one, so they bound what is left; where they happen not to turn, they
+        // are also the answer, and nothing more is searched.
+        let mut left = vec![0f64; stops.len()];
+        for i in (0..free.len()).rev() {
+            left[i] = left[i + 1] + free[i].secs as f64;
+        }
+        /// Added where there is no way but to turn in the road.
+        const LAST_RESORT: f64 = 1e7;
+        struct Visit {
+            stop: usize,
+            time: f64,
             heading: Option<Heading>,
+            leg: Option<Leg>,
+            parent: usize,
         }
-        let mut chain: Vec<(usize, Leg)> = Vec::new();
-        let mut states = vec![State { time: 0.0, link: usize::MAX, heading: None }];
-        for (i, w) in stops.windows(2).enumerate() {
-            let (from, to) = (&w[0], &w[1]);
-            let last = i + 2 == stops.len();
-            // Ways of arriving that matter for what follows.
-            let sides: Vec<Vec<Seed>> = if to.node.is_some() || last {
-                vec![self.arrivals(ch, to)]
+        /// Look at a state, or for the best way from it to the next stop that
+        /// arrives in the direction given.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Todo {
+            Side(bool),
+            Next,
+        }
+        let mut states = vec![Visit { stop: 0, time: 0.0, heading: None, leg: None, parent: usize::MAX }];
+        let rank = |time: f64, stop: usize| (Reverse((time * 1e3).round() as u64), stop);
+        // Among equals the furthest along first.
+        let mut heap = BinaryHeap::from([(rank(left[0], 0), Todo::Next, 0usize)]);
+        let mut seen: IdSet<(usize, u32, u32)> = IdSet::default();
+        while let Some((_, todo, k)) = heap.pop() {
+            let Visit { stop: i, time, heading, parent, .. } = states[k];
+            let side = match todo {
+                Todo::Side(d) => Some(d),
+                Todo::Next => {
+                    if i + 1 == stops.len() {
+                        let mut legs = Vec::with_capacity(i);
+                        legs.push(states[k].leg.take()?);
+                        let mut at = parent;
+                        while let Some(leg) = states[at].leg.take() {
+                            legs.push(leg);
+                            at = states[at].parent;
+                        }
+                        legs.reverse();
+                        return Some(legs);
+                    }
+                    let key = heading.map_or((NONE, NONE), |h| (h.prev, h.from.node));
+                    if !seen.insert((i, key.0, key.1)) {
+                        continue;
+                    }
+                    None
+                }
+            };
+            let (from, to) = (&stops[i], &stops[i + 1]);
+            let leg = if side.is_none() && self.carries_on(heading, &free[i]) {
+                Some(free[i].clone())
             } else {
-                [true, false]
-                    .iter()
-                    .map(|&d| {
+                let targets = match side {
+                    None => self.arrivals(ch, to),
+                    Some(d) => {
                         let mut v = Vec::new();
                         self.arrive(ch, to, d, &mut v);
                         v
-                    })
-                    .filter(|v| !v.is_empty())
-                    .collect()
+                    }
+                };
+                let around = match heading {
+                    _ if targets.is_empty() => None,
+                    Some(h) => self.onward(ch, h, from, to, &targets, &mut scratch),
+                    None => scratch.route(ch, &self.departures(ch, from), &targets).map(|m| Leg {
+                        secs: m.dur,
+                        metres: m.dist,
+                        from: *from,
+                        to: *to,
+                        nodes: self.graph_nodes(&scratch.path),
+                    }),
+                };
+                // Along the shared segment, if that doesn't mean turning.
+                let direct = self
+                    .direct(from, to)
+                    .filter(|&(_, _, to_b)| side.is_none_or(|d| d == to_b) && self.faces(heading, from, to_b))
+                    .map(|(secs, metres, _)| Leg { secs, metres, from: *from, to: *to, nodes: Vec::new() });
+                match (around, direct) {
+                    (Some(a), Some(d)) => Some(if a.secs <= d.secs { a } else { d }),
+                    (a, d) => a.or(d),
+                }
             };
-            let mut next: Vec<State> = Vec::new();
-            for (side, targets) in sides.iter().enumerate() {
-                let mut best: Option<(f32, usize, Option<Heading>, Leg)> = None;
-                for s in &states {
-                    let leg = match s.heading {
-                        _ if from.seg == to.seg && from.ratio == to.ratio => {
-                            Some(Leg { secs: 0.0, metres: 0.0, from: *from, to: *to, nodes: Vec::new() })
-                        }
-                        Some(h) => self.onward(ch, h, from, to, targets, &mut scratch),
-                        None => scratch.route(ch, &self.departures(ch, from), targets).map(|m| Leg {
-                            secs: m.dur,
-                            metres: m.dist,
-                            from: *from,
-                            to: *to,
-                            nodes: self.graph_nodes(&scratch.path),
-                        }),
-                    };
-                    // Along the shared segment, if that doesn't mean turning.
-                    let direct = self.direct(from, to).filter(|&(_, _, to_b)| {
-                        let same = s.heading.is_none_or(|h| {
-                            from.node.is_some() || self.streets.base[h.prev as usize] == self.dir(from.seg, to_b).0
-                        });
-                        same && (to.node.is_some() || last || targets.contains(&{
-                            let mut v = Vec::new();
-                            self.arrive(ch, to, to_b, &mut v);
-                            v[0]
-                        }))
-                    });
-                    let leg = match (leg, direct) {
-                        (Some(l), Some((secs, ..))) if l.secs <= secs => l,
-                        (_, Some((secs, metres, _))) => {
-                            Leg { secs, metres, from: *from, to: *to, nodes: Vec::new() }
-                        }
-                        (Some(l), None) => l,
-                        (None, None) => continue,
-                    };
-                    let time = s.time + leg.secs;
-                    if best.as_ref().is_none_or(|b| time < b.0) {
-                        let heading = if leg.secs == 0.0 { s.heading } else { self.heading(ch, &leg) };
-                        best = Some((time, s.link, heading, leg));
-                    }
-                }
-                if let Some((time, link, heading, leg)) = best {
-                    // Two sides may turn out to be the same way of arriving.
-                    if side == 0 || next.iter().all(|n| n.time != time) {
-                        chain.push((link, leg));
-                        next.push(State { time, link: chain.len() - 1, heading });
-                    }
+            let (leg, extra) = match leg {
+                Some(l) => (l, 0.0),
+                None if side.is_none() => (free[i].clone(), LAST_RESORT),
+                None => continue,
+            };
+            let time = time + leg.secs as f64 + extra;
+            // Arriving from the other side takes no less.
+            if side.is_none() && i + 2 < stops.len() && to.node.is_none() && leg.secs > 0.0 {
+                if let Some((u, _)) = self.last_stretch(&leg) {
+                    let other = self.dir(to.seg, true).0 != u;
+                    heap.push((rank(time + left[i + 1], i), Todo::Side(other), k));
                 }
             }
-            if next.is_empty() {
-                // Nowhere to go without turning in the road: allow it.
-                let leg = self.leg(from, to, &mut scratch)?;
-                let s = states.iter().min_by(|a, b| a.time.total_cmp(&b.time)).unwrap();
-                let (time, link) = (s.time + leg.secs, s.link);
-                let heading = self.heading(ch, &leg);
-                chain.push((link, leg));
-                next.push(State { time, link: chain.len() - 1, heading });
-            }
-            states = next;
+            let heading = if leg.secs == 0.0 { heading } else { self.heading(ch, &leg) };
+            heap.push((rank(time + left[i + 1], i + 1), Todo::Next, states.len()));
+            states.push(Visit { stop: i + 1, time, heading, leg: Some(leg), parent: k });
         }
-        let mut at = states.iter().min_by(|a, b| a.time.total_cmp(&b.time))?.link;
-        let mut legs = Vec::with_capacity(stops.len() - 1);
-        while at != usize::MAX {
-            legs.push(chain[at].1.clone());
-            at = chain[at].0;
+        None
+    }
+
+    /// Whether driving off along the segment of `from` keeps the heading.
+    fn faces(&self, heading: Option<Heading>, from: &Snap, to_b: bool) -> bool {
+        heading.is_none_or(|h| {
+            from.node.is_some() || self.streets.base[h.prev as usize] == self.dir(from.seg, to_b).0
+        })
+    }
+
+    /// Whether a leg can follow on the heading without any turning round.
+    fn carries_on(&self, heading: Option<Heading>, leg: &Leg) -> bool {
+        let Some(h) = heading else { return true };
+        let st = &self.streets;
+        let Some(&first) = leg.nodes.first() else {
+            return leg.secs == 0.0
+                || self.direct(&leg.from, &leg.to).is_some_and(|(_, _, to_b)| {
+                    leg.from.node.is_none() && self.faces(heading, &leg.from, to_b)
+                });
+        };
+        if first != self.inv_perm[h.from.node as usize] {
+            return false;
         }
-        legs.reverse();
-        Some(legs)
+        let next = leg.nodes.get(1).copied().or_else(|| self.beyond(&leg.to, first));
+        next.is_none_or(|v| {
+            st.base[v as usize] != st.base[h.prev as usize]
+                || self.turn_cost(h.prev, first, leg.from.node.is_some()) == 0.0
+        })
+    }
+
+    /// The node ahead when driving on past the end of a leg to `to` whose last
+    /// node is `last`; none if it ends right there.
+    fn beyond(&self, to: &Snap, last: u32) -> Option<u32> {
+        let (a, b) = self.streets.ends[to.seg as usize];
+        to.node.is_none().then(|| if self.streets.base[last as usize] == a { b } else { a })
+    }
+
+    /// The nodes (without copies) last driven from and towards.
+    fn last_stretch(&self, leg: &Leg) -> Option<(u32, u32)> {
+        let st = &self.streets;
+        let Some(&last) = leg.nodes.last() else {
+            let (_, _, to_b) = self.direct(&leg.from, &leg.to)?;
+            return Some(self.dir(leg.from.seg, to_b));
+        };
+        if let Some(ahead) = self.beyond(&leg.to, last) {
+            return Some((st.base[last as usize], ahead));
+        }
+        let stretch = leg.nodes.windows(2).rev().find_map(|w| st.between(w[0], w[1]));
+        if let Some((seg, forward)) = stretch {
+            return Some(self.dir(seg, forward));
+        }
+        // Only the rest of the road it started on.
+        let (a, b) = st.ends[leg.from.seg as usize];
+        leg.from.node.is_none().then(|| if st.base[last as usize] == b { (a, b) } else { (b, a) })
     }
 
     /// Which way the vehicle faces after a leg.
     fn heading(&self, ch: &ContractionHierarchy, leg: &Leg) -> Option<Heading> {
         let st = &self.streets;
-        let last = self.pieces(leg).pop()?;
-        let (u, v) = self.dir(last.seg, last.forward);
+        let (u, v) = self.last_stretch(leg)?;
         if leg.to.node.is_none() {
             // Mid-road: on towards the end ahead. When that isn't allowed the
             // stop's rules are to blame, so turn.
-            let from = self.leave(ch, &leg.to, last.forward)?;
+            let from = self.leave(ch, &leg.to, self.dir(leg.to.seg, true).0 == u)?;
             return Some(Heading { prev: u, from });
         }
         // At a node: leave from where the path ended, which knows the turns
@@ -323,9 +436,26 @@ impl RoutingService {
         Some(Heading { prev: u, from: self.seed(ch, if stuck { v } else { at }, 0.0, 0.0) })
     }
 
-    /// Fastest way on from a stop without turning round in the road, other than
-    /// at a dead end. Mostly that is simply the fastest way; when it isn't, A*
-    /// over (came from, at) states, guided by the exact time to go.
+    /// What turning round at `at`, having come from `prev`, costs. Nothing for
+    /// a parked vehicle; copies (see `turns`) have it in their edges already.
+    fn turn_cost(&self, prev: u32, at: u32, parked: bool) -> f32 {
+        let base = |v: u32| self.streets.base[v as usize];
+        if !self.streets.at(at).all(|(_, w, _)| w == base(prev)) {
+            f32::INFINITY
+        } else if parked || base(at) != at {
+            0.0
+        } else {
+            crate::turns::U_TURN_S
+        }
+    }
+
+    /// Fastest way on from a stop without turning round there, or right before
+    /// the next one, other than at a dead end.
+    ///
+    /// Only the first and last few streets are special, so the search starts
+    /// from *states* there — a node, and where the vehicle came from or goes
+    /// next. While the fastest way turns round at a state, that one is replaced
+    /// by the ways on from it that don't.
     fn onward(
         &self,
         ch: &ContractionHierarchy,
@@ -335,109 +465,161 @@ impl RoutingService {
         targets: &[Seed],
         scratch: &mut PathScratch,
     ) -> Option<Leg> {
-        const MAX_STATES: usize = 5_000;
-        let st = &self.streets;
-        let base = |v: u32| st.base[v as usize];
-        let dead_end = |prev: u32, at: u32| st.at(at).all(|(_, w, _)| w == base(prev));
-        // Driven after the last node of the leg.
-        let (a, b) = st.ends[to.seg as usize];
-        let beyond = |last: u32| to.node.is_none().then(|| if base(last) == a { b } else { a });
-        // Turning at a stop itself costs nothing extra: the vehicle is parked.
+        const MOST_ROUNDS: usize = 200;
         let start = self.inv_perm[heading.from.node as usize];
-        let turn_cost = |prev: u32, at: u32, parked: bool| {
-            // Copies (see `turns`) have it in their edges already.
-            if !dead_end(prev, at) {
-                f32::INFINITY
-            } else if parked || base(at) != at {
-                0.0
-            } else {
-                crate::turns::U_TURN_S
-            }
-        };
-
-        let m = scratch.route(ch, &[self.seed(ch, start, 0.0, 0.0)], targets)?;
-        let nodes = self.graph_nodes(&scratch.path);
-        let mut way = vec![base(heading.prev)];
-        way.extend(nodes.iter().map(|&v| base(v)));
-        way.extend(nodes.last().and_then(|&v| beyond(v)));
-        if way.windows(3).all(|w| w[0] != w[2]) {
-            return Some(Leg {
-                secs: heading.from.dur + m.dur,
-                metres: heading.from.dist + m.dist,
-                from: *from,
-                to: *to,
-                nodes,
-            });
+        let mut near = [Fringe::default(), Fringe::default()];
+        let mut met: Option<(f32, f32, usize, usize)> = None;
+        for t in targets {
+            let at = self.inv_perm[t.node as usize];
+            let beyond = self.beyond(to, at).unwrap_or(NONE);
+            near[1].add(State { at, other: beyond, secs: t.dur, metres: t.dist, parent: NONE, open: true });
         }
-
-        struct Visit {
-            prev: u32,
-            at: u32,
-            secs: f32,
-            metres: f32,
-            parent: usize,
-            /// The stop is reached: nothing more to drive.
-            done: bool,
-        }
-        let mut to_go = ToGo::new(ch, targets);
-        let mut visits = vec![Visit {
-            prev: heading.prev,
-            at: start,
-            secs: heading.from.dur,
-            metres: heading.from.dist,
-            parent: usize::MAX,
-            done: false,
-        }];
-        // Among equals the newest first, which walks straight to the stop.
-        let mut heap: BinaryHeap<(std::cmp::Reverse<u64>, usize)> = BinaryHeap::from([(std::cmp::Reverse(0), 0)]);
-        let mut seen: HashSet<(u32, u32)> = HashSet::new();
-        while let Some((_, i)) = heap.pop() {
-            let Visit { prev, at, secs, metres, parent, done } = visits[i];
-            if done {
-                let mut nodes = vec![at];
-                let mut j = parent;
-                while j != usize::MAX {
-                    nodes.push(visits[j].at);
-                    j = visits[j].parent;
+        let parked = from.node.is_some();
+        let first =
+            State { at: start, other: heading.prev, secs: heading.from.dur, metres: heading.from.dist, parent: NONE, open: true };
+        self.add(&mut near, 0, first, parked, &mut met);
+        let (mut srcs, mut dsts) = (Vec::new(), Vec::new());
+        for _ in 0..MOST_ROUNDS {
+            near[0].seeds(ch, &mut srcs);
+            near[1].seeds(ch, &mut dsts);
+            let m = scratch.meet(ch, &srcs, &dsts);
+            if let Some((secs, metres, f, b)) = met {
+                if m.is_none_or(|m| secs <= m.dur) {
+                    let mut nodes = near[0].nodes(f);
+                    let end = near[1].nodes(b);
+                    nodes.reverse();
+                    nodes.extend(end.iter().skip(1).copied());
+                    return Some(Leg { secs, metres, from: *from, to: *to, nodes });
                 }
-                // The visit that reached the stop repeats its node.
-                nodes.remove(0);
-                nodes.reverse();
-                return Some(Leg { secs, metres, from: *from, to: *to, nodes });
             }
-            if !seen.insert((prev, at)) {
-                continue;
-            }
-            if seen.len() > MAX_STATES {
-                break;
-            }
-            let parked = parent == usize::MAX && from.node.is_some();
-            let mut push = |v: Visit, left: f32| {
-                let total = v.secs + left;
-                if total.is_finite() {
-                    heap.push((std::cmp::Reverse((total as f64 * 1e3) as u64), visits.len()));
-                    visits.push(v);
-                }
+            let m = m?;
+            let node = |v: u32| self.inv_perm[v as usize];
+            let [(first, second), (last, before)] = scratch.ends(ch, m);
+            let (first, last) = (node(first), node(last));
+            let f = near[0].cheapest(first)?;
+            // At a node there is nothing to arrive at but the node.
+            let b = if to.node.is_some() { 0 } else { near[1].cheapest(last)? };
+            let base = |v: u32| self.streets.base[v as usize];
+            let (sf, sb) = (near[0].states[f], near[1].states[b]);
+            let after = second.map_or(sb.other, node);
+            let turns = |prev: u32, at: u32, next: u32, parked: bool| {
+                prev != NONE && next != NONE && base(prev) == base(next) && self.turn_cost(prev, at, parked) > 0.0
             };
-            let (here, sink) = (ch.perm[at as usize], ch.perm[st.sink[base(at) as usize] as usize]);
-            let last = beyond(at);
-            for t in targets.iter().filter(|t| t.node == here || t.node == sink) {
-                let turn = if last == Some(base(prev)) { turn_cost(prev, at, parked) } else { 0.0 };
-                let done = Visit { prev, at, secs: secs + turn + t.dur, metres: metres + t.dist, parent: i, done: true };
-                push(done, 0.0);
-            }
-            for (next, w, d) in self.net.out(at) {
-                if d == 0.0 || seen.contains(&(at, next)) || self.is_excluded(at, next) {
-                    continue;
+            if turns(sf.other, sf.at, after, parked && sf.parent == NONE) {
+                self.expand(&mut near, 0, f, parked, &mut met);
+            } else if before.is_some_and(|v| turns(node(v), sb.at, sb.other, false)) {
+                self.expand(&mut near, 1, b, parked, &mut met);
+            } else {
+                let mut nodes = near[0].nodes(f);
+                nodes.reverse();
+                nodes.pop();
+                nodes.append(&mut self.graph_nodes(&scratch.unpack(ch, m)));
+                if to.node.is_none() {
+                    nodes.extend(near[1].nodes(b).iter().skip(1));
                 }
-                let turn = if base(next) == base(prev) { turn_cost(prev, at, parked) } else { 0.0 };
-                if turn.is_finite() {
-                    let left = to_go.secs(ch.perm[next as usize]);
-                    push(Visit { prev: at, at: next, secs: secs + turn + w, metres: metres + d, parent: i, done: false }, left);
-                }
+                return Some(Leg { secs: m.dur, metres: m.dist, from: *from, to: *to, nodes });
             }
         }
         None
+    }
+
+    /// Add a state on one side, and see whether that completes a way to one on
+    /// the other: once the two have grown past each other no search finds it.
+    fn add(
+        &self,
+        near: &mut [Fringe; 2],
+        side: usize,
+        s: State,
+        parked: bool,
+        met: &mut Option<(f32, f32, usize, usize)>,
+    ) -> Option<usize> {
+        let base = |v: u32| self.streets.base[v as usize];
+        let k = near[side].add(s)?;
+        let sink = self.streets.sink[base(s.at) as usize];
+        let opposite = &near[1 - side];
+        for at in [s.at, sink] {
+            for &o in opposite.by_node.get(&at).into_iter().flatten() {
+                let t = opposite.states[o];
+                // A sink is where routes to the node itself end.
+                if at != s.at && t.other != NONE {
+                    continue;
+                }
+                let (f, b) = if side == 0 { (s, t) } else { (t, s) };
+                let turn = if b.other != NONE && base(f.other) == base(b.other) {
+                    self.turn_cost(f.other, f.at, parked && f.parent == NONE)
+                } else {
+                    0.0
+                };
+                let secs = f.secs + turn + b.secs;
+                if secs.is_finite() && met.is_none_or(|m| secs < m.0) {
+                    let (f, b) = if side == 0 { (k, o) } else { (o, k) };
+                    *met = Some((secs, s.metres + t.metres, f, b));
+                }
+            }
+            if sink == s.at {
+                break;
+            }
+        }
+        Some(k)
+    }
+
+    /// Replace a state by those a few crossings further.
+    fn expand(
+        &self,
+        near: &mut [Fringe; 2],
+        side: usize,
+        k: usize,
+        parked: bool,
+        met: &mut Option<(f32, f32, usize, usize)>,
+    ) {
+        const CROSSINGS: u32 = 4;
+        let base = |v: u32| self.streets.base[v as usize];
+        let mut todo = vec![(k, CROSSINGS)];
+        let mut ways: Vec<(u32, f32, f32)> = Vec::new();
+        while let Some((k, left)) = todo.pop() {
+            let s = near[side].states[k];
+            near[side].states[k].open = false;
+            ways.clear();
+            let mut way = |next: u32, w: f32, d: f32, excluded: bool| {
+                if d == 0.0 || excluded {
+                    return;
+                }
+                let turn = match (base(next) == base(s.other), side) {
+                    (false, _) => 0.0,
+                    (true, 0) => self.turn_cost(s.other, s.at, parked && s.parent == NONE),
+                    (true, _) => self.turn_cost(next, s.at, false),
+                };
+                if (w + turn).is_finite() {
+                    ways.push((next, w + turn, d));
+                }
+            };
+            if side == 0 {
+                self.net.out(s.at).for_each(|(v, w, d)| way(v, w, d, self.is_excluded(s.at, v)));
+            } else {
+                let g = &self.net.reverse;
+                for e in g.head[s.at as usize] as usize..g.head[s.at as usize + 1] as usize {
+                    let u = g.edge_to[e];
+                    let d = self.net.out(u).filter(|x| x.0 == s.at && x.1 == g.edge_w[e]).map(|x| x.2).next();
+                    way(u, g.edge_w[e], d.unwrap_or(0.0), self.is_excluded(u, s.at));
+                }
+            }
+            let left = if ways.len() > 1 { left - 1 } else { left };
+            for &(at, w, d) in &ways {
+                let next = State {
+                    at,
+                    other: s.at,
+                    secs: s.secs + w,
+                    metres: s.metres + d,
+                    parent: k as u32,
+                    open: left == 0,
+                };
+                if let Some(k) = self.add(near, side, next, parked, met) {
+                    if left > 0 {
+                        todo.push((k, left));
+                    }
+                }
+            }
+        }
     }
 
     /// The segments a leg is made of. Zero-length ends are left out.
@@ -509,6 +691,90 @@ impl RoutingService {
             on_seg.entry(p.seg).or_default().push(j as u32);
         }
         Some(Table { svc: self, ch, srcs, dsts, s, t, on_seg })
+    }
+
+    /// Metres of the fastest way between places close to each other (row-major,
+    /// infinite where there is none), as [`Table`] has them. Looking around the
+    /// sources takes a few dozen nodes, against the hundreds of any trip up the
+    /// hierarchy; those that don't find everything nearby are left to that.
+    pub(crate) fn metres_nearby(&self, srcs: &[Snap], dsts: &[Snap]) -> Option<Vec<f32>> {
+        /// Nodes to look at per source, and sources to give up on, at most.
+        const NODES: usize = 250;
+        const FAILURES: usize = 2;
+        let ch = self.ch.as_ref()?;
+        let mut targets: IdMap<u32, Vec<(usize, Seed)>> = IdMap::default();
+        for (j, p) in dsts.iter().enumerate() {
+            for t in self.arrivals(ch, p) {
+                targets.entry(self.inv_perm[t.node as usize]).or_default().push((j, t));
+            }
+        }
+        let mut out = vec![f32::INFINITY; srcs.len() * dsts.len()];
+        let mut far: Vec<usize> = Vec::new();
+        let mut labels: IdMap<u32, (f32, f32)> = IdMap::default();
+        let mut heap: BinaryHeap<(Reverse<u64>, u32)> = BinaryHeap::new();
+        // Order by time; the bits of a non-negative float sort like it.
+        let key = |t: f32| Reverse(t.to_bits() as u64);
+        for (i, p) in srcs.iter().enumerate() {
+            if far.len() > FAILURES {
+                far.push(i);
+                continue;
+            }
+            labels.clear();
+            heap.clear();
+            let mut best: Vec<(f32, f32)> = dsts
+                .iter()
+                .map(|q| self.direct(p, q).map_or((f32::INFINITY, f32::INFINITY), |d| (d.0, d.1)))
+                .collect();
+            for s in self.departures(ch, p) {
+                let v = self.inv_perm[s.node as usize];
+                if labels.get(&v).is_none_or(|l| s.dur < l.0) {
+                    labels.insert(v, (s.dur, s.dist));
+                    heap.push((key(s.dur), v));
+                }
+            }
+            let mut worst = best.iter().fold(0.0, |w: f32, b| w.max(b.0));
+            let mut left = NODES;
+            while let Some((Reverse(t), v)) = heap.pop() {
+                let (secs, metres) = labels[&v];
+                if t > secs.to_bits() as u64 {
+                    continue;
+                }
+                if secs >= worst {
+                    break;
+                }
+                if left == 0 {
+                    far.push(i);
+                    break;
+                }
+                left -= 1;
+                if let Some(here) = targets.get(&v) {
+                    for &(j, t) in here {
+                        if secs + t.dur < best[j].0 {
+                            best[j] = (secs + t.dur, metres + t.dist);
+                        }
+                    }
+                    worst = best.iter().fold(0.0, |w: f32, b| w.max(b.0));
+                }
+                for (to, w, d) in self.net.out(v) {
+                    let new = secs + w;
+                    if new < worst && labels.get(&to).is_none_or(|l| new < l.0) && !self.is_excluded(v, to) {
+                        labels.insert(to, (new, metres + d));
+                        heap.push((key(new), to));
+                    }
+                }
+            }
+            for (cell, b) in out[i * dsts.len()..].iter_mut().zip(&best) {
+                *cell = b.1;
+            }
+        }
+        if !far.is_empty() {
+            let from: Vec<Snap> = far.iter().map(|&i| srcs[i]).collect();
+            let (_, metres) = self.table(&from, dsts)?.compute(true);
+            for (row, &i) in metres.chunks(dsts.len()).zip(&far) {
+                out[i * dsts.len()..][..dsts.len()].copy_from_slice(row);
+            }
+        }
+        Some(out)
     }
 }
 
