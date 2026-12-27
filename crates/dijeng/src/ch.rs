@@ -19,12 +19,12 @@
 use crate::buffer::Buffer;
 use crate::dijeng::INF;
 use crate::graph::CsrGraph;
+use crate::mmm::{self, Ends};
 #[cfg(feature = "native")]
 use crate::paged::{ChLayout, PagedMmap, TouchBuf};
-#[cfg(feature = "native")]
-use rayon::prelude::*;
+use crate::search::{Search, Seed, Side, NONE};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::time::Instant;
 
 /// Default hops limit in witness search. Lower → faster preprocessing,
@@ -39,7 +39,7 @@ static STALL_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static STALL_ENV_APPLIED: std::sync::Once = std::sync::Once::new();
 
 #[inline]
-fn stall_enabled() -> bool {
+pub(crate) fn stall_enabled() -> bool {
     STALL_ENV_APPLIED.call_once(|| {
         if std::env::var("DIJENG_NO_STALL").is_ok() {
             STALL_ON.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -461,65 +461,119 @@ pub fn old_to_new_id(rank_of_old: u32, n: usize) -> u32 {
     (n as u32) - 1 - rank_of_old
 }
 
-/// Reusable scratch buffers for `query_with_path_into`. Allocate once per
-/// worker thread (e.g. via rayon's `map_init`) and reuse across calls — for
-/// large matrices this avoids `O(N_cells × n)` allocator pressure that
-/// otherwise serialises parallel workers.
+/// Reusable state for point-to-point queries (see [`crate::search`]): small,
+/// and independent of the size of the graph.
+#[derive(Default)]
 pub struct PathScratch {
-    dist_f: Vec<f32>,
-    dist_b: Vec<f32>,
-    parent_f: Vec<(u32, u32)>,
-    parent_b: Vec<(u32, u32)>,
-    /// Indices into dist_f/parent_f that have been touched and must be reset
-    /// to INF / (MAX, MAX) before the next call. Cheap sparse reset.
-    touched_f: Vec<u32>,
-    touched_b: Vec<u32>,
-    hf: Vec<HItem>,
-    hb: Vec<HItem>,
+    fwd: Search,
+    bwd: Search,
     /// Output path (caller may copy or borrow).
     pub path: Vec<u32>,
 }
 
+/// Where the two halves of a query met: label indices, total time, metres.
+#[derive(Clone, Copy)]
+pub(crate) struct Meeting {
+    f: u32,
+    b: u32,
+    pub dur: f32,
+    pub dist: f32,
+}
+
 impl PathScratch {
-    pub fn new(n: usize) -> Self {
-        Self {
-            dist_f: vec![INF; n],
-            dist_b: vec![INF; n],
-            parent_f: vec![(u32::MAX, u32::MAX); n],
-            parent_b: vec![(u32::MAX, u32::MAX); n],
-            touched_f: Vec::with_capacity(2048),
-            touched_b: Vec::with_capacity(2048),
-            hf: Vec::with_capacity(1024),
-            hb: Vec::with_capacity(1024),
-            path: Vec::with_capacity(2048),
-        }
+    /// `n` is no longer needed; kept so existing callers compile.
+    pub fn new(_n: usize) -> Self {
+        Self::default()
     }
-    fn reset(&mut self) {
-        for &v in &self.touched_f {
-            self.dist_f[v as usize] = INF;
-            self.parent_f[v as usize] = (u32::MAX, u32::MAX);
-        }
-        for &v in &self.touched_b {
-            self.dist_b[v as usize] = INF;
-            self.parent_b[v as usize] = (u32::MAX, u32::MAX);
-        }
-        self.touched_f.clear();
-        self.touched_b.clear();
-        self.hf.clear();
-        self.hb.clear();
+
+    /// Bidirectional upward search between two sets of seeds. With `stretch`
+    /// above zero it carries on past the optimum and `meets` collects every
+    /// node reached from both sides (candidates for alternatives).
+    fn run(
+        &mut self,
+        ch: &ContractionHierarchy,
+        srcs: &[Seed],
+        dsts: &[Seed],
+        stretch: f32,
+        meets: &mut Vec<Meeting>,
+    ) -> Option<Meeting> {
+        let (up, down) = (Side::forward(ch), Side::backward(ch));
+        let stall = stall_enabled();
         self.path.clear();
+        self.fwd.start(srcs);
+        self.bwd.start(dsts);
+        let mut best = Meeting { f: 0, b: 0, dur: INF, dist: INF };
+        loop {
+            let tf = self.fwd.next_time().unwrap_or(INF);
+            let tb = self.bwd.next_time().unwrap_or(INF);
+            let limit = best.dur * (1.0 + stretch);
+            if tf.min(tb) >= limit || (tf == INF && tb == INF) {
+                break;
+            }
+            let forward = tf <= tb;
+            let (this, side, other) = if forward {
+                (&mut self.fwd, &up, &self.bwd)
+            } else {
+                (&mut self.bwd, &down, &self.fwd)
+            };
+            let Some(i) = this.settle(side, stall) else { continue };
+            let l = this.labels[i as usize];
+            if let Some((j, o)) = other.lookup(l.node) {
+                let (f, b) = if forward { (i, j) } else { (j, i) };
+                let m = Meeting { f, b, dur: l.dur + o.dur, dist: l.dist + o.dist };
+                if m.dur < best.dur {
+                    best = m;
+                }
+                if stretch > 0.0 {
+                    meets.push(m);
+                }
+            }
+        }
+        best.dur.is_finite().then_some(best)
+    }
+
+    /// Fastest way from any of `srcs` to any of `dsts`. Node path in `path`:
+    /// from the seed node it starts at to the seed node it ends at.
+    pub(crate) fn route(&mut self, ch: &ContractionHierarchy, srcs: &[Seed], dsts: &[Seed]) -> Option<Meeting> {
+        let m = self.run(ch, srcs, dsts, 0.0, &mut Vec::new())?;
+        self.path = self.unpack(ch, m);
+        Some(m)
+    }
+
+    /// Unpacked node path through a meeting point.
+    fn unpack(&self, ch: &ContractionHierarchy, m: Meeting) -> Vec<u32> {
+        let mut out = Vec::with_capacity(256);
+        let mut chain: Vec<u32> = Vec::with_capacity(64);
+        let mut i = m.f;
+        while i != NONE {
+            chain.push(i);
+            i = self.fwd.labels[i as usize].parent;
+        }
+        let mut prev = self.fwd.labels[*chain.last().unwrap() as usize].node;
+        out.push(prev);
+        for &i in chain.iter().rev().skip(1) {
+            let l = &self.fwd.labels[i as usize];
+            unpack_edge_fwd(ch, prev, l.edge as usize, l.node, &mut out);
+            out.push(l.node);
+            prev = l.node;
+        }
+        let mut l = &self.bwd.labels[m.b as usize];
+        while l.parent != NONE {
+            let up = &self.bwd.labels[l.parent as usize];
+            let from = out.len();
+            unpack_edge_bwd(ch, up.node, l.edge as usize, l.node, &mut out);
+            out[from..].reverse();
+            out.push(up.node);
+            l = up;
+        }
+        out
     }
 }
 
 /// CH p2p query with full path. Returns (distance, path) where path is the
 /// sequence of *internal* CH vertices (shortcuts unpacked recursively).
-/// Allocates internally; for hot loops use `query_with_path_into`.
-pub fn query_with_path(
-    ch: &ContractionHierarchy,
-    src: u32,
-    dst: u32,
-) -> Option<(f32, Vec<u32>)> {
-    let mut scratch = PathScratch::new(ch.graph_fwd.n);
+pub fn query_with_path(ch: &ContractionHierarchy, src: u32, dst: u32) -> Option<(f32, Vec<u32>)> {
+    let mut scratch = PathScratch::default();
     let dist = query_with_path_into(ch, src, dst, &mut scratch)?;
     Some((dist, std::mem::take(&mut scratch.path)))
 }
@@ -532,161 +586,23 @@ pub fn query_with_path_into(
     dst: u32,
     scratch: &mut PathScratch,
 ) -> Option<f32> {
-    scratch.reset();
-    if src == dst {
-        scratch.path.push(src);
-        return Some(0.0);
-    }
-    {
-        let dist_f = &mut scratch.dist_f;
-        let dist_b = &mut scratch.dist_b;
-        let parent_f = &mut scratch.parent_f;
-        let parent_b = &mut scratch.parent_b;
-        let touched_f = &mut scratch.touched_f;
-        let touched_b = &mut scratch.touched_b;
-        let hf = &mut scratch.hf;
-        let hb = &mut scratch.hb;
-
-        dist_f[src as usize] = 0.0;
-        touched_f.push(src);
-        dist_b[dst as usize] = 0.0;
-        touched_b.push(dst);
-        push(hf, 0.0, src);
-        push(hb, 0.0, dst);
-
-        let mut best = INF;
-        let mut meet: u32 = u32::MAX;
-        let stall = stall_enabled();
-
-        loop {
-            let tf = hf.first().map(|h| h.d).unwrap_or(INF);
-            let tb = hb.first().map(|h| h.d).unwrap_or(INF);
-            if tf >= best && tb >= best {
-                break;
-            }
-            if hf.is_empty() && hb.is_empty() {
-                break;
-            }
-
-            if tf <= tb && !hf.is_empty() {
-                let HItem { d, v: u } = pop(hf).unwrap();
-                if d > dist_f[u as usize] {
-                    continue;
-                }
-                let total = d + dist_b[u as usize];
-                if total < best {
-                    best = total;
-                    meet = u;
-                }
-                if d >= best {
-                    continue;
-                }
-                if stall && stalled(&ch.graph_bwd, &ch.up_count_bwd, dist_f, u, d) {
-                    continue;
-                }
-                let s = ch.graph_fwd.head[u as usize] as usize;
-                let up_end = s + ch.up_count_fwd[u as usize] as usize;
-                for k in s..up_end {
-                    let v = ch.graph_fwd.edge_to[k];
-                    let nd = d + ch.graph_fwd.edge_w[k];
-                    if nd < dist_f[v as usize] {
-                        if dist_f[v as usize] == INF {
-                            touched_f.push(v);
-                        }
-                        dist_f[v as usize] = nd;
-                        parent_f[v as usize] = (u, k as u32);
-                        push(hf, nd, v);
-                    }
-                }
-            } else if !hb.is_empty() {
-                let HItem { d, v: u } = pop(hb).unwrap();
-                if d > dist_b[u as usize] {
-                    continue;
-                }
-                let total = d + dist_f[u as usize];
-                if total < best {
-                    best = total;
-                    meet = u;
-                }
-                if d >= best {
-                    continue;
-                }
-                if stall && stalled(&ch.graph_fwd, &ch.up_count_fwd, dist_b, u, d) {
-                    continue;
-                }
-                let s = ch.graph_bwd.head[u as usize] as usize;
-                let up_end = s + ch.up_count_bwd[u as usize] as usize;
-                for k in s..up_end {
-                    let v = ch.graph_bwd.edge_to[k];
-                    let nd = d + ch.graph_bwd.edge_w[k];
-                    if nd < dist_b[v as usize] {
-                        if dist_b[v as usize] == INF {
-                            touched_b.push(v);
-                        }
-                        dist_b[v as usize] = nd;
-                        parent_b[v as usize] = (u, k as u32);
-                        push(hb, nd, v);
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-
-        if !best.is_finite() {
-            return None;
-        }
-
-        assemble_path(ch, &scratch.parent_f, &scratch.parent_b, src, dst, meet, &mut scratch.path);
-        Some(best)
-    }
+    scratch.route(ch, &[Seed::at(src)], &[Seed::at(dst)]).map(|m| m.dur)
 }
 
-/// Assemble the unpacked vertex path src → meet → dst from the two parent
-/// arrays a bidirectional search produced. Appends into `out`.
-fn assemble_path(
+/// Distance-only p2p query: no path unpacking. The cheapest exact
+/// point-to-point call for consumers that only need the cost.
+pub fn query_dist_into(
     ch: &ContractionHierarchy,
-    parent_f: &[(u32, u32)],
-    parent_b: &[(u32, u32)],
     src: u32,
     dst: u32,
-    meet: u32,
-    out: &mut Vec<u32>,
-) {
-    // ---- Forward path: src → meet ----
-    let mut fwd_edges: Vec<(u32, u32, u32)> = Vec::with_capacity(64);
-    let mut cur = meet;
-    while cur != src && cur != u32::MAX {
-        let (prev, edge_idx) = parent_f[cur as usize];
-        if prev == u32::MAX {
-            break;
-        }
-        fwd_edges.push((prev, edge_idx, cur));
-        cur = prev;
-    }
-    fwd_edges.reverse();
+    scratch: &mut PathScratch,
+) -> Option<f32> {
+    scratch.run(ch, &[Seed::at(src)], &[Seed::at(dst)], 0.0, &mut Vec::new()).map(|m| m.dur)
+}
 
-    out.push(src);
-    for &(from, idx, to) in &fwd_edges {
-        unpack_edge_fwd(ch, from, idx as usize, to, out);
-        out.push(to);
-    }
-
-    // ---- Backward path: meet → dst ----
-    let mut cur = meet;
-    let mut tmp: Vec<u32> = Vec::with_capacity(64);
-    while cur != dst && cur != u32::MAX {
-        let (prev, edge_idx) = parent_b[cur as usize];
-        if prev == u32::MAX {
-            break;
-        }
-        tmp.clear();
-        unpack_edge_bwd(ch, prev, edge_idx as usize, cur, &mut tmp);
-        tmp.reverse();
-        out.extend_from_slice(&tmp);
-        out.push(prev);
-        cur = prev;
-    }
+/// CH p2p query: time only.
+pub fn query(ch: &ContractionHierarchy, src: u32, dst: u32) -> Option<f32> {
+    query_dist_into(ch, src, dst, &mut PathScratch::default())
 }
 
 /// Alternative routes via the PLATEAU/via-node method (Abraham et al.):
@@ -706,158 +622,52 @@ pub fn query_alternatives(
     max_stretch: f32,
     max_share: f32,
 ) -> Vec<(f32, Vec<u32>)> {
-    // Re-run the search, collecting every double-settled vertex. (Same loop as
-    // query_with_path_into; collecting on the existing path would cost the hot
-    // route query a branch per pop, so alternatives pay for their own search.)
-    scratch.reset();
-    if src == dst || alts == 0 {
-        return match query_with_path_into(ch, src, dst, scratch) {
-            Some(d) => vec![(d, scratch.path.clone())],
-            None => Vec::new(),
-        };
-    }
-    let mut meets: Vec<(u32, f32)> = Vec::new();
-    let mut best = INF;
-    let mut best_meet = u32::MAX;
-    {
-        let dist_f = &mut scratch.dist_f;
-        let dist_b = &mut scratch.dist_b;
-        let parent_f = &mut scratch.parent_f;
-        let parent_b = &mut scratch.parent_b;
-        let touched_f = &mut scratch.touched_f;
-        let touched_b = &mut scratch.touched_b;
-        let hf = &mut scratch.hf;
-        let hb = &mut scratch.hb;
-        dist_f[src as usize] = 0.0;
-        touched_f.push(src);
-        dist_b[dst as usize] = 0.0;
-        touched_b.push(dst);
-        push(hf, 0.0, src);
-        push(hb, 0.0, dst);
-        let stall = stall_enabled();
-        // Search slightly past optimality so longer-but-different candidates
-        // surface: keep popping until the frontier exceeds best × (1+stretch).
-        loop {
-            let tf = hf.first().map(|h| h.d).unwrap_or(INF);
-            let tb = hb.first().map(|h| h.d).unwrap_or(INF);
-            let horizon = if best.is_finite() { best * (1.0 + max_stretch) } else { INF };
-            if tf >= horizon && tb >= horizon {
-                break;
-            }
-            if hf.is_empty() && hb.is_empty() {
-                break;
-            }
-            if tf <= tb && !hf.is_empty() {
-                let HItem { d, v: u } = pop(hf).unwrap();
-                if d > dist_f[u as usize] {
-                    continue;
-                }
-                let total = d + dist_b[u as usize];
-                if total.is_finite() {
-                    meets.push((u, total));
-                    if total < best {
-                        best = total;
-                        best_meet = u;
-                    }
-                }
-                if d >= horizon {
-                    continue;
-                }
-                if stall && stalled(&ch.graph_bwd, &ch.up_count_bwd, dist_f, u, d) {
-                    continue;
-                }
-                let s = ch.graph_fwd.head[u as usize] as usize;
-                let up_end = s + ch.up_count_fwd[u as usize] as usize;
-                for k in s..up_end {
-                    let v = ch.graph_fwd.edge_to[k];
-                    let nd = d + ch.graph_fwd.edge_w[k];
-                    if nd < dist_f[v as usize] {
-                        if dist_f[v as usize] == INF {
-                            touched_f.push(v);
-                        }
-                        dist_f[v as usize] = nd;
-                        parent_f[v as usize] = (u, k as u32);
-                        push(hf, nd, v);
-                    }
-                }
-            } else if !hb.is_empty() {
-                let HItem { d, v: u } = pop(hb).unwrap();
-                if d > dist_b[u as usize] {
-                    continue;
-                }
-                let total = d + dist_f[u as usize];
-                if total.is_finite() {
-                    meets.push((u, total));
-                    if total < best {
-                        best = total;
-                        best_meet = u;
-                    }
-                }
-                if d >= horizon {
-                    continue;
-                }
-                if stall && stalled(&ch.graph_fwd, &ch.up_count_fwd, dist_b, u, d) {
-                    continue;
-                }
-                let s = ch.graph_bwd.head[u as usize] as usize;
-                let up_end = s + ch.up_count_bwd[u as usize] as usize;
-                for k in s..up_end {
-                    let v = ch.graph_bwd.edge_to[k];
-                    let nd = d + ch.graph_bwd.edge_w[k];
-                    if nd < dist_b[v as usize] {
-                        if dist_b[v as usize] == INF {
-                            touched_b.push(v);
-                        }
-                        dist_b[v as usize] = nd;
-                        parent_b[v as usize] = (u, k as u32);
-                        push(hb, nd, v);
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-    }
-    if !best.is_finite() {
-        return Vec::new();
-    }
+    alternatives(ch, &[Seed::at(src)], &[Seed::at(dst)], scratch, alts, max_stretch, max_share)
+        .into_iter()
+        .map(|(m, path)| (m.dur, path))
+        .collect()
+}
 
-    // Best route first.
-    let mut routes: Vec<(f32, Vec<u32>)> = Vec::with_capacity(alts + 1);
-    let mut path = Vec::new();
-    assemble_path(ch, &scratch.parent_f, &scratch.parent_b, src, dst, best_meet, &mut path);
-    let edge_set = |p: &[u32]| -> std::collections::HashSet<(u32, u32)> {
-        p.windows(2).map(|w| (w[0], w[1])).collect()
-    };
-    let mut accepted_edges = vec![edge_set(&path)];
+pub(crate) fn alternatives(
+    ch: &ContractionHierarchy,
+    srcs: &[Seed],
+    dsts: &[Seed],
+    scratch: &mut PathScratch,
+    alts: usize,
+    max_stretch: f32,
+    max_share: f32,
+) -> Vec<(Meeting, Vec<u32>)> {
+    let mut meets = Vec::new();
+    let stretch = if alts == 0 { 0.0 } else { max_stretch };
+    let Some(best) = scratch.run(ch, srcs, dsts, stretch, &mut meets) else { return Vec::new() };
+    // Best route first, then candidate vias by total time.
+    let mut seen: Vec<HashSet<(u32, u32)>> = Vec::new();
+    let mut routes = Vec::with_capacity(alts + 1);
+    let edges = |p: &[u32]| p.windows(2).map(|w| (w[0], w[1])).collect::<HashSet<_>>();
+    let path = scratch.unpack(ch, best);
+    seen.push(edges(&path));
     routes.push((best, path));
-
-    // Candidate vias by total, deduped.
-    meets.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-    meets.dedup_by_key(|m| m.0);
-    let limit = best * (1.0 + max_stretch);
-    for &(via, total) in &meets {
-        if routes.len() > alts {
+    meets.sort_by(|a, b| a.dur.total_cmp(&b.dur));
+    let mut tried: HashSet<(u32, u32)> = HashSet::from([(best.f, best.b)]);
+    for m in meets {
+        if routes.len() > alts || m.dur > best.dur * (1.0 + max_stretch) {
             break;
         }
-        if via == best_meet || total > limit {
+        if !tried.insert((m.f, m.b)) {
             continue;
         }
-        let mut p = Vec::new();
-        assemble_path(ch, &scratch.parent_f, &scratch.parent_b, src, dst, via, &mut p);
-        if p.len() < 2 {
+        let path = scratch.unpack(ch, m);
+        let es = edges(&path);
+        // A detour that visits a node twice is no route anyone would drive.
+        let mut nodes = path.clone();
+        nodes.sort_unstable();
+        let loops = nodes.windows(2).any(|w| w[0] == w[1]);
+        let shared = |acc: &HashSet<_>| es.iter().filter(|e| acc.contains(*e)).count() as f32;
+        if path.len() < 2 || loops || seen.iter().any(|a| shared(a) / es.len() as f32 > max_share) {
             continue;
         }
-        let es = edge_set(&p);
-        let too_similar = accepted_edges.iter().any(|acc| {
-            let common = es.iter().filter(|e| acc.contains(e)).count();
-            (common as f32) / (es.len().max(1) as f32) > max_share
-        });
-        if too_similar {
-            continue;
-        }
-        accepted_edges.push(es);
-        routes.push((total, p));
+        seen.push(es);
+        routes.push((m, path));
     }
     routes
 }
@@ -1074,794 +884,33 @@ fn run_query_paged(
     }
 }
 
-/// CH many-to-many query: returns an `M × N` matrix of durations.
-///
-/// Algorithm (standard "bucket" MMM by Knopp et al.):
-///
-///   1. **Forward sweep over sources.** For each source `s`, run an
-///      upward-only Dijeng in `graph_fwd` from `s` and store
-///      `(s_idx, dist)` in every reached vertex's bucket.
-///
-///   2. **Backward sweep over destinations.** For each destination `t`,
-///      run an upward-only Dijeng in `graph_bwd` from `t`. At every
-///      reached vertex `v`, consult `buckets[v]`: each `(s_idx, d_s)` pair
-///      gives a candidate `s → v → t` of length `d_s + d_t`; keep the
-///      minimum per `(s_idx, t_idx)` cell.
-///
-/// Cost: roughly `O((M + N) · √n + M · N)` — far below `M · N` independent
-/// p2p queries, since each upward sweep visits the same `O(√n)` core
-/// regardless of who's doing the searching.
-///
-/// Variant of `matrix` that also returns per-cell distances if the CH
-/// carries an `edge_dist_fwd`/`edge_dist_bwd` channel. The bucket
-/// algorithm is the same — every visited vertex stores `(src_idx, dur, dist)`
-/// instead of just `(src_idx, dur)` so we accumulate both metrics in a
-/// single sweep. Result memory: `2 × M × N × f32`. For pure duration use
-/// `matrix` (50 % less memory).
-#[cfg(feature = "native")]
-pub fn matrix_with_dist(
-    ch: &ContractionHierarchy,
-    srcs: &[u32],
-    dsts: &[u32],
-) -> (Vec<f32>, Vec<f32>) {
-    let n = ch.graph_fwd.n;
-    let n_src = srcs.len();
-    let n_dst = dsts.len();
-    let mut out_dur = vec![INF; n_src * n_dst];
-    let mut out_dist = vec![INF; n_src * n_dst];
-    if n_src == 0 || n_dst == 0 {
-        return (out_dur, out_dist);
+/// Many-to-many times and distances between hierarchy nodes, row-major
+/// (`out[s * dsts.len() + t]`). See [`crate::mmm`], the engine behind it.
+pub fn matrix_with_dist(ch: &ContractionHierarchy, srcs: &[u32], dsts: &[u32]) -> (Vec<f32>, Vec<f32>) {
+    let (dur, mut dist) = mmm::matrix(ch, &Ends::nodes(srcs), &Ends::nodes(dsts), true);
+    if ch.edge_dist_fwd.len() != ch.graph_fwd.m() {
+        dist.fill(INF);
     }
-    let has_dist = ch.edge_dist_fwd.len() == ch.graph_fwd.m()
-        && ch.edge_dist_bwd.len() == ch.graph_bwd.m();
-    if !has_dist {
-        return (matrix(ch, srcs, dsts), out_dist);
-    }
-
-    // -------- Forward sweep (parallel across sources) --------
-    // Each rayon worker owns its own scratch (dist arrays, heap, touched) and
-    // its own accumulator of (vertex, s_idx, dur, dist) records. After the
-    // parallel phase we radix-style scatter into a CSR-shaped bucket array.
-    // Stall-on-demand (Knopp et al. use it in the MMM sweeps too): a stalled
-    // vertex is on no shortest up-down path, so it gets NO bucket entry and no
-    // expansion — shrinking both the search and, crucially, the bucket lists
-    // the backward sweep has to scan.
-    let stall = stall_enabled();
-    type FwdEntry = (u32, u32, f32, f32);
-    let entries: Vec<FwdEntry> = srcs
-        .par_iter()
-        .enumerate()
-        .fold(
-            || {
-                (
-                    vec![INF; n], // dist_dur
-                    vec![INF; n], // dist_dist
-                    Vec::<u32>::with_capacity(2048),
-                    Vec::<HItem>::with_capacity(1024),
-                    Vec::<FwdEntry>::with_capacity(8192),
-                )
-            },
-            |(mut dist_dur, mut dist_dist, mut touched, mut heap, mut acc),
-             (s_idx, &src)| {
-                for &v in &touched {
-                    dist_dur[v as usize] = INF;
-                    dist_dist[v as usize] = INF;
-                }
-                touched.clear();
-                heap.clear();
-
-                dist_dur[src as usize] = 0.0;
-                dist_dist[src as usize] = 0.0;
-                touched.push(src);
-                push(&mut heap, 0.0, src);
-
-                while let Some(HItem { d, v: u }) = pop(&mut heap) {
-                    if d > dist_dur[u as usize] {
-                        continue;
-                    }
-                    if stall && stalled(&ch.graph_bwd, &ch.up_count_bwd, &dist_dur, u, d) {
-                        continue;
-                    }
-                    acc.push((u, s_idx as u32, d, dist_dist[u as usize]));
-                    let s = ch.graph_fwd.head[u as usize] as usize;
-                    let up_end = s + ch.up_count_fwd[u as usize] as usize;
-                    for k in s..up_end {
-                        let w = ch.graph_fwd.edge_to[k];
-                        let nd = d + ch.graph_fwd.edge_w[k];
-                        let ndist = dist_dist[u as usize] + ch.edge_dist_fwd[k];
-                        if nd < dist_dur[w as usize] {
-                            if dist_dur[w as usize] == INF {
-                                touched.push(w);
-                            }
-                            dist_dur[w as usize] = nd;
-                            dist_dist[w as usize] = ndist;
-                            push(&mut heap, nd, w);
-                        }
-                    }
-                }
-                (dist_dur, dist_dist, touched, heap, acc)
-            },
-        )
-        .map(|(_, _, _, _, acc)| acc)
-        .reduce(Vec::new, |mut a, b| {
-            if a.is_empty() {
-                b
-            } else {
-                a.reserve(b.len());
-                a.extend(b);
-                a
-            }
-        });
-
-    // -------- Build CSR-shaped bucket layout --------
-    // bucket_head[u..u+1] indexes bucket_data; one contiguous slice per vertex
-    // means the backward sweep gets cache-friendly reads.
-    let mut bucket_head = vec![0u32; n + 1];
-    for &(u, _, _, _) in &entries {
-        bucket_head[u as usize + 1] += 1;
-    }
-    for i in 0..n {
-        bucket_head[i + 1] += bucket_head[i];
-    }
-    let total = entries.len();
-    let mut bucket_data: Vec<(u32, f32, f32)> = vec![(0, 0.0, 0.0); total];
-    let mut cursor: Vec<u32> = bucket_head[..n].to_vec();
-    for &(u, s_idx, dur, dist) in &entries {
-        let pos = cursor[u as usize] as usize;
-        cursor[u as usize] += 1;
-        bucket_data[pos] = (s_idx, dur, dist);
-    }
-    drop(entries);
-    drop(cursor);
-
-    // -------- Backward sweep (parallel across destinations) --------
-    // Each thread handles a slice of destinations. For its t_idx values, it
-    // writes only to cells `s * n_dst + t_idx` — disjoint across threads, so
-    // the unsafe pointer writes are race-free. Pointers are passed as `usize`
-    // (Send+Sync) and reinterpreted inside the closure.
-    let dur_addr = out_dur.as_mut_ptr() as usize;
-    let dist_addr = out_dist.as_mut_ptr() as usize;
-
-    dsts.par_iter().enumerate().for_each_init(
-        || {
-            (
-                vec![INF; n], // dist_dur
-                vec![INF; n], // dist_dist
-                Vec::<u32>::with_capacity(2048),
-                Vec::<HItem>::with_capacity(1024),
-            )
-        },
-        |(dist_dur, dist_dist, touched, heap), (t_idx, &dst)| {
-            for &v in touched.iter() {
-                dist_dur[v as usize] = INF;
-                dist_dist[v as usize] = INF;
-            }
-            touched.clear();
-            heap.clear();
-
-            dist_dur[dst as usize] = 0.0;
-            dist_dist[dst as usize] = 0.0;
-            touched.push(dst);
-            push(heap, 0.0, dst);
-
-            while let Some(HItem { d, v: u }) = pop(heap) {
-                if d > dist_dur[u as usize] {
-                    continue;
-                }
-                if stall && stalled(&ch.graph_fwd, &ch.up_count_fwd, dist_dur, u, d) {
-                    continue;
-                }
-                let head_u = bucket_head[u as usize] as usize;
-                let tail_u = bucket_head[u as usize + 1] as usize;
-                let dist_u_dist = dist_dist[u as usize];
-                let dur_base = dur_addr as *mut f32;
-                let dist_base = dist_addr as *mut f32;
-                for &(s_idx, d_s, dist_s) in &bucket_data[head_u..tail_u] {
-                    let cell = (s_idx as usize) * n_dst + t_idx;
-                    let total_dur = d_s + d;
-                    unsafe {
-                        let dur_p = dur_base.add(cell);
-                        if total_dur < *dur_p {
-                            *dur_p = total_dur;
-                            *dist_base.add(cell) = dist_s + dist_u_dist;
-                        }
-                    }
-                }
-                let s = ch.graph_bwd.head[u as usize] as usize;
-                let up_end = s + ch.up_count_bwd[u as usize] as usize;
-                for k in s..up_end {
-                    let w = ch.graph_bwd.edge_to[k];
-                    let nd = d + ch.graph_bwd.edge_w[k];
-                    let ndist = dist_dist[u as usize] + ch.edge_dist_bwd[k];
-                    if nd < dist_dur[w as usize] {
-                        if dist_dur[w as usize] == INF {
-                            touched.push(w);
-                        }
-                        dist_dur[w as usize] = nd;
-                        dist_dist[w as usize] = ndist;
-                        push(heap, nd, w);
-                    }
-                }
-            }
-        },
-    );
-
-    (out_dur, out_dist)
+    (dur, dist)
 }
 
-/// Chunked-srcs variant of `matrix_with_dist` with bounded peak RAM. Splits
-/// the source list into batches of `src_chunk` and processes each batch
-/// independently: forward sweep over the batch, backward sweep over all
-/// destinations, callback fires with the batch's `K × n_dst` row-major
-/// duration + distance blocks, then memory is released before the next batch.
-///
-/// Use this when the full `n_src × n_dst × 8` byte output won't fit in RAM —
-/// e.g. 50k × 50k = 25 GB on a 36 GB box. Peak RAM per batch is roughly
-/// `src_chunk × n_dst × 8` plus working state (~2 GB on London).
-///
-/// `on_chunk(s_start, s_end, dur, dist)` receives the block for sources
-/// `[s_start, s_end)` over all destinations. `dur.len() == dist.len()
-/// == (s_end - s_start) * dsts.len()` row-major.
-///
-/// Cost overhead vs `matrix_with_dist`: each batch re-runs the per-dst
-/// backward Dijeng (cheap on CH, ~1 ms each). Bucket scans are unchanged
-/// in total work.
-#[cfg(feature = "native")]
+/// [`matrix_with_dist`] a block of rows at a time, for matrices that don't fit
+/// in memory: `on_chunk(from, to, durations, distances)`.
 pub fn matrix_with_dist_chunked<F>(
     ch: &ContractionHierarchy,
     srcs: &[u32],
     dsts: &[u32],
     src_chunk: usize,
-    mut on_chunk: F,
+    on_chunk: F,
 ) where
     F: FnMut(usize, usize, &[f32], &[f32]),
 {
-    let n = ch.graph_fwd.n;
-    let n_src = srcs.len();
-    let n_dst = dsts.len();
-    if n_src == 0 || n_dst == 0 {
-        return;
-    }
-    let has_dist = ch.edge_dist_fwd.len() == ch.graph_fwd.m()
-        && ch.edge_dist_bwd.len() == ch.graph_bwd.m();
-    assert!(
-        has_dist,
-        "matrix_with_dist_chunked requires a dual-channel CH (SSSPCH1D)"
-    );
-    let chunk = src_chunk.max(1).min(n_src);
-    let stall = stall_enabled();
-
-    let mut s_start = 0;
-    while s_start < n_src {
-        let s_end = (s_start + chunk).min(n_src);
-        let k = s_end - s_start;
-        let batch_srcs = &srcs[s_start..s_end];
-
-        // -------- Forward sweep over this batch --------
-        type FwdEntry = (u32, u32, f32, f32);
-        let entries: Vec<FwdEntry> = batch_srcs
-            .par_iter()
-            .enumerate()
-            .fold(
-                || {
-                    (
-                        vec![INF; n],
-                        vec![INF; n],
-                        Vec::<u32>::with_capacity(2048),
-                        Vec::<HItem>::with_capacity(1024),
-                        Vec::<FwdEntry>::with_capacity(8192),
-                    )
-                },
-                |(mut dist_dur, mut dist_dist, mut touched, mut heap, mut acc),
-                 (local_s_idx, &src)| {
-                    for &v in &touched {
-                        dist_dur[v as usize] = INF;
-                        dist_dist[v as usize] = INF;
-                    }
-                    touched.clear();
-                    heap.clear();
-
-                    dist_dur[src as usize] = 0.0;
-                    dist_dist[src as usize] = 0.0;
-                    touched.push(src);
-                    push(&mut heap, 0.0, src);
-
-                    while let Some(HItem { d, v: u }) = pop(&mut heap) {
-                        if d > dist_dur[u as usize] {
-                            continue;
-                        }
-                        if stall && stalled(&ch.graph_bwd, &ch.up_count_bwd, &dist_dur, u, d) {
-                            continue;
-                        }
-                        acc.push((u, local_s_idx as u32, d, dist_dist[u as usize]));
-                        let s = ch.graph_fwd.head[u as usize] as usize;
-                        let up_end = s + ch.up_count_fwd[u as usize] as usize;
-                        for k in s..up_end {
-                            let w = ch.graph_fwd.edge_to[k];
-                            let nd = d + ch.graph_fwd.edge_w[k];
-                            let ndist = dist_dist[u as usize] + ch.edge_dist_fwd[k];
-                            if nd < dist_dur[w as usize] {
-                                if dist_dur[w as usize] == INF {
-                                    touched.push(w);
-                                }
-                                dist_dur[w as usize] = nd;
-                                dist_dist[w as usize] = ndist;
-                                push(&mut heap, nd, w);
-                            }
-                        }
-                    }
-                    (dist_dur, dist_dist, touched, heap, acc)
-                },
-            )
-            .map(|(_, _, _, _, acc)| acc)
-            .reduce(Vec::new, |mut a, b| {
-                if a.is_empty() {
-                    b
-                } else {
-                    a.reserve(b.len());
-                    a.extend(b);
-                    a
-                }
-            });
-
-        // CSR-shaped buckets over this batch's entries.
-        let mut bucket_head = vec![0u32; n + 1];
-        for &(u, _, _, _) in &entries {
-            bucket_head[u as usize + 1] += 1;
-        }
-        for i in 0..n {
-            bucket_head[i + 1] += bucket_head[i];
-        }
-        let total = entries.len();
-        let mut bucket_data: Vec<(u32, f32, f32)> = vec![(0, 0.0, 0.0); total];
-        let mut cursor: Vec<u32> = bucket_head[..n].to_vec();
-        for &(u, s_idx, dur, dist) in &entries {
-            let pos = cursor[u as usize] as usize;
-            cursor[u as usize] += 1;
-            bucket_data[pos] = (s_idx, dur, dist);
-        }
-        drop(entries);
-        drop(cursor);
-
-        // Allocate the batch output: k × n_dst row-major.
-        let mut out_dur = vec![INF; k * n_dst];
-        let mut out_dist = vec![INF; k * n_dst];
-        let dur_addr = out_dur.as_mut_ptr() as usize;
-        let dist_addr = out_dist.as_mut_ptr() as usize;
-
-        // Backward sweep over all destinations in parallel.
-        dsts.par_iter().enumerate().for_each_init(
-            || {
-                (
-                    vec![INF; n],
-                    vec![INF; n],
-                    Vec::<u32>::with_capacity(2048),
-                    Vec::<HItem>::with_capacity(1024),
-                )
-            },
-            |(dist_dur, dist_dist, touched, heap), (t_idx, &dst)| {
-                for &v in touched.iter() {
-                    dist_dur[v as usize] = INF;
-                    dist_dist[v as usize] = INF;
-                }
-                touched.clear();
-                heap.clear();
-
-                dist_dur[dst as usize] = 0.0;
-                dist_dist[dst as usize] = 0.0;
-                touched.push(dst);
-                push(heap, 0.0, dst);
-
-                while let Some(HItem { d, v: u }) = pop(heap) {
-                    if d > dist_dur[u as usize] {
-                        continue;
-                    }
-                    if stall && stalled(&ch.graph_fwd, &ch.up_count_fwd, dist_dur, u, d) {
-                        continue;
-                    }
-                    let head_u = bucket_head[u as usize] as usize;
-                    let tail_u = bucket_head[u as usize + 1] as usize;
-                    let dist_u_dist = dist_dist[u as usize];
-                    let dur_base = dur_addr as *mut f32;
-                    let dist_base = dist_addr as *mut f32;
-                    for &(local_s, d_s, dist_s) in &bucket_data[head_u..tail_u] {
-                        let cell = (local_s as usize) * n_dst + t_idx;
-                        let total_dur = d_s + d;
-                        unsafe {
-                            let dur_p = dur_base.add(cell);
-                            if total_dur < *dur_p {
-                                *dur_p = total_dur;
-                                *dist_base.add(cell) = dist_s + dist_u_dist;
-                            }
-                        }
-                    }
-                    let s = ch.graph_bwd.head[u as usize] as usize;
-                    let up_end = s + ch.up_count_bwd[u as usize] as usize;
-                    for k in s..up_end {
-                        let w = ch.graph_bwd.edge_to[k];
-                        let nd = d + ch.graph_bwd.edge_w[k];
-                        let ndist = dist_dist[u as usize] + ch.edge_dist_bwd[k];
-                        if nd < dist_dur[w as usize] {
-                            if dist_dur[w as usize] == INF {
-                                touched.push(w);
-                            }
-                            dist_dur[w as usize] = nd;
-                            dist_dist[w as usize] = ndist;
-                            push(heap, nd, w);
-                        }
-                    }
-                }
-            },
-        );
-
-        on_chunk(s_start, s_end, &out_dur, &out_dist);
-        // out_dur, out_dist, bucket_* drop here.
-        s_start = s_end;
-    }
+    mmm::stream(&mmm::Plan::new(ch, &Ends::nodes(srcs), &Ends::nodes(dsts)), src_chunk, on_chunk);
 }
 
-/// Inputs are CH-internal vertex IDs (the same numbering `query` uses).
-/// Returns `result[s_idx * dsts.len() + t_idx]`.
-#[cfg(feature = "native")]
+/// Many-to-many times only.
 pub fn matrix(ch: &ContractionHierarchy, srcs: &[u32], dsts: &[u32]) -> Vec<f32> {
-    let n = ch.graph_fwd.n;
-    let n_src = srcs.len();
-    let n_dst = dsts.len();
-    let mut out = vec![INF; n_src * n_dst];
-    if n_src == 0 || n_dst == 0 {
-        return out;
-    }
-    let stall = stall_enabled();
-
-    // Forward sweep parallelised across sources; same fold-then-scatter
-    // strategy as `matrix_with_dist`.
-    type FwdEntry = (u32, u32, f32);
-    let entries: Vec<FwdEntry> = srcs
-        .par_iter()
-        .enumerate()
-        .fold(
-            || {
-                (
-                    vec![INF; n],
-                    Vec::<u32>::with_capacity(2048),
-                    Vec::<HItem>::with_capacity(1024),
-                    Vec::<FwdEntry>::with_capacity(8192),
-                )
-            },
-            |(mut dist, mut touched, mut heap, mut acc), (s_idx, &src)| {
-                for &v in &touched {
-                    dist[v as usize] = INF;
-                }
-                touched.clear();
-                heap.clear();
-
-                dist[src as usize] = 0.0;
-                touched.push(src);
-                push(&mut heap, 0.0, src);
-
-                while let Some(HItem { d, v: u }) = pop(&mut heap) {
-                    if d > dist[u as usize] {
-                        continue;
-                    }
-                    if stall && stalled(&ch.graph_bwd, &ch.up_count_bwd, &dist, u, d) {
-                        continue;
-                    }
-                    acc.push((u, s_idx as u32, d));
-                    let s = ch.graph_fwd.head[u as usize] as usize;
-                    let up_end = s + ch.up_count_fwd[u as usize] as usize;
-                    for k in s..up_end {
-                        let w = ch.graph_fwd.edge_to[k];
-                        let nd = d + ch.graph_fwd.edge_w[k];
-                        if nd < dist[w as usize] {
-                            if dist[w as usize] == INF {
-                                touched.push(w);
-                            }
-                            dist[w as usize] = nd;
-                            push(&mut heap, nd, w);
-                        }
-                    }
-                }
-                (dist, touched, heap, acc)
-            },
-        )
-        .map(|(_, _, _, acc)| acc)
-        .reduce(Vec::new, |mut a, b| {
-            if a.is_empty() {
-                b
-            } else {
-                a.reserve(b.len());
-                a.extend(b);
-                a
-            }
-        });
-
-    // CSR-shaped bucket layout for cache-friendly backward sweep.
-    let mut bucket_head = vec![0u32; n + 1];
-    for &(u, _, _) in &entries {
-        bucket_head[u as usize + 1] += 1;
-    }
-    for i in 0..n {
-        bucket_head[i + 1] += bucket_head[i];
-    }
-    let total = entries.len();
-    let mut bucket_data: Vec<(u32, f32)> = vec![(0, 0.0); total];
-    let mut cursor: Vec<u32> = bucket_head[..n].to_vec();
-    for &(u, s_idx, dur) in &entries {
-        let pos = cursor[u as usize] as usize;
-        cursor[u as usize] += 1;
-        bucket_data[pos] = (s_idx, dur);
-    }
-    drop(entries);
-    drop(cursor);
-
-    // Backward sweep parallelised across destinations; each thread writes
-    // only to cells with its t_idx, so the unsafe pointer writes are
-    // race-free.
-    let out_addr = out.as_mut_ptr() as usize;
-    dsts.par_iter().enumerate().for_each_init(
-        || {
-            (
-                vec![INF; n],
-                Vec::<u32>::with_capacity(2048),
-                Vec::<HItem>::with_capacity(1024),
-            )
-        },
-        |(dist, touched, heap), (t_idx, &dst)| {
-            for &v in touched.iter() {
-                dist[v as usize] = INF;
-            }
-            touched.clear();
-            heap.clear();
-
-            dist[dst as usize] = 0.0;
-            touched.push(dst);
-            push(heap, 0.0, dst);
-
-            while let Some(HItem { d, v: u }) = pop(heap) {
-                if d > dist[u as usize] {
-                    continue;
-                }
-                if stall && stalled(&ch.graph_fwd, &ch.up_count_fwd, dist, u, d) {
-                    continue;
-                }
-                let head_u = bucket_head[u as usize] as usize;
-                let tail_u = bucket_head[u as usize + 1] as usize;
-                let out_base = out_addr as *mut f32;
-                for &(s_idx, d_s) in &bucket_data[head_u..tail_u] {
-                    let cell = (s_idx as usize) * n_dst + t_idx;
-                    let total = d_s + d;
-                    unsafe {
-                        let p = out_base.add(cell);
-                        if total < *p {
-                            *p = total;
-                        }
-                    }
-                }
-                let s = ch.graph_bwd.head[u as usize] as usize;
-                let up_end = s + ch.up_count_bwd[u as usize] as usize;
-                for k in s..up_end {
-                    let w = ch.graph_bwd.edge_to[k];
-                    let nd = d + ch.graph_bwd.edge_w[k];
-                    if nd < dist[w as usize] {
-                        if dist[w as usize] == INF {
-                            touched.push(w);
-                        }
-                        dist[w as usize] = nd;
-                        push(heap, nd, w);
-                    }
-                }
-            }
-        },
-    );
-
-    out
-}
-
-/// CH p2p query: bidirectional Dijeng som kun relaxer upward-kanter.
-pub fn query(ch: &ContractionHierarchy, src: u32, dst: u32) -> Option<f32> {
-    if src == dst {
-        return Some(0.0);
-    }
-    let n = ch.graph_fwd.n;
-    let mut dist_f = vec![INF; n];
-    let mut dist_b = vec![INF; n];
-    dist_f[src as usize] = 0.0;
-    dist_b[dst as usize] = 0.0;
-
-    let mut hf: Vec<HItem> = Vec::new();
-    let mut hb: Vec<HItem> = Vec::new();
-    push(&mut hf, 0.0, src);
-    push(&mut hb, 0.0, dst);
-
-    let mut best = INF;
-    let stall = stall_enabled();
-
-    loop {
-        let tf = hf.first().map(|h| h.d).unwrap_or(INF);
-        let tb = hb.first().map(|h| h.d).unwrap_or(INF);
-        // Optimal stop: no shorter meeting can occur.
-        if tf >= best && tb >= best {
-            break;
-        }
-        if hf.is_empty() && hb.is_empty() {
-            break;
-        }
-
-        // Pick direction: smallest top.
-        if tf <= tb && !hf.is_empty() {
-            let HItem { d, v: u } = pop(&mut hf).unwrap();
-            if d > dist_f[u as usize] {
-                continue;
-            }
-            // Check meeting: has u been reached in backward too?
-            let total = d + dist_b[u as usize];
-            if total < best {
-                best = total;
-            }
-            // Stop if this direction's top ≥ best.
-            if d >= best {
-                continue;
-            }
-            if stall && stalled(&ch.graph_bwd, &ch.up_count_bwd, &dist_f, u, d) {
-                continue;
-            }
-            // Relax only upward edges: the first up_count[u] edges.
-            let s = ch.graph_fwd.head[u as usize] as usize;
-            let up_end = s + ch.up_count_fwd[u as usize] as usize;
-            for k in s..up_end {
-                let v = ch.graph_fwd.edge_to[k];
-                let nd = d + ch.graph_fwd.edge_w[k];
-                if nd < dist_f[v as usize] {
-                    dist_f[v as usize] = nd;
-                    push(&mut hf, nd, v);
-                }
-            }
-        } else if !hb.is_empty() {
-            let HItem { d, v: u } = pop(&mut hb).unwrap();
-            if d > dist_b[u as usize] {
-                continue;
-            }
-            let total = d + dist_f[u as usize];
-            if total < best {
-                best = total;
-            }
-            if d >= best {
-                continue;
-            }
-            if stall && stalled(&ch.graph_fwd, &ch.up_count_fwd, &dist_b, u, d) {
-                continue;
-            }
-            let s = ch.graph_bwd.head[u as usize] as usize;
-            let up_end = s + ch.up_count_bwd[u as usize] as usize;
-            for k in s..up_end {
-                let v = ch.graph_bwd.edge_to[k];
-                let nd = d + ch.graph_bwd.edge_w[k];
-                if nd < dist_b[v as usize] {
-                    dist_b[v as usize] = nd;
-                    push(&mut hb, nd, v);
-                }
-            }
-        } else {
-            break;
-        }
-    }
-
-    if best.is_finite() {
-        Some(best)
-    } else {
-        None
-    }
-}
-
-/// Distance-only p2p query on reused scratch: the same bidirectional upward
-/// search as `query_with_path_into` (incl. stall-on-demand) but with no
-/// parent tracking and no path unpacking — the cheapest exact point-to-point
-/// call for consumers that only need the cost (the VRP solver, the matrix
-/// broker's probe path, the HTTP API's `?dist_only`). Uses the same
-/// `PathScratch` so callers can mix the two per query.
-pub fn query_dist_into(
-    ch: &ContractionHierarchy,
-    src: u32,
-    dst: u32,
-    scratch: &mut PathScratch,
-) -> Option<f32> {
-    scratch.reset();
-    if src == dst {
-        return Some(0.0);
-    }
-    let dist_f = &mut scratch.dist_f;
-    let dist_b = &mut scratch.dist_b;
-    let touched_f = &mut scratch.touched_f;
-    let touched_b = &mut scratch.touched_b;
-    let hf = &mut scratch.hf;
-    let hb = &mut scratch.hb;
-
-    dist_f[src as usize] = 0.0;
-    touched_f.push(src);
-    dist_b[dst as usize] = 0.0;
-    touched_b.push(dst);
-    push(hf, 0.0, src);
-    push(hb, 0.0, dst);
-
-    let mut best = INF;
-    let stall = stall_enabled();
-
-    loop {
-        let tf = hf.first().map(|h| h.d).unwrap_or(INF);
-        let tb = hb.first().map(|h| h.d).unwrap_or(INF);
-        if tf >= best && tb >= best {
-            break;
-        }
-        if hf.is_empty() && hb.is_empty() {
-            break;
-        }
-
-        if tf <= tb && !hf.is_empty() {
-            let HItem { d, v: u } = pop(hf).unwrap();
-            if d > dist_f[u as usize] {
-                continue;
-            }
-            let total = d + dist_b[u as usize];
-            if total < best {
-                best = total;
-            }
-            if d >= best {
-                continue;
-            }
-            if stall && stalled(&ch.graph_bwd, &ch.up_count_bwd, dist_f, u, d) {
-                continue;
-            }
-            let s = ch.graph_fwd.head[u as usize] as usize;
-            let up_end = s + ch.up_count_fwd[u as usize] as usize;
-            for k in s..up_end {
-                let v = ch.graph_fwd.edge_to[k];
-                let nd = d + ch.graph_fwd.edge_w[k];
-                if nd < dist_f[v as usize] {
-                    if dist_f[v as usize] == INF {
-                        touched_f.push(v);
-                    }
-                    dist_f[v as usize] = nd;
-                    push(hf, nd, v);
-                }
-            }
-        } else if !hb.is_empty() {
-            let HItem { d, v: u } = pop(hb).unwrap();
-            if d > dist_b[u as usize] {
-                continue;
-            }
-            let total = d + dist_f[u as usize];
-            if total < best {
-                best = total;
-            }
-            if d >= best {
-                continue;
-            }
-            if stall && stalled(&ch.graph_fwd, &ch.up_count_fwd, dist_b, u, d) {
-                continue;
-            }
-            let s = ch.graph_bwd.head[u as usize] as usize;
-            let up_end = s + ch.up_count_bwd[u as usize] as usize;
-            for k in s..up_end {
-                let v = ch.graph_bwd.edge_to[k];
-                let nd = d + ch.graph_bwd.edge_w[k];
-                if nd < dist_b[v as usize] {
-                    if dist_b[v as usize] == INF {
-                        touched_b.push(v);
-                    }
-                    dist_b[v as usize] = nd;
-                    push(hb, nd, v);
-                }
-            }
-        } else {
-            break;
-        }
-    }
-
-    if best.is_finite() {
-        Some(best)
-    } else {
-        None
-    }
+    mmm::matrix(ch, &Ends::nodes(srcs), &Ends::nodes(dsts), false).0
 }
 
 // =============================================================================

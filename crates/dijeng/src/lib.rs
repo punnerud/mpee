@@ -38,7 +38,9 @@ pub mod paged;
 pub mod polyline;
 #[cfg(feature = "native")]
 pub mod preprocess;
+pub mod mmm;
 pub mod routing;
+pub mod search;
 #[cfg(feature = "native")]
 pub mod rubik;
 #[cfg(feature = "native")]
