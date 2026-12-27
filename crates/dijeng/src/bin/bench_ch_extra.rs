@@ -44,6 +44,10 @@ fn run_ch_bench(label: &str, g: &CsrGraph, n_pairs: usize) {
         if g.head[d as usize + 1] - g.head[d as usize] == 0 {
             continue;
         }
+        // Only junctions are in the hierarchy of a built map.
+        if h.perm[s as usize] == u32::MAX || h.perm[d as usize] == u32::MAX {
+            continue;
+        }
         pairs.push((s, d));
     }
 

@@ -13,6 +13,7 @@ use crate::buffer::Buffer;
 use crate::ch::ContractionHierarchy;
 use crate::geo_index::LatLonGrid;
 use crate::places::Leg;
+use crate::cache_ch::inverse;
 use crate::streets::{Net, Snap, SnapRules, Streets};
 
 /// Panic message when a routing matrix is requested on a geocoding-only
@@ -82,13 +83,14 @@ impl RoutingService {
     /// large maps; prefer [`open`](Self::open).
     pub fn new(ch: ContractionHierarchy, coords: Buffer<(f32, f32)>) -> Self {
         assert_eq!(coords.len(), ch.graph_fwd.n, "coords.len() must equal ch.graph_fwd.n");
-        let net = Net::from_ch(&ch, &inverse(&ch.perm));
+        let net = Net::from_ch(&ch, &inverse(&ch.perm, ch.graph_fwd.n));
         let streets = net.streets(&coords);
         Self::with_streets(ch, coords, net, streets)
     }
 
-    pub fn with_streets(ch: ContractionHierarchy, coords: Buffer<(f32, f32)>, net: Net, streets: Streets) -> Self {
-        let inv_perm = inverse(&ch.perm).into();
+    pub fn with_streets(mut ch: ContractionHierarchy, coords: Buffer<(f32, f32)>, net: Net, streets: Streets) -> Self {
+        let stored = std::mem::take(&mut ch.back);
+        let inv_perm = if stored.is_empty() { inverse(&ch.perm, ch.graph_fwd.n).into() } else { stored };
         Self { ch: Some(ch), coords, inv_perm, streets, net, exclude: 0, node_grid: None, names: None, addresses: None }
     }
 
@@ -138,7 +140,7 @@ impl RoutingService {
         };
         let mut svc = if let Some(path) = ch {
             let ch = crate::cache_ch::load_mmap(path).map_err(|e| named(path, e))?;
-            if ch.graph_fwd.n != n {
+            if ch.perm.len() != n {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("{} and {} are from different builds", path.display(), pp_path.display()),
@@ -457,13 +459,13 @@ impl RoutingService {
         cell_deg: f32,
         metric_dist: bool,
     ) -> Option<Vec<crate::isochrone::IsochroneBand>> {
-        let ch = self.ch.as_ref()?;
+        self.ch.as_ref()?;
         let src = self.nearest_node(lat, lon);
-        let src_int = ch.perm[src as usize];
         Some(crate::isochrone::isochrone(
-            ch,
-            |internal| self.coords[self.inv_perm[internal as usize] as usize],
-            src_int,
+            &self.net,
+            |u, v| !self.is_excluded(u, v),
+            |v| self.coords[v as usize],
+            src,
             limits,
             cell_deg,
             metric_dist,
@@ -590,14 +592,6 @@ impl RoutingService {
         let legs = self.leg_alternatives(&a, &b, alts, max_stretch, max_share);
         (!legs.is_empty()).then(|| legs.into_iter().map(|l| self.response(l)).collect())
     }
-}
-
-fn inverse(perm: &[u32]) -> Vec<u32> {
-    let mut inv = vec![0u32; perm.len()];
-    for (csr, &internal) in perm.iter().enumerate() {
-        inv[internal as usize] = csr as u32;
-    }
-    inv
 }
 
 fn points(places: &[Snap]) -> Vec<(f32, f32)> {

@@ -106,7 +106,8 @@ fn planar2(a: (f32, f32), b: (f32, f32)) -> f32 {
 /// A loaded address sidecar. Arrays are mmap-backed (native) or owned (wasm).
 pub struct AddressIndex {
     coords: Buffer<(f32, f32)>,
-    grid: LatLonGrid,
+    /// Made when first asked for: finding streets by name needs none.
+    grid: std::sync::OnceLock<LatLonGrid>,
     hn_off: Buffer<u32>,
     hn_pool: Buffer<u8>,
     street_id: Buffer<u32>,
@@ -165,6 +166,14 @@ impl AddressIndex {
             postcode: self.pc_of(addr),
             approximate,
         }
+    }
+
+    /// Every address, as it was collected.
+    pub fn records(&self) -> impl Iterator<Item = AddrRec> + '_ {
+        (0..self.len()).map(|i| {
+            let AddressHit { lat, lon, street, housenumber, city, postcode, .. } = self.hit(i, false);
+            AddrRec { lat, lon, housenumber, street, city, postcode }
+        })
     }
 
     /// Street id by name (case-insensitive; exact wins, else first substring).
@@ -244,7 +253,9 @@ impl AddressIndex {
 
     /// Reverse geocode: the nearest address point to `(lat, lon)`.
     pub fn reverse(&self, lat: f32, lon: f32) -> Option<AddressHit> {
-        let id = self.grid.nearest(lat, lon, self.coords.as_slice())?;
+        let coords = self.coords.as_slice();
+        let grid = self.grid.get_or_init(|| LatLonGrid::from_coords(coords, if coords.len() > 1_000_000 { 0.01 } else { 0.005 }));
+        let id = grid.nearest(lat, lon, coords)?;
         Some(self.hit(id as usize, false))
     }
 
@@ -260,12 +271,9 @@ impl AddressIndex {
         city: Option<(Buffer<u32>, Buffer<u8>)>,
         pc: Option<(Buffer<u32>, Buffer<u8>)>,
     ) -> Self {
-        let n = coords.len();
-        let cell = if n > 1_000_000 { 0.01 } else { 0.005 };
-        let grid = LatLonGrid::from_coords(coords.as_slice(), cell);
         AddressIndex {
             coords,
-            grid,
+            grid: Default::default(),
             hn_off,
             hn_pool,
             street_id,

@@ -112,7 +112,8 @@ fn main() -> std::io::Result<()> {
     // Pre-pick a pool of nodes-with-edges so we can sample without retrying.
     let mut candidates: Vec<u32> = Vec::new();
     for u in 0..pp.graph.n {
-        if pp.graph.head[u + 1] - pp.graph.head[u] > 0 {
+        // Only junctions are in the hierarchy.
+        if pp.graph.head[u + 1] - pp.graph.head[u] > 0 && h.perm[u] != u32::MAX {
             candidates.push(u as u32);
         }
     }

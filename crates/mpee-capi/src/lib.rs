@@ -97,6 +97,24 @@ pub unsafe extern "C" fn mpee_build(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn mpee_join(
+    maps: *const *const c_char,
+    n: usize,
+    map: *const c_char,
+    error: *mut *mut c_char,
+) -> c_int {
+    let done = guard(|| {
+        if maps.is_null() {
+            return Err("no maps given".into());
+        }
+        let maps = unsafe { std::slice::from_raw_parts(maps, n) };
+        let maps = maps.iter().map(|&m| Ok(unsafe { text(m)? }.to_owned())).collect::<Result<Vec<_>, String>>()?;
+        dijeng::build::join(&maps, unsafe { text(map)? }, false).map(|_| ())
+    });
+    unsafe { status(done, error) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mpee_open(
     map: *const c_char,
     limits: *const MpeeLimits,

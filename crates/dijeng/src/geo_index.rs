@@ -12,6 +12,8 @@
 //! Compared to the linear scan the index uses ~3% extra memory but cuts
 //! per-request latency dramatically.
 
+use std::collections::HashMap;
+
 /// Uniform grid bucketing of points by (lat, lon).
 pub struct LatLonGrid {
     min_lat: f32,
@@ -19,9 +21,11 @@ pub struct LatLonGrid {
     cell_size_deg: f32,
     rows: usize,
     cols: usize,
-    /// Flat row-major: `cells[row * cols + col]` is a list of point ids
-    /// (indexes into the original coords slice).
-    cells: Vec<Vec<u32>>,
+    /// Point ids (indexes into the original coords slice), cell by cell.
+    points: Vec<u32>,
+    /// Where the points of cell `row * cols + col` are; cells without any are
+    /// left out, as most of a grid over several countries is.
+    cells: HashMap<u64, (u32, u32)>,
 }
 
 impl LatLonGrid {
@@ -53,20 +57,41 @@ impl LatLonGrid {
         // +1 for the boundary so values exactly at max land in the last cell.
         let rows = (((max_lat - min_lat) / cell_size_deg).ceil() as usize).max(1) + 1;
         let cols = (((max_lon - min_lon) / cell_size_deg).ceil() as usize).max(1) + 1;
-        let mut cells = vec![Vec::<u32>::new(); rows * cols];
-        for (i, &(la, lo)) in coords.iter().enumerate() {
+        let cell = |&(la, lo): &(f32, f32)| {
             let r = (((la - min_lat) / cell_size_deg).floor() as usize).min(rows - 1);
             let c = (((lo - min_lon) / cell_size_deg).floor() as usize).min(cols - 1);
-            cells[r * cols + c].push(i as u32);
+            r as u64 * cols as u64 + c as u64
+        };
+        let mut keyed: Vec<(u64, u32)> = coords.iter().enumerate().map(|(i, p)| (cell(p), i as u32)).collect();
+        keyed.sort_unstable();
+        let mut cells = HashMap::new();
+        let mut at = 0;
+        for same in keyed.chunk_by(|a, b| a.0 == b.0) {
+            cells.insert(same[0].0, (at, at + same.len() as u32));
+            at += same.len() as u32;
         }
+        let points = keyed.into_iter().map(|k| k.1).collect();
         Self {
             min_lat,
             min_lon,
             cell_size_deg,
             rows,
             cols,
+            points,
             cells,
         }
+    }
+
+    /// The points in the cells at `ring` steps from a cell.
+    fn ring(&self, row: isize, col: isize, ring: isize) -> impl Iterator<Item = u32> + '_ {
+        let (rows, cols) = (self.rows as isize, self.cols as isize);
+        (row - ring..=row + ring).filter(move |r| (0..rows).contains(r)).flat_map(move |r| {
+            let step = if (r - row).abs() == ring { 1 } else { 2 * ring as usize };
+            (col - ring..=col + ring).step_by(step.max(1)).filter(move |c| (0..cols).contains(c)).flat_map(move |c| {
+                let (a, b) = self.cells.get(&(r as u64 * cols as u64 + c as u64)).copied().unwrap_or((0, 0));
+                self.points[a as usize..b as usize].iter().copied()
+            })
+        })
     }
 
     /// Find the nearest point to `(lat, lon)` by planar squared distance,
@@ -96,32 +121,13 @@ impl LatLonGrid {
         // `ring=k` is the border of the (2k+1)×(2k+1) box.
         let max_ring = self.rows.max(self.cols) as isize;
         for ring in 0..=max_ring {
-            let mut updated = false;
-            for dr in -ring..=ring {
-                let rr = qr + dr;
-                if rr < 0 || rr >= self.rows as isize {
-                    continue;
-                }
-                for dc in -ring..=ring {
-                    if dr.abs() != ring && dc.abs() != ring {
-                        // interior of the ring — already searched
-                        continue;
-                    }
-                    let cc = qc + dc;
-                    if cc < 0 || cc >= self.cols as isize {
-                        continue;
-                    }
-                    let cell = &self.cells[rr as usize * self.cols + cc as usize];
-                    for &id in cell {
-                        let (la, lo) = coords[id as usize];
-                        let dlat = lat - la;
-                        let dlon = (lon - lo) * lon_scale;
-                        let d = dlat * dlat + dlon * dlon;
-                        if best.map_or(true, |(_, b)| d < b) {
-                            best = Some((id, d));
-                            updated = true;
-                        }
-                    }
+            for id in self.ring(qr, qc, ring) {
+                let (la, lo) = coords[id as usize];
+                let dlat = lat - la;
+                let dlon = (lon - lo) * lon_scale;
+                let d = dlat * dlat + dlon * dlon;
+                if best.map_or(true, |(_, b)| d < b) {
+                    best = Some((id, d));
                 }
             }
 
@@ -141,7 +147,6 @@ impl LatLonGrid {
                 }
             }
             // No candidate yet → keep expanding.
-            let _ = updated;
         }
         best.map(|(id, _)| id)
     }
@@ -171,31 +176,15 @@ impl LatLonGrid {
         let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
         let max_ring = self.rows.max(self.cols) as isize;
         for ring in 0..=max_ring {
-            for dr in -ring..=ring {
-                let rr = qr + dr;
-                if rr < 0 || rr >= self.rows as isize {
-                    continue;
-                }
-                for dc in -ring..=ring {
-                    if dr.abs() != ring && dc.abs() != ring {
-                        continue;
-                    }
-                    let cc = qc + dc;
-                    if cc < 0 || cc >= self.cols as isize {
-                        continue;
-                    }
-                    let cell = &self.cells[rr as usize * self.cols + cc as usize];
-                    for &id in cell {
-                        let (la, lo) = coords[id as usize];
-                        let dlat = lat - la;
-                        let dlon = (lon - lo) * lon_scale;
-                        let d = dlat * dlat + dlon * dlon;
-                        if best.len() < k || d < best.last().unwrap().0 {
-                            let pos = best.partition_point(|&(bd, _)| bd < d);
-                            best.insert(pos, (d, id));
-                            best.truncate(k);
-                        }
-                    }
+            for id in self.ring(qr, qc, ring) {
+                let (la, lo) = coords[id as usize];
+                let dlat = lat - la;
+                let dlon = (lon - lo) * lon_scale;
+                let d = dlat * dlat + dlon * dlon;
+                if best.len() < k || d < best.last().unwrap().0 {
+                    let pos = best.partition_point(|&(bd, _)| bd < d);
+                    best.insert(pos, (d, id));
+                    best.truncate(k);
                 }
             }
             if best.len() >= k && ring > 0 {

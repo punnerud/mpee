@@ -3,7 +3,7 @@
 import subprocess
 import sys
 
-from mpee import osrm
+from mpee import Router, osrm
 
 A, B, C = (7.41337, 43.72956), (7.41546, 43.73077), (7.41862, 43.73216)
 
@@ -39,6 +39,12 @@ def main(path):
     assert engine.Isochrone(A, contours=[60])["features"]
     help_text = subprocess.run(["mpee", "osrm-routed", "--help"], capture_output=True, text=True, check=True).stdout
     assert "--max-table-size" in help_text
+    # A map joined with itself is that map.
+    both = path + ".both"
+    subprocess.run(["mpee", "join", "-q", both, path, path], check=True)
+    assert Router.join([path, path], both, progress=False)["nodes"] > 0
+    joined = osrm.OSRM(both).Table(osrm.TableParameters(coordinates=[A, B, C]))["durations"]
+    assert all(abs(x - y) < 0.11 for p, q in zip(joined, table) for x, y in zip(p, q))
     print("ok")
 
 

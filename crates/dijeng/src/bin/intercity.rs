@@ -51,12 +51,19 @@ fn main() -> std::io::Result<()> {
         pp.graph.m() as f32 / pp.graph.n.max(1) as f32
     );
 
+    println!("\nLoading CH cache...");
+    let h = cache_ch::load_mmap("data/england.osm.pbf.ch")?;
+    // Only junctions are in the hierarchy.
+    let nowhere = (f32::INFINITY, f32::INFINITY);
+    let coords: Vec<(f32, f32)> =
+        pp.coords.iter().zip(&h.perm[..]).map(|(&c, &i)| if i == u32::MAX { nowhere } else { c }).collect();
+
     // Map cities → vertex idx via nearest coordinate
     let t = Instant::now();
     let city_verts: Vec<(usize, u32)> = CITIES
         .iter()
         .enumerate()
-        .map(|(i, &(_, lat, lon))| (i, nearest_vertex(&pp.coords, lat, lon)))
+        .map(|(i, &(_, lat, lon))| (i, nearest_vertex(&coords, lat, lon)))
         .collect();
     println!("Mapping cities to vertices: {:.2} s", t.elapsed().as_secs_f64());
 
@@ -70,10 +77,6 @@ fn main() -> std::io::Result<()> {
             name, tlat, tlon, v, lat, lon
         );
     }
-
-    // Load CH
-    println!("\nLoading CH cache...");
-    let h = cache_ch::load_mmap("data/england.osm.pbf.ch")?;
 
     println!("\nIntercity distances (km, via CH):");
     println!(

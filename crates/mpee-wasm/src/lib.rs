@@ -56,7 +56,9 @@ impl Engine {
         let ch = dijeng::cache_ch::load_bytes(ch).map_err(err_to_js)?;
         let n = pp.coords.as_slice().len();
         let coords = Buffer::from(pp.coords.as_slice().to_vec());
-        let mut routing = RoutingService::new(ch, coords);
+        let net = dijeng::streets::Net { graph: pp.graph, reverse: pp.reverse, dist: pp.edge_dist };
+        let streets = net.streets(&coords);
+        let mut routing = RoutingService::with_streets(ch, coords, net, streets);
         if !names.is_empty() {
             match dijeng::names::NameTable::load_bytes(names, n) {
                 Ok(nt) => routing.set_names(nt),

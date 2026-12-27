@@ -97,6 +97,20 @@ enum Cmd {
         dem: Option<PathBuf>,
     },
 
+    /// Make one map of several that overlap or meet, such as neighbouring
+    /// countries. The result is used like any other map; work within one part
+    /// leaves the others on disk.
+    Join {
+        /// The new map, as a cache prefix.
+        out: PathBuf,
+        /// The maps, as given to `--cache`.
+        #[arg(required = true, num_args = 2..)]
+        maps: Vec<PathBuf>,
+        /// Suppress progress output.
+        #[arg(long, short = 'q')]
+        quiet: bool,
+    },
+
     /// Solve a Vroom-compatible problem in-process against a CH cache.
     /// Problem JSON coords are [lon, lat] arrays (VROOM-style); see examples/problem.json.
     Solve {
@@ -252,6 +266,7 @@ fn main() -> Result<()> {
             cmd_gen(&region, center, radius_km, n_jobs, n_vehicles, capacity, seed, &output)
         }
         Cmd::Download { region, out_dir } => cmd_download(&region, &out_dir),
+        Cmd::Join { out, maps, quiet } => cmd_join(&out, &maps, !quiet),
         Cmd::Build { pbf, profile, quiet, force, keep_csr, dem } => cmd_build(&pbf, &profile, !quiet, force, keep_csr, dem.as_deref()),
         Cmd::Solve {
             problem,
@@ -557,6 +572,16 @@ fn cmd_build(pbf: &Path, profile: &str, progress: bool, force: bool, keep_csr: b
     if !res.cached && res.addr_path.is_file() {
         eprintln!("  addr: {} (house numbers for `mpee geocode \"Street 42\"`/`reverse` — delete to save space)", res.addr_path.display());
     }
+    Ok(())
+}
+
+fn cmd_join(out: &Path, maps: &[PathBuf], progress: bool) -> Result<()> {
+    let maps: Vec<String> = maps.iter().map(|m| m.to_string_lossy().into_owned()).collect();
+    let t = std::time::Instant::now();
+    let (nodes, edges) =
+        dijeng::build::join(&maps, &out.to_string_lossy(), progress).map_err(|e| anyhow::anyhow!(e))?;
+    eprintln!("done in {:.1}s ({nodes} nodes, {edges} edges)", t.elapsed().as_secs_f64());
+    eprintln!("route with: mpee route LAT,LON LAT,LON --cache {}", out.display());
     Ok(())
 }
 

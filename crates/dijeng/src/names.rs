@@ -92,6 +92,11 @@ impl NameTable {
         self.name_by_id(id)
     }
 
+    /// Id of the name of a node's street.
+    pub fn id_of(&self, node: u32) -> Option<u32> {
+        self.name_id.get(node as usize).copied().filter(|&i| i != NO_NAME)
+    }
+
     /// The canonical street name for a name id.
     pub fn name_by_id(&self, id: u32) -> Option<&str> {
         if id == NO_NAME {

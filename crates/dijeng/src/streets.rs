@@ -37,6 +37,8 @@ pub mod flag {
     pub const RAMP: u16 = 64;
     /// Only for reaching places on it.
     pub const RESTRICTED: u16 = 128;
+    /// Traffic keeps left, in a map where that differs from place to place.
+    pub const LEFT_HAND: u16 = 256;
 }
 
 /// Classes that requests may `exclude`, with their OSRM names.
@@ -278,6 +280,11 @@ impl Streets {
         self.way_flags[self.way[seg as usize] as usize]
     }
 
+    /// Whether traffic keeps left there.
+    pub fn left_hand(&self, seg: u32) -> bool {
+        self.left_hand || self.flags(seg) & flag::LEFT_HAND != 0
+    }
+
     pub fn starts_plain(&self, seg: u32, to_b: bool) -> bool {
         self.seg_flags[seg as usize] & if to_b { seg::PLAIN_B } else { seg::PLAIN_A } != 0
     }
@@ -380,7 +387,7 @@ impl Streets {
         if rules.approach != Approach::Unrestricted && to_a && to_b && off > 0.0 {
             // Which side of a→b the point is on.
             let right = dx * -ay - dy * -ax < 0.0;
-            let kerb_to_b = right != self.left_hand;
+            let kerb_to_b = right != self.left_hand(s);
             let want_b = kerb_to_b == (rules.approach == Approach::Curb);
             (to_b, to_a) = (want_b, !want_b);
         }

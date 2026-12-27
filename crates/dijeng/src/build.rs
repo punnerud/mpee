@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::osm_profile::{Profile, ProfileSpec};
-use crate::streets::Net;
+use crate::streets::{Net, Streets};
 
 /// Bump when the same `.pbf` + profile yields different routes or sidecars, so
 /// caches from older versions are rebuilt instead of silently reused.
@@ -128,7 +128,17 @@ pub fn contract(map: &str, exclude: u16) -> Result<PathBuf, String> {
         head.push(to.len() as u32);
     }
     let graph = crate::graph::CsrGraph { n: g.n, head: head.into(), edge_to: to.into(), edge_w: w.into() };
-    let h = crate::ch::build_with_dist(&graph, &d);
+    let (rev, _) = crate::bidir::transpose_with_dist(&graph, &d);
+    let j = crate::junctions::Junctions::new(&graph, &rev, &d);
+    drop((graph, rev, d));
+    let first = regions(map);
+    let mut h = if first.len() > 1 {
+        let region: Vec<u32> = j.kept.iter().map(|&v| first.partition_point(|&f| f <= v) as u32 - 1).collect();
+        crate::ch::build_in_regions(&j.graph, &j.dist, &region).0
+    } else {
+        crate::ch::build_with_dist(&j.graph, &j.dist)
+    };
+    h.perm = j.id.iter().map(|&i| if i == u32::MAX { i } else { h.perm[i as usize] }).collect::<Vec<_>>().into();
     let path: PathBuf =
         if exclude == 0 { format!("{map}.ch") } else { crate::streets::excluding_path(map, exclude) }.into();
     let new = path.with_extension("ch.new");
@@ -293,19 +303,11 @@ pub fn extract(
     keep_csr: bool,
     dem: Option<&Path>,
 ) -> Result<(usize, usize), String> {
-    use crate::{cache, cache_pp, names, osm, preprocess::preprocess};
+    use crate::{cache, osm};
     let profile: ProfileSpec = profile.into();
     let file = |ext: &str| PathBuf::from(format!("{base}.{ext}"));
-    let (csr_path, pp_path, names_path, addr_path) = (file("csr"), file("pp"), file("names"), file("addr"));
-    // Of an earlier build; nothing derived from it holds any more.
-    for old in ["ch", "version", "pp.orig", "streets.orig"] {
-        let _ = std::fs::remove_file(file(old));
-    }
-    for set in 1..1u16 << crate::streets::CLASSES.len() {
-        let on = |i: &usize| set >> i & 1 == 1;
-        let flags = (0..crate::streets::CLASSES.len()).filter(on).map(|i| crate::streets::CLASSES[i].1).sum();
-        let _ = std::fs::remove_file(crate::streets::excluding_path(base, flags));
-    }
+    let csr_path = file("csr");
+    clear(base);
 
     // Suppress the engine's progress chatter when not wanted.
     let _silencer = StdoutSilencer::new(!progress);
@@ -314,18 +316,9 @@ pub fn extract(
     // in the same pass. A fresh build therefore always re-parses rather than
     // reading an existing `.csr`; the `.csr` is only re-written when keep_csr
     // is set, as a parse accelerator for other tools.
-    let osm::OsmParse {
-        graph,
-        coords,
-        edge_dist,
-        node_name,
-        name_pool,
-        street_nodes,
-        addresses,
-        streets,
-    } = osm::load_osm_routing_par(pbf, profile.clone()).map_err(|e| format!("osm load: {e}"))?;
+    let mut parse = osm::load_osm_routing_par(pbf, profile.clone()).map_err(|e| format!("osm load: {e}"))?;
     if keep_csr {
-        if let Err(e) = cache::save(&csr_path, &graph, &coords, edge_dist.as_slice()) {
+        if let Err(e) = cache::save(&csr_path, &parse.graph, &parse.coords, &parse.edge_dist) {
             eprintln!("[build] failed to write .csr accelerator: {e}");
         }
     }
@@ -333,10 +326,10 @@ pub fn extract(
     // DEM: per-node elevations (for the .elev sidecar) and, for gravity-
     // sensitive profiles, grade-adjusted edge times. Uses the parser's
     // per-edge road distances, so no re-derivation of geometry.
-    let mut graph = graph;
     let mut elev_old: Option<Vec<f32>> = None;
     if let Some(dem_dir) = dem {
         let dem = crate::elevation::Dem::open(dem_dir);
+        let osm::OsmParse { graph, coords, edge_dist, .. } = &mut parse;
         let elev: Vec<f32> = coords
             .iter()
             .map(|&(la, lo)| dem.sample(la as f64, lo as f64).unwrap_or(f32::NAN))
@@ -367,15 +360,91 @@ pub fn extract(
                     w[k] *= crate::elevation::grade_time_factor(delta, edge_dist[k]);
                 }
             }
-            graph = crate::graph::CsrGraph {
-                n: graph.n,
-                head: graph.head,
-                edge_to: graph.edge_to,
-                edge_w: w.into(),
-            };
+            graph.edge_w = w.into();
         }
         elev_old = Some(elev);
     }
+    // The .csr is only a PBF-parse accelerator for rebuilds; routing/solve use
+    // .pp + .ch. Drop any stale one by default to keep the footprint small.
+    if !keep_csr {
+        let _ = std::fs::remove_file(&csr_path);
+    }
+    write_map(parse, base, profile.mode().name(), elev_old, None, progress)
+}
+
+/// Remove what was derived from an earlier build of the map.
+fn clear(base: &str) {
+    for old in ["ch", "version", "pp.orig", "streets.orig", "regions"] {
+        let _ = std::fs::remove_file(format!("{base}.{old}"));
+    }
+    for set in 1..1u16 << crate::streets::CLASSES.len() {
+        let on = |i: &usize| set >> i & 1 == 1;
+        let flags = (0..crate::streets::CLASSES.len()).filter(on).map(|i| crate::streets::CLASSES[i].1).sum();
+        let _ = std::fs::remove_file(crate::streets::excluding_path(base, flags));
+    }
+}
+
+/// Make one map, `base`, of several built ones that overlap or meet (see
+/// [`crate::join`]). It is used like any other. Returns the number of nodes
+/// and edges.
+pub fn join(maps: &[String], base: &str, progress: bool) -> Result<(usize, usize), String> {
+    if maps.len() < 2 {
+        return Err("joining takes at least two maps".into());
+    }
+    if maps.iter().any(|m| m == base) {
+        return Err(format!("{base}: the joined map needs a name of its own"));
+    }
+    let _silencer = StdoutSilencer::new(!progress);
+    clear(base);
+    let (parse, region, joined) = crate::join::parse(maps)?;
+    println!("[join] {} maps, {} shared places, {} nodes", maps.len(), joined.shared, parse.graph.n);
+    if joined.extra > 0 {
+        println!("[join] {} roads at shared places known to one map only", joined.extra);
+    }
+    let profile = Streets::load_mmap(format!("{}.streets", maps[0]).as_ref(), nodes_in(&maps[0])?)
+        .map_err(|e| format!("{}.streets: {e}", maps[0]))?
+        .profile;
+    let mut first = vec![0usize; maps.len()];
+    region.iter().for_each(|&r| first[r as usize] += 1);
+    let made = write_map(parse, base, &profile, None, Some(region), progress)?;
+    let mut at = 0;
+    let lines: String = first
+        .iter()
+        .zip(maps)
+        .map(|(count, map)| {
+            at += count;
+            let name = Path::new(map).file_name().unwrap_or_default().to_string_lossy();
+            format!("{}\t{name}\n", at - count)
+        })
+        .collect();
+    std::fs::write(format!("{base}.regions"), lines).map_err(|e| format!("{base}.regions: {e}"))?;
+    contract(base, 0)?;
+    std::fs::write(format!("{base}.version"), BUILD_VERSION).map_err(|e| format!("{base}.version: {e}"))?;
+    Ok(made)
+}
+
+fn nodes_in(map: &str) -> Result<usize, String> {
+    crate::cache_pp::load_mmap(format!("{map}.pp")).map(|p| p.graph.n).map_err(|e| format!("{map}.pp: {e}"))
+}
+
+/// The first node of every part of a joined map; empty for others.
+fn regions(map: &str) -> Vec<u32> {
+    let text = std::fs::read_to_string(format!("{map}.regions")).unwrap_or_default();
+    text.lines().filter_map(|l| l.split('\t').next()?.parse().ok()).collect()
+}
+
+pub(crate) fn write_map(
+    parse: crate::osm::OsmParse,
+    base: &str,
+    profile: &str,
+    elev_old: Option<Vec<f32>>,
+    region: Option<Vec<u32>>,
+    progress: bool,
+) -> Result<(usize, usize), String> {
+    use crate::{cache_pp, names, osm, preprocess::relabel};
+    let file = |ext: &str| PathBuf::from(format!("{base}.{ext}"));
+    let (pp_path, names_path, addr_path) = (file("pp"), file("names"), file("addr"));
+    let osm::OsmParse { graph, coords, edge_dist, node_name, name_pool, street_nodes, addresses, streets } = parse;
 
     // delta = average edge weight / average degree (matches bench_pp / iOS).
     let avg_w = if graph.edge_w.is_empty() {
@@ -393,7 +462,11 @@ pub fn extract(
     let avg_deg = graph.m() as f32 / graph.n.max(1) as f32;
     let delta = (avg_w / avg_deg).max(1e-4);
 
-    let pre = preprocess(&graph, Some(delta), edge_dist.as_slice());
+    let new_id = {
+        let (rev, _) = crate::bidir::transpose_with_dist(&graph, edge_dist.as_slice());
+        crate::junctions::order(&graph, &rev, edge_dist.as_slice(), &coords, region.as_deref())
+    };
+    let pre = relabel(&graph, Some(delta), edge_dist.as_slice(), new_id);
     let (reverse, rev_edge_dist) =
         crate::bidir::transpose_with_dist(&pre.graph, pre.edge_dist.as_slice());
     let mut new_coords = vec![(0.0f32, 0.0f32); graph.n];
@@ -435,7 +508,7 @@ pub fn extract(
     .map_err(|e| format!("pp save: {e}"))?;
 
     let mut streets = streets.finish(&pre.new_id, &net);
-    streets.profile = profile.mode().name().to_owned();
+    streets.profile = profile.to_owned();
     streets.save(&file("streets")).map_err(|e| format!("streets save: {e}"))?;
 
     // Street-name + intersection sidecar for offline geocoding (deletable when
@@ -464,12 +537,6 @@ pub fn extract(
         Ok(n) if progress => println!("[build] address sidecar: {n} points → {}", addr_path.display()),
         Ok(_) => {}
         Err(e) => eprintln!("[build] failed to write address sidecar: {e}"),
-    }
-
-    // The .csr is only a PBF-parse accelerator for rebuilds; routing/solve use
-    // .pp + .ch. Drop any stale one by default to keep the footprint small.
-    if !keep_csr {
-        let _ = std::fs::remove_file(&csr_path);
     }
 
     Ok((net.graph.n, net.graph.m()))

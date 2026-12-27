@@ -22,7 +22,7 @@ use crate::graph::CsrGraph;
 use crate::mmm::{self, Ends};
 #[cfg(feature = "native")]
 use crate::paged::{ChLayout, PagedMmap, TouchBuf};
-use crate::search::{Label, Search, Seed, Side, NONE};
+use crate::search::{Search, Seed, Side, NONE};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::time::Instant;
@@ -82,9 +82,12 @@ pub struct ContractionHierarchy {
     pub edge_dist_fwd: Buffer<f32>,
     pub edge_dist_bwd: Buffer<f32>,
     /// Maps a vertex ID from the *input* CSR graph to the internal
-    /// rank-ordered ID used by `query`. For SSSPCH1A caches and freshly
+    /// rank-ordered ID used by `query`; `u32::MAX` for shape points left out
+    /// of the hierarchy (see `junctions`). For SSSPCH1A caches and freshly
     /// built CHs that haven't been reordered, this is the identity.
     pub perm: Buffer<u32>,
+    /// The way back: input graph id per internal id. Empty when not stored.
+    pub back: Buffer<u32>,
 }
 
 /// Build CH from a (typically directed) CSR graph. Returns the augmented
@@ -97,7 +100,38 @@ pub fn build(g: &CsrGraph) -> ContractionHierarchy {
 }
 
 pub fn build_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> ContractionHierarchy {
+    build_ordered(g, edge_dist, None).0
+}
+
+/// How hard a node may be to contract and still belong to its region's part of
+/// the hierarchy; harder ones go to the shared top.
+const REGION_PRIORITY: i32 = 4;
+
+/// A hierarchy in which the inside of every region is contracted without
+/// regard to the others, and what is left is a top shared by all: from a node
+/// in a region, everything upwards is in that region or in the top. Returns
+/// the size of the top; its nodes come first (ids `0..top`).
+pub fn build_in_regions(g: &CsrGraph, edge_dist: &[f32], region: &[u32]) -> (ContractionHierarchy, usize) {
+    assert_eq!(region.len(), g.n);
+    build_ordered(g, edge_dist, Some(region))
+}
+
+fn build_ordered(g: &CsrGraph, edge_dist: &[f32], region: Option<&[u32]>) -> (ContractionHierarchy, usize) {
     let n = g.n;
+    // Nodes with a road to another region wait for the top.
+    let mut border = vec![false; if region.is_some() { n } else { 0 }];
+    if let Some(region) = region {
+        for u in 0..n {
+            for &v in &g.edge_to[g.head[u] as usize..g.head[u + 1] as usize] {
+                if region[u] != region[v as usize] {
+                    border[u] = true;
+                    border[v as usize] = true;
+                }
+            }
+        }
+    }
+    let mut inside = region.is_some();
+    let mut top = n;
     let t_total = Instant::now();
     let has_dist = edge_dist.len() == g.m();
 
@@ -180,8 +214,17 @@ pub fn build_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> ContractionHierarchy 
     let mut last_progress_rank: u32 = 0;
     let mut neighbor_set: Vec<u32> = Vec::with_capacity(64);
 
-    while let Some((Reverse(p_old), v)) = pq.pop() {
-        if contracted[v as usize] {
+    loop {
+        let next = pq.pop();
+        if inside && next.map_or(true, |(Reverse(p), _)| p > REGION_PRIORITY) {
+            inside = false;
+            top = n - next_rank as usize;
+            pq.clear();
+            pq.extend((0..n).filter(|&v| !contracted[v]).map(|v| (Reverse(current_priority[v]), v as u32)));
+            continue;
+        }
+        let Some((Reverse(p_old), v)) = next else { break };
+        if contracted[v as usize] || inside && border[v as usize] {
             continue;
         }
         if p_old != current_priority[v as usize] {
@@ -236,6 +279,19 @@ pub fn build_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> ContractionHierarchy 
         total_shortcuts,
         (total_shortcuts as f64 + g.m() as f64) / g.m() as f64
     );
+
+    // Below the top the order between regions is free: keep each together.
+    if let Some(region) = region {
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        let key = |v: u32| {
+            let r = rank[v as usize];
+            if r as usize >= n - top { (0, 0, n as u32 - r) } else { (1, region[v as usize], n as u32 - r) }
+        };
+        order.sort_unstable_by_key(|&v| key(v));
+        for (i, &v) in order.iter().enumerate() {
+            rank[v as usize] = (n - 1 - i) as u32;
+        }
+    }
 
     // ---- Build augmented CSR from fwd[] and bwd[] ----
     // For each vertex sort so that upward edges (rank[target] > rank[u])
@@ -393,7 +449,7 @@ pub fn build_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> ContractionHierarchy 
         t_reorder.elapsed().as_secs_f64()
     );
 
-    ContractionHierarchy {
+    let h = ContractionHierarchy {
         graph_fwd: CsrGraph {
             n,
             head: new_head_fwd.into(),
@@ -414,7 +470,9 @@ pub fn build_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> ContractionHierarchy 
         edge_dist_fwd: new_edge_dist_fwd.into(),
         edge_dist_bwd: new_edge_dist_bwd.into(),
         perm: inv.into(),
-    }
+        back: Vec::new().into(),
+    };
+    (h, top)
 }
 
 /// After a rank-ordered build (`SSSPCH1B`), the *internal* vertex ID for an
@@ -510,36 +568,9 @@ impl PathScratch {
     }
 
     /// The search of [`Self::route`] alone; the path is had from `unpack`,
-    /// which takes as long again, or in part from `ends`.
+    /// which takes as long again.
     pub(crate) fn meet(&mut self, ch: &ContractionHierarchy, srcs: &[Seed], dsts: &[Seed]) -> Option<Meeting> {
         self.run(ch, srcs, dsts, 0.0, &mut Vec::new())
-    }
-
-    /// First two nodes of the path, and the last two in reverse; the second is
-    /// missing when the path is a single node.
-    pub(crate) fn ends(&self, ch: &ContractionHierarchy, m: Meeting) -> [(u32, Option<u32>); 2] {
-        let (fwd, bwd) = (&self.fwd.labels, &self.bwd.labels);
-        // Climb to the seed; the last step taken from it, as (seed, edge, to).
-        let climb = |labels: &[Label], i: u32| {
-            let (mut l, mut step) = (labels[i as usize], None);
-            while l.parent != NONE {
-                let up = labels[l.parent as usize];
-                step = Some((up.node, l.edge as usize, l.node));
-                l = up;
-            }
-            (l.node, step)
-        };
-        let ((first, out), (last, back)) = (climb(fwd, m.f), climb(bwd, m.b));
-        // The step that reached the meeting point.
-        let top = |labels: &[Label], i: u32| {
-            let l = labels[i as usize];
-            (l.parent != NONE).then(|| (labels[l.parent as usize].node, l.edge as usize, l.node))
-        };
-        let f = (&ch.graph_fwd, &ch.up_count_fwd[..], &ch.via_fwd[..]);
-        let b = (&ch.graph_bwd, &ch.up_count_bwd[..], &ch.via_bwd[..]);
-        let second = out.map(|s| hop(f, s, true)).or_else(|| top(bwd, m.b).map(|s| hop(b, s, false)));
-        let before = back.map(|s| hop(b, s, true)).or_else(|| top(fwd, m.f).map(|s| hop(f, s, false)));
-        [(first, second), (last, before)]
     }
 
     /// Unpacked node path through a meeting point.
@@ -697,30 +728,6 @@ fn find_edge(g: &CsrGraph, up_count: &[u32], from: u32, target: u32, upward: boo
         }
     }
     None
-}
-
-/// The node next to one end of an edge `(from, edge, to)` once unpacked: next
-/// to `from` if `start`, otherwise next to `to`.
-fn hop(
-    (g, up_count, via): (&CsrGraph, &[u32], &[u32]),
-    (mut from, mut edge, mut to): (u32, usize, u32),
-    start: bool,
-) -> u32 {
-    loop {
-        let v = via[edge];
-        let inner = match (v, start) {
-            (u32::MAX, _) => None,
-            (_, true) => find_edge(g, up_count, from, v, false),
-            (_, false) => find_edge(g, up_count, v, to, true),
-        };
-        match (inner, start) {
-            (Some(e), true) => (edge, to) = (e, v),
-            (Some(e), false) => (edge, from) = (e, v),
-            // Not a shortcut, or one whose halves are missing.
-            (None, true) => return if v == u32::MAX { to } else { v },
-            (None, false) => return if v == u32::MAX { from } else { v },
-        }
-    }
 }
 
 /// Recursively unpack a forward shortcut. Appends INTERMEDIATE vertices

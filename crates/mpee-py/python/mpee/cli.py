@@ -292,6 +292,15 @@ def cmd_build(args) -> int:
     return 0
 
 
+def cmd_join(args) -> int:
+    from . import Router
+    info = Router.join(args.maps, args.out, progress=not args.quiet)
+    print(f"done in {info['build_secs']:.1f}s  "
+          f"({info['nodes']:,} nodes, {info['edges']:,} edges)")
+    print(f"route with:  mpee route LAT,LON LAT,LON --cache {args.out}")
+    return 0
+
+
 # --------------------------------------------------------------------------
 # argument parser
 # --------------------------------------------------------------------------
@@ -374,6 +383,12 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--quiet", "-q", action="store_true", help="suppress build progress output")
     pb.add_argument("--force", action="store_true", help="rebuild even if a cache already exists")
     pb.set_defaults(func=cmd_build)
+
+    pj = sub.add_parser("join", help="make one map of several, such as neighbouring countries")
+    pj.add_argument("out", help="the new map, as a cache prefix")
+    pj.add_argument("maps", nargs="+", help="built maps, as given to --cache")
+    pj.add_argument("--quiet", "-q", action="store_true", help="suppress progress output")
+    pj.set_defaults(func=cmd_join)
 
     return p
 

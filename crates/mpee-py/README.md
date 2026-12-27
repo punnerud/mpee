@@ -11,7 +11,7 @@ data leaving your machine:
 - 🧭 **Point-to-point routes** — driving distance + time between two coordinates.
 - 🚚 **Multi-vehicle optimization (VRP)** — best routes for *N* vehicles over your own stops, with capacities.
 - 🔎 **Offline geocoding** — address ⇄ coordinate down to the house number (`addr:*` nodes, building centroids, interpolation ways), plus street-crossing lookup, reusing the same cache (no extra index).
-- 🗺️ **Bring your own area** — any OpenStreetMap extract sized to where you operate (a city, a region). Not a route-anywhere-on-Earth offline map: one downloaded area, one cache.
+- 🗺️ **Bring your own area** — any OpenStreetMap extract sized to where you operate: a city, a region, a country, or [several countries joined](#several-countries).
 - 🔁 **Drop-in for OSRM** — the same HTTP API, `osrm-*` tools and Python module (`from mpee import osrm`), on the same maps. [Jump to it](#instead-of-osrm).
 - ⚡ **Fast & small** — a Rust engine (CH routing + `brooom` VRP solver) on all CPU cores, with optional GPU use (`use_gpu=True`); the engine itself is under ~50 MB (the map cache scales with the area).
 
@@ -67,6 +67,19 @@ ferries, and vehicle height/weight limits.
 > region, a [BBBike](https://download.bbbike.org/osm/) city box, or
 > `osmium extract --bbox …`. `build` deletes the intermediate `.csr` by default
 > (`--keep-csr` keeps it for fast rebuilds).
+
+### Several countries
+
+```bash
+mpee join nordic norway-latest.osm.pbf sweden-latest.osm.pbf   # both built first
+mpee route 59.9110,10.7500 59.3293,18.0686 --cache nordic
+```
+
+or `mpee.Router.join([...], "nordic")`. The joined map is used like any other.
+Routes cross the border wherever that is faster, while work within one country
+leaves the other's part on disk: a 1000 × 1000 table of Norwegian stops takes
+about 455 MB of memory with or without Sweden. Building a country needs far more
+(about 7.5 GB for Norway).
 
 ## 2. Route from A to B
 

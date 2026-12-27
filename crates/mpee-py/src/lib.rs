@@ -478,6 +478,27 @@ impl Router {
         Ok(d)
     }
 
+    /// Make one map, `out`, of several built `maps` that overlap or meet, such
+    /// as neighbouring countries. All are given as prefixes, without `.pp`.
+    /// Routes then cross the borders wherever that is faster, and work within
+    /// one part leaves the others on disk. Returns a dict like `build()`'s.
+    #[staticmethod]
+    #[pyo3(signature = (maps, out, progress = true))]
+    fn join<'py>(py: Python<'py>, maps: Vec<String>, out: String, progress: bool) -> PyResult<Bound<'py, PyDict>> {
+        let t = std::time::Instant::now();
+        let (nodes, edges) = py
+            .allow_threads(|| dijeng::build::join(&maps, &out, progress))
+            .map_err(PyRuntimeError::new_err)?;
+        let d = PyDict::new_bound(py);
+        for part in ["pp", "ch", "names", "addr"] {
+            d.set_item(format!("{part}_path"), format!("{out}.{part}"))?;
+        }
+        d.set_item("nodes", nodes)?;
+        d.set_item("edges", edges)?;
+        d.set_item("build_secs", t.elapsed().as_secs_f64())?;
+        Ok(d)
+    }
+
     /// Driving route between two (lat, lon) points. Returns a dict with
     /// `distance_m` / `distance_km`, `duration_s` / `duration_min`, the
     /// snapped endpoints, and (if `geometry=True`) the [[lat, lon], …] path.

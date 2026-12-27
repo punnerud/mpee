@@ -376,7 +376,6 @@ src/
     bench_paged.rs    — PagedMmap demonstration
     bench_petgraph.rs — comparison against petgraph
     bench_osrm.rs     — comparison against an OSRM HTTP server
-    parser_bench.rs   — verify parallel PBF parser
     rtbl_inspect.rs   — read an RTBL file and report contents + CRC
     intercity.rs      — misc
     ch_test.rs        — misc

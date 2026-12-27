@@ -1,17 +1,16 @@
 //! Load an OSM .pbf file and build a routing graph (CSR) with haversine weights.
 //!
-//! Strategy: one-pass parsing. PBF stores nodes first, then ways. We collect
-//! ALL node coordinates in a large HashMap, then materialize drivable ways
-//! directly into edges. That saves a whole extra pass over the file compared
-//! to the two-pass strategy (filter ways → figure out which nodes we need →
-//! second pass to fetch coordinates).
+//! The file is read twice: first the ways, then only the nodes they use. Most
+//! nodes of OSM are corners of buildings and coastlines; without them a country
+//! takes a fraction of the memory.
 
 use crate::addresses::AddrRec;
 use crate::cache;
 use crate::graph::CsrGraph;
 use crate::osm_profile::{kmh_to_mps, parse_maxspeed, surface_cap_kmh, Profile, ProfileSpec};
+use crate::search::NONE;
 use crate::streets::{self, flag};
-use osmpbf::{BlobDecode, BlobReader, Element, ElementReader};
+use osmpbf::{BlobDecode, BlobReader, Element, PrimitiveBlock};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -21,6 +20,37 @@ type Pos = (i32, i32);
 
 fn degrees(p: Pos) -> (f32, f32) {
     ((p.0 as f64 / 1e7) as f32, (p.1 as f64 / 1e7) as f32)
+}
+
+/// The nodes that ways use, by OSM id.
+struct Places {
+    ids: Vec<i64>,
+    pos: Vec<Pos>,
+    /// Number in the graph, or `NONE` while it is on no road.
+    road: Vec<u32>,
+}
+
+impl Places {
+    fn new(mut nodes: Vec<(i64, Pos)>) -> Self {
+        // Of a node given twice, the last counts.
+        nodes.reverse();
+        nodes.sort_by_key(|n| n.0);
+        nodes.dedup_by_key(|n| n.0);
+        let (ids, pos): (Vec<_>, Vec<_>) = nodes.into_iter().unzip();
+        Places { road: vec![NONE; ids.len()], ids, pos }
+    }
+
+    fn find(&self, id: i64) -> Option<usize> {
+        self.ids.binary_search(&id).ok()
+    }
+
+    fn get(&self, id: &i64) -> Option<&Pos> {
+        self.find(*id).map(|i| &self.pos[i])
+    }
+
+    fn road(&self, id: i64) -> Option<u32> {
+        self.find(id).map(|i| self.road[i]).filter(|&v| v != NONE)
+    }
 }
 
 /// Address tags collected from one OSM element (`addr:*`).
@@ -57,7 +87,7 @@ impl NodeAddr {
 #[derive(Default)]
 struct ParseAcc {
     ways: Vec<WayRec>,
-    nodes: Vec<(i64, i32, i32)>,
+    nodes: Vec<(i64, Pos)>,
     /// Nodes carrying `addr:*` (id + tags); coords resolved later from the map.
     addr_nodes: Vec<(i64, NodeAddr)>,
     /// Building/area ways with `addr:housenumber`+`addr:street` (centroid later).
@@ -77,6 +107,32 @@ impl ParseAcc {
         self.interp_ways.append(&mut o.interp_ways);
         self.obstacles.append(&mut o.obstacles);
         self.restrictions.append(&mut o.restrictions);
+    }
+
+    /// Take a node in, if it is on one of the ways that `needed` lists the
+    /// nodes of, or has an address.
+    fn node<'a>(
+        &mut self,
+        id: i64,
+        pos: Pos,
+        tags: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+        needed: &[i64],
+        profile: &ProfileSpec,
+    ) {
+        let on_way = needed.binary_search(&id).is_ok();
+        let mut a = NodeAddr::default();
+        for (k, v) in tags.clone() {
+            NodeAddr::read(k, v, &mut a);
+        }
+        if on_way || a.has_any() {
+            self.nodes.push((id, pos));
+        }
+        if on_way {
+            self.obstacles.extend(read_obstacle(tags, profile.mode()).map(|o| (id, o)));
+        }
+        if a.has_any() {
+            self.addr_nodes.push((id, a));
+        }
     }
 }
 
@@ -110,7 +166,7 @@ fn resolve_addresses(
     addr_nodes: Vec<(i64, NodeAddr)>,
     way_addrs: Vec<(Vec<i64>, NodeAddr)>,
     interp_ways: Vec<(Vec<i64>, Box<str>)>,
-    node_coords: &HashMap<i64, Pos>,
+    node_coords: &Places,
 ) -> Vec<AddrRec> {
     let mk = |lat: f32, lon: f32, hn: &str, st: &str, a: &NodeAddr| AddrRec {
         lat,
@@ -276,9 +332,35 @@ pub fn load_with_cache<P: AsRef<Path>>(
     ))
 }
 
-/// Parallel parse via BlobReader + rayon: each blob (~8000 elements) is
-/// decoded on its own thread and produces a local (ways, nodes) accumulator.
-/// Reduce merges them. Afterwards CSR is built (sequentially — it doesn't dominate).
+/// Run `read` over the blocks of a file that `wanted` picks by number, several
+/// at a time; the results are in the order of the file.
+fn blocks<T: Send>(
+    path: &Path,
+    wanted: impl Fn(usize) -> bool + Sync,
+    read: impl Fn(&PrimitiveBlock) -> T + Sync,
+) -> std::io::Result<Vec<(usize, T)>> {
+    let mut done = BlobReader::from_path(path)
+        .map_err(io_err)?
+        .enumerate()
+        .par_bridge()
+        .filter(|(i, blob)| blob.is_err() || wanted(*i))
+        .filter_map(|(i, blob)| {
+            let blob = match blob {
+                Ok(blob) => blob,
+                Err(e) => return Some(Err(io_err(e))),
+            };
+            match blob.decode() {
+                Ok(BlobDecode::OsmData(block)) => Some(Ok((i, read(&block)))),
+                Ok(_) => None,
+                Err(e) => Some(Err(io_err(e))),
+            }
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    done.sort_unstable_by_key(|d| d.0);
+    Ok(done)
+}
+
+/// Read the roads for a profile, and the addresses, from an OSM file.
 pub fn load_osm_routing_par<P: AsRef<Path>>(
     path: P,
     profile: impl Into<ProfileSpec>,
@@ -288,193 +370,84 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
     let path = path.as_ref();
     println!("[osm] opening {} (parallel)", path.display());
 
-    let blob_reader = BlobReader::from_path(path).map_err(io_err)?;
     let t = std::time::Instant::now();
-
-    let acc = blob_reader
-        .par_bridge()
-        .filter_map(|res| res.ok())
-        .filter_map(|blob| match blob.decode() {
-            Ok(BlobDecode::OsmData(block)) => Some(block),
-            _ => None,
-        })
-        .map(|block| -> ParseAcc {
-            // Reasonable pre-allocation — a typical PrimitiveBlock has 8000 elements.
-            let mut acc = ParseAcc {
-                ways: Vec::with_capacity(64),
-                nodes: Vec::with_capacity(8000),
-                ..Default::default()
-            };
-            for elem in block.elements() {
-                match elem {
-                    Element::Node(n) => {
-                        acc.nodes.push((n.id(), n.decimicro_lat(), n.decimicro_lon()));
-                        let mut a = NodeAddr::default();
-                        for (k, v) in n.tags() {
-                            NodeAddr::read(k, v, &mut a);
-                        }
-                        if let Some(o) = read_obstacle(n.tags(), profile.mode()) {
-                            acc.obstacles.push((n.id(), o));
-                        }
-                        if a.has_any() {
-                            acc.addr_nodes.push((n.id(), a));
-                        }
-                    }
-                    Element::DenseNode(n) => {
-                        acc.nodes.push((n.id(), n.decimicro_lat(), n.decimicro_lon()));
-                        let mut a = NodeAddr::default();
-                        for (k, v) in n.tags() {
-                            NodeAddr::read(k, v, &mut a);
-                        }
-                        if let Some(o) = read_obstacle(n.tags(), profile.mode()) {
-                            acc.obstacles.push((n.id(), o));
-                        }
-                        if a.has_any() {
-                            acc.addr_nodes.push((n.id(), a));
-                        }
-                    }
-                    Element::Way(w) => {
-                        let mut addr = NodeAddr::default();
-                        for (k, v) in w.tags() {
-                            NodeAddr::read(k, v, &mut addr);
-                        }
-                        if let Some(way) = read_way(w.id(), w.tags(), || w.refs().collect(), profile) {
-                            acc.ways.push(way);
-                        }
-                        // Address-bearing way (independent of being drivable).
-                        if let Some(rule) = addr.interpolation.clone() {
-                            acc.interp_ways.push((w.refs().collect(), rule));
-                        }
-                        if addr.housenumber.is_some() && addr.street.is_some() {
-                            acc.way_addrs.push((w.refs().collect(), addr));
-                        }
-                    }
-                    Element::Relation(r) => acc.restrictions.extend(read_restriction(&r, profile.mode())),
-                }
-            }
-            acc
-        })
-        .reduce(ParseAcc::default, |mut a, b| {
-            a.merge(b);
-            a
-        });
-
-    let ParseAcc { ways, nodes, addr_nodes, way_addrs, interp_ways, obstacles, restrictions } = acc;
-    println!(
-        "[osm] parallel parse: {:.2} s — {} nodes, {} drivable ways, {} addr-nodes",
-        t.elapsed().as_secs_f64(),
-        nodes.len(),
-        ways.len(),
-        addr_nodes.len(),
-    );
-
-    // Build HashMap for coordinate lookup.
-    let t2 = std::time::Instant::now();
-    let mut node_coords: HashMap<i64, Pos> = HashMap::with_capacity(nodes.len());
-    for (id, lat, lon) in nodes {
-        node_coords.insert(id, (lat, lon));
-    }
-    println!(
-        "[osm] node-hashmap: {:.2} s ({} nodes)",
-        t2.elapsed().as_secs_f64(),
-        node_coords.len()
-    );
-
-    let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &node_coords);
-    println!("[osm] addresses: {} points (nodes + way centroids + interpolation)", addresses.len());
-    let mut parse = finalize_csr(ways, node_coords, addresses, obstacles, restrictions)?;
-    parse.streets.data_version = data_version(path);
-    Ok(parse)
-}
-
-/// Single-pass parse: collect all node coordinates + drivable ways.
-pub fn load_osm_routing<P: AsRef<Path>>(
-    path: P,
-    profile: impl Into<ProfileSpec>,
-) -> std::io::Result<OsmParse> {
-    let profile: ProfileSpec = profile.into();
-    let profile = &profile;
-    let path = path.as_ref();
-    println!("[osm] opening {}", path.display());
-
-    // We collect ALL nodes in one large HashMap. That's greedy memory use —
-    // for London ~5-10M nodes × 16 bytes ≈ 80-160 MB — but it lets us
-    // read the file in a single pass.
-    let mut node_coords: HashMap<i64, Pos> = HashMap::with_capacity(8_000_000);
-    let mut ways: Vec<WayRec> = Vec::with_capacity(300_000);
-    let mut addr_nodes: Vec<(i64, NodeAddr)> = Vec::new();
-    let mut way_addrs: Vec<(Vec<i64>, NodeAddr)> = Vec::new();
-    let mut interp_ways: Vec<(Vec<i64>, Box<str>)> = Vec::new();
-    let mut obstacles: Vec<(i64, Obstacle)> = Vec::new();
-    let mut restrictions: Vec<Restriction> = Vec::new();
-    let mut total_nodes = 0usize;
-    let mut total_ways = 0usize;
-    let mut kept_ways = 0usize;
-
-    let reader = ElementReader::from_path(path).map_err(io_err)?;
-    let t = std::time::Instant::now();
-    reader
-        .for_each(|elem| match elem {
-            Element::Node(n) => {
-                total_nodes += 1;
-                node_coords.insert(n.id(), (n.decimicro_lat(), n.decimicro_lon()));
-                let mut a = NodeAddr::default();
-                for (k, v) in n.tags() {
-                    NodeAddr::read(k, v, &mut a);
-                }
-                if let Some(o) = read_obstacle(n.tags(), profile.mode()) {
-                    obstacles.push((n.id(), o));
-                }
-                if a.has_any() {
-                    addr_nodes.push((n.id(), a));
-                }
-            }
-            Element::DenseNode(n) => {
-                total_nodes += 1;
-                node_coords.insert(n.id(), (n.decimicro_lat(), n.decimicro_lon()));
-                let mut a = NodeAddr::default();
-                for (k, v) in n.tags() {
-                    NodeAddr::read(k, v, &mut a);
-                }
-                if let Some(o) = read_obstacle(n.tags(), profile.mode()) {
-                    obstacles.push((n.id(), o));
-                }
-                if a.has_any() {
-                    addr_nodes.push((n.id(), a));
-                }
-            }
-            Element::Way(w) => {
-                total_ways += 1;
+    let read = blocks(path, |_| true, |block| {
+        let mut acc = ParseAcc::default();
+        let mut with_nodes = false;
+        for group in block.groups() {
+            with_nodes |= group.nodes().next().is_some() || group.dense_nodes().next().is_some();
+            for w in group.ways() {
                 let mut addr = NodeAddr::default();
                 for (k, v) in w.tags() {
                     NodeAddr::read(k, v, &mut addr);
                 }
                 if let Some(way) = read_way(w.id(), w.tags(), || w.refs().collect(), profile) {
-                    ways.push(way);
-                    kept_ways += 1;
+                    acc.ways.push(way);
                 }
+                // Address-bearing way (independent of being drivable).
                 if let Some(rule) = addr.interpolation.clone() {
-                    interp_ways.push((w.refs().collect(), rule));
+                    acc.interp_ways.push((w.refs().collect(), rule));
                 }
                 if addr.housenumber.is_some() && addr.street.is_some() {
-                    way_addrs.push((w.refs().collect(), addr));
+                    acc.way_addrs.push((w.refs().collect(), addr));
                 }
             }
-            Element::Relation(r) => restrictions.extend(read_restriction(&r, profile.mode())),
-        })
-        .map_err(io_err)?;
+            for r in group.relations() {
+                acc.restrictions.extend(read_restriction(&r, profile.mode()));
+            }
+        }
+        (acc, with_nodes)
+    })?;
+    let mut acc = ParseAcc::default();
+    let mut with_nodes = HashSet::new();
+    for (i, (part, nodes)) in read {
+        acc.merge(part);
+        if nodes {
+            with_nodes.insert(i);
+        }
+    }
+    let refs = acc.ways.iter().map(|w| &w.refs);
+    let refs = refs.chain(acc.way_addrs.iter().map(|w| &w.0)).chain(acc.interp_ways.iter().map(|w| &w.0));
+    let mut needed: Vec<i64> = refs.flatten().copied().collect();
+    needed.par_sort_unstable();
+    needed.dedup();
     println!(
-        "[osm] single-pass parse: {:.2} s — {} nodes stored, {} ways total, {} drivable, {} addr-nodes",
+        "[osm] ways: {:.2} s — {} drivable, {} nodes needed",
         t.elapsed().as_secs_f64(),
-        total_nodes,
-        total_ways,
-        kept_ways,
+        acc.ways.len(),
+        needed.len()
+    );
+
+    let t = std::time::Instant::now();
+    let read = blocks(path, |i| with_nodes.contains(&i), |block| {
+        let mut acc = ParseAcc::default();
+        for elem in block.elements() {
+            match elem {
+                Element::Node(n) => {
+                    acc.node(n.id(), (n.decimicro_lat(), n.decimicro_lon()), n.tags(), &needed, profile)
+                }
+                Element::DenseNode(n) => {
+                    acc.node(n.id(), (n.decimicro_lat(), n.decimicro_lon()), n.tags(), &needed, profile)
+                }
+                _ => {}
+            }
+        }
+        acc
+    })?;
+    drop(needed);
+    read.into_iter().for_each(|(_, part)| acc.merge(part));
+    let ParseAcc { ways, nodes, addr_nodes, way_addrs, interp_ways, obstacles, restrictions } = acc;
+    let places = Places::new(nodes);
+    println!(
+        "[osm] nodes: {:.2} s — {} kept, {} addr-nodes",
+        t.elapsed().as_secs_f64(),
+        places.ids.len(),
         addr_nodes.len(),
     );
 
-    let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &node_coords);
+    let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &places);
     println!("[osm] addresses: {} points (nodes + way centroids + interpolation)", addresses.len());
-    let mut parse = finalize_csr(ways, node_coords, addresses, obstacles, restrictions)?;
+    let mut parse = finalize_csr(ways, places, addresses, obstacles, restrictions)?;
     parse.streets.data_version = data_version(path);
     Ok(parse)
 }
@@ -512,14 +485,13 @@ fn data_version(path: &Path) -> String {
 
 fn finalize_csr(
     ways: Vec<WayRec>,
-    node_coords: HashMap<i64, Pos>,
+    mut places: Places,
     addresses: Vec<AddrRec>,
     obstacles: Vec<(i64, Obstacle)>,
     restrictions: Vec<Restriction>,
 ) -> std::io::Result<OsmParse> {
     use crate::names::NO_NAME;
     let t = std::time::Instant::now();
-    let mut id_map: HashMap<i64, u32> = HashMap::with_capacity(1_500_000);
     let mut coords: Vec<(f32, f32)> = Vec::with_capacity(1_500_000);
     // Per-node street name: `node_name[csr_id]` indexes into `name_pool`, or
     // `NO_NAME`. Grown in lockstep with `coords`. The pool dedups the distinct
@@ -552,14 +524,14 @@ fn finalize_csr(
         let mut speed_mps = *speed_mps;
         if let Some(secs) = way.duration_s {
             // A timetable beats any assumed speed.
-            let p: Vec<_> = refs.iter().filter_map(|r| node_coords.get(r)).map(|&p| degrees(p)).collect();
+            let p: Vec<_> = refs.iter().filter_map(|r| places.get(r)).map(|&p| degrees(p)).collect();
             let len: f32 = p.windows(2).map(|w| haversine_m(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
             let v = (len / secs).max(0.1);
             speed_mps = (v, v);
         }
         if way.flags & (flag::ROUNDABOUT | flag::CIRCULAR) != 0 && refs.len() > 3 && refs.first() == refs.last() {
             // Traffic circulates clockwise where people drive on the left.
-            let p: Vec<_> = refs.iter().filter_map(|r| node_coords.get(r)).collect();
+            let p: Vec<_> = refs.iter().filter_map(|r| places.get(r)).collect();
             let o = *p[0];
             let area: f64 = p
                 .windows(2)
@@ -589,41 +561,25 @@ fn finalize_csr(
             None => NO_NAME,
         };
         for win in refs.windows(2) {
-            let a_idx = match id_map.get(&win[0]) {
-                Some(&i) => i,
-                None => match node_coords.get(&win[0]) {
-                    Some(&p) => {
-                        let i = coords.len() as u32;
-                        coords.push(degrees(p));
-                        st.pos.push(((p.0 + 5).div_euclid(10), (p.1 + 5).div_euclid(10)));
-                        st.osm_id.push(win[0]);
-                        node_name.push(NO_NAME);
-                        id_map.insert(win[0], i);
-                        i
-                    }
-                    None => {
-                        dropped += 1;
-                        continue;
-                    }
-                },
+            let mut node = |id: i64| {
+                let i = places.find(id)?;
+                if places.road[i] == NONE {
+                    let p = places.pos[i];
+                    places.road[i] = coords.len() as u32;
+                    coords.push(degrees(p));
+                    st.pos.push(((p.0 + 5).div_euclid(10), (p.1 + 5).div_euclid(10)));
+                    st.osm_id.push(id);
+                    node_name.push(NO_NAME);
+                }
+                Some(places.road[i])
             };
-            let b_idx = match id_map.get(&win[1]) {
-                Some(&i) => i,
-                None => match node_coords.get(&win[1]) {
-                    Some(&p) => {
-                        let i = coords.len() as u32;
-                        coords.push(degrees(p));
-                        st.pos.push(((p.0 + 5).div_euclid(10), (p.1 + 5).div_euclid(10)));
-                        st.osm_id.push(win[1]);
-                        node_name.push(NO_NAME);
-                        id_map.insert(win[1], i);
-                        i
-                    }
-                    None => {
-                        dropped += 1;
-                        continue;
-                    }
-                },
+            let Some(a_idx) = node(win[0]) else {
+                dropped += 1;
+                continue;
+            };
+            let Some(b_idx) = node(win[1]) else {
+                dropped += 1;
+                continue;
             };
             // Stamp the street name on both endpoints (first named way wins),
             // and record both as members of this street (for intersections).
@@ -669,16 +625,14 @@ fn finalize_csr(
         dropped
     );
 
-    drop(node_coords);
-
     // Compile access rules and turn restrictions into the graph (see `turns`).
     let t = std::time::Instant::now();
     let barriers: HashSet<u32> = obstacles
         .iter()
         .filter(|(_, o)| *o == Obstacle::Barrier)
-        .filter_map(|(id, _)| id_map.get(id).copied())
+        .filter_map(|(id, _)| places.road(*id))
         .collect();
-    let banned = banned_paths(&restrictions, &ways, &id_map);
+    let banned = banned_paths(&restrictions, &ways, &places);
     let n_roads = coords.len();
     let expanded = crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned);
     let edges = expanded.edges;
@@ -1088,7 +1042,7 @@ fn read_restriction(rel: &osmpbf::Relation, mode: Profile) -> Option<Restriction
 fn banned_paths(
     restrictions: &[Restriction],
     ways: &[WayRec],
-    id_map: &HashMap<i64, u32>,
+    places: &Places,
 ) -> Vec<Vec<u32>> {
     let wanted: HashSet<i64> = restrictions
         .iter()
@@ -1191,7 +1145,7 @@ fn banned_paths(
     }
     let mut out: Vec<Vec<u32>> = out
         .iter()
-        .filter_map(|p| p.iter().map(|id| id_map.get(id).copied()).collect())
+        .filter_map(|p| p.iter().map(|&id| places.road(id)).collect())
         .collect();
     out.sort_unstable();
     out.dedup();
@@ -1267,7 +1221,8 @@ mod tests {
             duration_s: None,
         };
         let ways = [mk(10, &[1, 2]), mk(11, &[2, 3]), mk(12, &[4, 2]), mk(13, &[2, 5]), mk(14, &[2, 6]), mk(15, &[7, 6])];
-        let ids: HashMap<i64, u32> = (1..8).map(|i| (i, i as u32)).collect();
+        let mut ids = Places::new((1..8).map(|i| (i, (0, 0))).collect());
+        ids.road = (1..8).collect();
         let r = |only, via_node, via_ways: &[i64], to| Restriction {
             only,
             from: vec![10],

@@ -15,7 +15,7 @@
 //! makes (their default `generalize` smooths a grid contour too). Choose the
 //! cell size by zoom level; 0.0015° ≈ 150 m works for city-scale displays.
 
-use crate::ch::ContractionHierarchy;
+use crate::streets::Net;
 
 /// One contour band: every point of `rings` is reachable within `limit`.
 /// Rings are closed (first == last), in (lat, lon).
@@ -24,13 +24,14 @@ pub struct IsochroneBand {
     pub rings: Vec<Vec<(f32, f32)>>,
 }
 
-/// Compute isochrone bands from `src_internal` (CH-internal id). `limits`
-/// must be ascending; `metric_dist` switches the budget from seconds to
-/// metres (requires a dual-channel CH; falls back to duration otherwise).
+/// Compute isochrone bands from node `src` along the roads that are `open`.
+/// `limits` must be ascending; `metric_dist` switches the budget from seconds
+/// to metres.
 pub fn isochrone(
-    ch: &ContractionHierarchy,
-    coords_of_internal: impl Fn(u32) -> (f32, f32),
-    src_internal: u32,
+    net: &Net,
+    open: impl Fn(u32, u32) -> bool,
+    coords: impl Fn(u32) -> (f32, f32),
+    src: u32,
     limits: &[f32],
     cell_deg: f32,
     metric_dist: bool,
@@ -39,27 +40,25 @@ pub fn isochrone(
         return Vec::new();
     }
     let max_limit = *limits.last().unwrap();
-    let n = ch.graph_fwd.n;
+    let n = net.graph.n;
 
-    // ── 1. Bounded Dijkstra over all out-edges (originals + shortcuts). ──
-    let use_dist = metric_dist && ch.edge_dist_fwd.len() == ch.graph_fwd.m();
+    // ── 1. Bounded Dijkstra over all out-edges . ──
     let mut cost: Vec<f32> = vec![f32::INFINITY; n];
     let mut heap: Vec<HItem> = Vec::with_capacity(4096);
     let mut reached: Vec<u32> = Vec::with_capacity(8192);
-    cost[src_internal as usize] = 0.0;
-    push(&mut heap, 0.0, src_internal);
+    cost[src as usize] = 0.0;
+    push(&mut heap, 0.0, src);
     while let Some(HItem { d, v: u }) = pop(&mut heap) {
         if d > cost[u as usize] {
             continue;
         }
         reached.push(u);
-        let s = ch.graph_fwd.head[u as usize] as usize;
-        let e = ch.graph_fwd.head[u as usize + 1] as usize;
-        for k in s..e {
-            let w = ch.graph_fwd.edge_to[k];
-            let step = if use_dist { ch.edge_dist_fwd[k] } else { ch.graph_fwd.edge_w[k] };
-            let nd = d + step;
-            if nd <= max_limit && nd < cost[w as usize] {
+        for (w, secs, metres) in net.out(u) {
+            if !secs.is_finite() {
+                continue;
+            }
+            let nd = d + if metric_dist { metres } else { secs };
+            if nd <= max_limit && nd < cost[w as usize] && open(u, w) {
                 cost[w as usize] = nd;
                 push(&mut heap, nd, w);
             }
@@ -73,7 +72,7 @@ pub fn isochrone(
     let mut min_lon = f32::INFINITY;
     let mut max_lon = f32::NEG_INFINITY;
     for &u in &reached {
-        let (la, lo) = coords_of_internal(u);
+        let (la, lo) = coords(u);
         min_lat = min_lat.min(la);
         max_lat = max_lat.max(la);
         min_lon = min_lon.min(lo);
@@ -95,7 +94,7 @@ pub fn isochrone(
                 if cost[u as usize] > limit {
                     continue;
                 }
-                let (la, lo) = coords_of_internal(u);
+                let (la, lo) = coords(u);
                 let r = (((la - min_lat) / cell) as usize + 1).min(rows - 2);
                 let c = (((lo - min_lon) / cell) as usize + 1).min(cols - 2);
                 mask[r * cols + c] = true;
