@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"MPEESTR1";
-const PARTS: usize = 21;
+const PARTS: usize = 22;
 
 impl<T> Default for Buffer<T> {
     fn default() -> Self {
@@ -46,6 +46,12 @@ pub const CLASSES: [(&str, u16); 5] = [
     ("tunnel", flag::TUNNEL),
     ("restricted", flag::RESTRICTED),
 ];
+
+/// Where the hierarchy of `map` without some classes of road is kept.
+pub fn excluding_path(map: &str, exclude: u16) -> String {
+    let names: Vec<&str> = CLASSES.iter().filter(|c| c.1 & exclude != 0).map(|c| c.0).collect();
+    format!("{map}.no-{}.ch", names.join("-"))
+}
 
 /// Segment flags.
 mod seg {
@@ -108,6 +114,8 @@ pub struct Streets {
     pub left_hand: bool,
     /// Timestamp of the OSM data, if the extract carries one.
     pub data_version: String,
+    /// Name of the profile the map was built for.
+    pub profile: String,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -540,6 +548,7 @@ impl Parsed {
             text: text.into(),
             left_hand: self.left_hand,
             data_version: self.data_version,
+            profile: String::new(),
         }
     }
 }
@@ -790,6 +799,7 @@ impl Streets {
             raw(&self.text),
             raw(&self.sink),
             self.data_version.as_bytes(),
+            self.profile.as_bytes(),
         ];
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
         w.write_all(MAGIC)?;
@@ -835,6 +845,7 @@ impl Streets {
                 Source::Bytes(b) => Buffer::from_bytes_copy(b, offset, count),
             }
         }
+        let string = |(at, len): (usize, usize)| String::from_utf8_lossy(&bytes[at..at + len]).into_owned();
         let s = &source;
         let meta: Buffer<f64> = part(s, parts[0]);
         let out = Streets {
@@ -859,7 +870,8 @@ impl Streets {
             sink: part(s, parts[19]),
             grid: Grid { lat0: meta[0], lon0: meta[1], cell: meta[2], rows: meta[3] as u32, cols: meta[4] as u32 },
             left_hand: meta[5] != 0.0,
-            data_version: String::from_utf8_lossy(&bytes[parts[20].0..parts[20].0 + parts[20].1]).into_owned(),
+            data_version: string(parts[20]),
+            profile: string(parts[21]),
         };
         if out.base.len() != nodes {
             return Err(invalid("belongs to a different map build"));

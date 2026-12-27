@@ -32,6 +32,8 @@ pub struct Piece {
     /// Driven from the segment's `a` end towards `b`.
     pub forward: bool,
     pub secs: f32,
+    /// Seconds spent at its end: signals, turning round.
+    pub wait: f32,
     pub metres: f32,
     /// Where it ends, 1e-6 degrees.
     pub to: (i32, i32),
@@ -56,6 +58,11 @@ impl RoutingService {
     fn dir(&self, seg: u32, to_b: bool) -> (u32, u32) {
         let (a, b) = self.streets.ends[seg as usize];
         if to_b { (a, b) } else { (b, a) }
+    }
+
+    /// Whether this service stays off the road from `u` to `v`.
+    fn is_excluded(&self, u: u32, v: u32) -> bool {
+        self.exclude != 0 && self.streets.between(u, v).is_some_and(|(s, _)| self.streets.flags(s) & self.exclude != 0)
     }
 
     /// Drive on from a place in one direction.
@@ -420,7 +427,7 @@ impl RoutingService {
                 push(done, 0.0);
             }
             for (next, w, d) in self.net.out(at) {
-                if d == 0.0 || seen.contains(&(at, next)) {
+                if d == 0.0 || seen.contains(&(at, next)) || self.is_excluded(at, next) {
                     continue;
                 }
                 let turn = if base(next) == base(prev) { turn_cost(prev, at, parked) } else { 0.0 };
@@ -440,6 +447,7 @@ impl RoutingService {
             seg,
             forward,
             secs: st.travel(seg, forward) * part as f32,
+            wait: 0.0,
             metres: st.metres[seg as usize] * part as f32,
             to,
             node,
@@ -449,7 +457,7 @@ impl RoutingService {
         let Some((&first, &last)) = leg.nodes.first().zip(leg.nodes.last()) else {
             if let Some((secs, metres, to_b)) = self.direct(&leg.from, &leg.to) {
                 if leg.metres > 0.0 {
-                    out.push(Piece { seg: leg.from.seg, forward: to_b, secs, metres, to: end, node: None });
+                    out.push(Piece { seg: leg.from.seg, forward: to_b, secs, wait: 0.0, metres, to: end, node: None });
                 }
             }
             return out;
@@ -463,7 +471,10 @@ impl RoutingService {
         }
         for w in leg.nodes.windows(2) {
             if let Some((seg, forward)) = st.between(w[0], w[1]) {
-                out.push(piece(seg, forward, 1.0, st.position(w[1]), Some(w[1])));
+                let mut p = piece(seg, forward, 1.0, st.position(w[1]), Some(w[1]));
+                let edge = self.net.out(w[0]).filter(|e| e.0 == w[1]).map(|e| e.1).fold(f32::INFINITY, f32::min);
+                p.wait = if edge.is_finite() { (edge - p.secs).max(0.0) } else { 0.0 };
+                out.push(p);
             }
         }
         if leg.to.node.is_none() {
@@ -472,6 +483,11 @@ impl RoutingService {
             if part > 0.0 {
                 out.push(piece(leg.to.seg, to_b, part, end, None));
             }
+        }
+        // The rest was spent where the first stretch ends.
+        let known: f32 = out.iter().map(|p| p.secs + p.wait).sum();
+        if let Some(p) = out.first_mut().filter(|_| leg.secs - known > 0.05) {
+            p.wait += leg.secs - known;
         }
         out
     }

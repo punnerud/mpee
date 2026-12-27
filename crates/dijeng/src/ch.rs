@@ -54,37 +54,6 @@ pub fn set_stall(enabled: bool) -> bool {
     STALL_ON.swap(enabled, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Stall-on-demand check for a node `u` popped at distance `d` in a search
-/// whose distance array is `dist`: if some already-reached HIGHER-ranked
-/// neighbour `x` with an edge x→u (in this search's direction) proves
-/// `dist[x] + w(x→u) < d`, then `d` is not the start of any shortest
-/// up-then-down path and u's expansion can be skipped entirely.
-///
-/// The edges "into u from higher rank" in the forward search are exactly u's
-/// UPWARD arcs in the *transposed* graph (and vice versa) — so the caller
-/// passes the opposite-direction graph. Untouched neighbours sit at INF and
-/// `INF + w` is never `< d`, so no touched-tracking is needed here. The
-/// pruning is exact (classic CH stall-on-demand, Geisberger et al. 2008):
-/// distances are unchanged, only provably non-tight expansions are skipped.
-#[inline]
-fn stalled(
-    opposite: &CsrGraph,
-    up_count_opp: &[u32],
-    dist: &[f32],
-    u: u32,
-    d: f32,
-) -> bool {
-    let s = opposite.head[u as usize] as usize;
-    let e = s + up_count_opp[u as usize] as usize;
-    for k in s..e {
-        let x = opposite.edge_to[k];
-        if dist[x as usize] + opposite.edge_w[k] < d {
-            return true;
-        }
-    }
-    false
-}
-
 /// The fully built Contraction Hierarchy.
 pub struct ContractionHierarchy {
     /// Augmented forward graph (originals + shortcuts), with every vertex's

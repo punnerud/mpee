@@ -32,6 +32,8 @@ pub struct RoutingService {
     pub streets: Streets,
     /// The plain road graph.
     pub net: Net,
+    /// Kinds of road (`streets::flag`) the hierarchy was built without.
+    pub exclude: u16,
     /// Nearest-node lookup for geocoding-only services without a street map.
     node_grid: Option<LatLonGrid>,
     /// Optional street-name sidecar, enabling offline geocoding. Forward
@@ -87,7 +89,7 @@ impl RoutingService {
 
     pub fn with_streets(ch: ContractionHierarchy, coords: Buffer<(f32, f32)>, net: Net, streets: Streets) -> Self {
         let inv_perm = inverse(&ch.perm).into();
-        Self { ch: Some(ch), coords, inv_perm, streets, net, node_grid: None, names: None, addresses: None }
+        Self { ch: Some(ch), coords, inv_perm, streets, net, exclude: 0, node_grid: None, names: None, addresses: None }
     }
 
     /// Open the caches `mpee build` made from a map: `<map>.pp`, `<map>.ch` and
@@ -95,6 +97,17 @@ impl RoutingService {
     #[cfg(feature = "native")]
     pub fn open_map(map: &str) -> std::io::Result<Self> {
         Self::open(format!("{map}.pp").as_ref(), Some(format!("{map}.ch").as_ref()))
+    }
+
+    /// The map without some kinds of road (`streets::flag`), if a hierarchy for
+    /// that has been made (`build::contract`). Shares its memory-mapped files
+    /// with the full map.
+    #[cfg(feature = "native")]
+    pub fn open_excluding(map: &str, exclude: u16) -> std::io::Result<Self> {
+        let ch = crate::streets::excluding_path(map, exclude);
+        let mut svc = Self::open(format!("{map}.pp").as_ref(), Some(ch.as_ref()))?;
+        svc.exclude = exclude;
+        Ok(svc)
     }
 
     /// Like [`open_map`](Self::open_map), given the files; sidecars are looked
@@ -170,6 +183,7 @@ impl RoutingService {
             inv_perm: Vec::new().into(),
             streets: Streets::default(),
             net: Net::default(),
+            exclude: 0,
             node_grid,
             names: None,
             addresses: None,

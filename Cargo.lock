@@ -1348,6 +1348,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mpee-osrm"
+version = "0.1.0"
+dependencies = [
+ "brooom",
+ "dijeng",
+ "flate2",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "mpee-py"
 version = "0.5.0"
 dependencies = [
