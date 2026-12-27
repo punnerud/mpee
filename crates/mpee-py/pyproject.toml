@@ -4,13 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "mpee"
-version = "0.5.0"
-description = "MPEE — offline route calculations and optimization. A self-contained Rust routing + VRP engine you drive from Python or the `mpee` CLI: point-to-point routes, N×N tables, and multi-vehicle delivery optimization, all offline from a downloaded map."
+version = "0.5.1"
+description = "MPEE — offline route calculations and optimization. A self-contained Rust routing + VRP engine you drive from Python or the `mpee` CLI: point-to-point routes, N×N tables, and multi-vehicle delivery optimization, all offline from a downloaded map. Also a drop-in replacement for OSRM."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
 authors = [{ name = "Morten Punnerud-Engelstad", email = "morten@punnerud.net" }]
-keywords = ["routing", "vrp", "optimization", "dijkstra", "logistics", "osm", "offline", "pyo3", "rust"]
+keywords = ["routing", "vrp", "optimization", "dijkstra", "logistics", "osm", "offline", "osrm", "geocoding", "pyo3", "rust"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "License :: OSI Approved :: MIT License",
@@ -26,6 +26,8 @@ mpee = "mpee.cli:main"
 [project.urls]
 Homepage = "https://github.com/punnerud/mpee"
 Repository = "https://github.com/punnerud/mpee"
+Documentation = "https://github.com/punnerud/mpee/blob/main/docs/osrm.md"
+Issues = "https://github.com/punnerud/mpee/issues"
 
 [tool.maturin]
 features = ["pyo3/extension-module"]

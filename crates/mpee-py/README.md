@@ -12,7 +12,8 @@ data leaving your machine:
 - 🚚 **Multi-vehicle optimization (VRP)** — best routes for *N* vehicles over your own stops, with capacities.
 - 🔎 **Offline geocoding** — address ⇄ coordinate down to the house number (`addr:*` nodes, building centroids, interpolation ways), plus street-crossing lookup, reusing the same cache (no extra index).
 - 🗺️ **Bring your own area** — any OpenStreetMap extract sized to where you operate (a city, a region). Not a route-anywhere-on-Earth offline map: one downloaded area, one cache.
-- ⚡ **Fast & small** — a Rust engine (CH routing + `brooom` VRP solver) using CPU **and** GPU; the engine itself is under ~50 MB (the map cache scales with the area).
+- 🔁 **Drop-in for OSRM** — the same HTTP API, `osrm-*` tools and Python module (`from mpee import osrm`), on the same maps. [Jump to it](#instead-of-osrm).
+- ⚡ **Fast & small** — a Rust engine (CH routing + `brooom` VRP solver) on all CPU cores, with optional GPU use (`use_gpu=True`); the engine itself is under ~50 MB (the map cache scales with the area).
 
 The engine is built from two Rust crates — `dijeng` (contraction-hierarchy
 routing) and `brooom` (the VRP solver). Together they solve a
@@ -53,8 +54,9 @@ are rebuilt automatically.
 
 **What a car route respects:** one-ways, `no_*`/`only_*` turn restrictions (via
 a node or a way), access tags (private/destination roads are used to reach an
-address on them, never to cut through), barriers such as bollards, and U-turns
-only at dead ends when avoiding a banned turn. Travel times assume 80 % of the
+address on them, never to cut through), and barriers such as bollards. It turns
+round only at dead ends and closed barriers, not in the middle of a road or at a
+stop, unless there is no other way on. Travel times assume 80 % of the
 speed limit plus a short wait at signals, like OSRM's car profile. **Not
 modelled:** time-dependent (`:conditional`) rules, delay per turn, live traffic,
 ferries, and vehicle height/weight limits.
@@ -72,10 +74,10 @@ ferries, and vehicle height/weight limits.
 mpee route 51.5080,-0.1281 51.5138,-0.0984 --cache data/greater-london-latest.osm.pbf
 ```
 ```
-distance: 2.38 km
-duration: 4.4 min
-from (snapped): (51.50753, -0.12802)
-to   (snapped): (51.51328, -0.09844)
+distance: 2.48 km
+duration: 6.7 min
+from (snapped): (51.50753, -0.12801)  [52 m from input]
+to   (snapped): (51.51328, -0.09844)  [58 m from input]
 ```
 
 ## 3. Optimize a delivery run over many stops
@@ -87,10 +89,10 @@ mpee optimize --stops stops.txt --vehicles 5 --capacity 20 \
 ```
 ```
 stops: 50  vehicles used: 3/5  unassigned: 0
-total: 60.0 km, 115 min  (solved in 4.6s)
-  vehicle 1: 14 stops, 17.2 km, 33 min
-  vehicle 2: 16 stops, 19.3 km, 37 min
-  vehicle 4: 20 stops, 23.5 km, 45 min
+total: 106.8 km, 264 min  (solved in 4.8s)
+  vehicle 2: 20 stops, 41.9 km, 103 min
+  vehicle 4: 10 stops, 28.5 km, 71 min
+  vehicle 5: 20 stops, 36.5 km, 91 min
 ```
 
 Tune the fleet with `--vehicles` and `--capacity`; bound the search with
@@ -99,7 +101,8 @@ centroid of the stops).
 
 ## 4. Geocoding — streets *and* house numbers
 
-`mpee build` writes two small, deletable sidecars next to the cache: `.names`
+`mpee build` writes two small sidecars for this next to the cache, which you can
+delete if you only need routes: `.names`
 (street names) and `.addr` (house numbers, from OSM `addr:*` nodes, building
 centroids, and interpolation ways). The same area then answers address ⇄
 coordinate lookups — offline, with **no separate index**. Reverse reuses the
@@ -108,23 +111,23 @@ street's numbers.
 
 ```bash
 # coordinate → nearest full address (house number when available)
-mpee reverse 51.5080,-0.1281 --cache data/greater-london.osm.pbf
-#  → Baker Street 221B, NW1 London
+mpee reverse 51.52376,-0.15847 --cache data/greater-london-latest.osm.pbf
+#  → Baker Street 221B, NW1 6XE London
 
 # "Street number" → coordinate (the number is split off automatically)
-mpee geocode "Baker Street 221B" --cache data/greater-london.osm.pbf
-#  → Baker Street 221B, NW1 London
-#  → 51.5237,-0.1585
+mpee geocode "Baker Street 221B" --cache data/greater-london-latest.osm.pbf
+#  → Baker Street 221B, NW1 6XE London
+#  → 51.523762,-0.158474
 # a missing number returns the nearest one on the street, flagged "(approx)".
 
 # street only (no number) → street-level coordinate, as before
-mpee geocode "Baker Street" --cache data/greater-london.osm.pbf
-#  → 51.522072,-0.157497
+mpee geocode "Baker Street" --cache data/greater-london-latest.osm.pbf
+#  → 51.516361,-0.154911
 
 # where two streets cross → one LAT,LON per shared node (may be several)
-mpee crossing "Oxford Street" "Regent Street" --cache data/greater-london.osm.pbf
+mpee crossing "Oxford Street" "Regent Street" --cache data/greater-london-latest.osm.pbf
 #  → Oxford Street × Regent Street: 4 match(es)   (Oxford Circus)
-#  → 51.515244,-0.141946
+#  → 51.515293,-0.142072
 #  → ...
 ```
 
@@ -204,7 +207,7 @@ r.bbox()                      # coverage of the loaded map
 # route's stops to route_via() for the path and time actually driven.
 
 # Geocoding (offline, if a .names sidecar was built — see CLI section 4):
-r.reverse(51.5080, -0.1281)                  # → "Trafalgar Square" (or None)
+r.reverse(51.5080, -0.1281)                  # → "Trafalgar Square 60-61, WC2N 5DS London" (or None)
 r.geocode("Baker Street")                    # → {"name": ..., "lat": ..., "lon": ...} (or None)
 r.geocode("Munkegata", near=(63.43, 10.40))  # multi-city: nearest match to the point
 r.intersection("Oxford Street", "Regent Street")  # → [{"lat": ..., "lon": ...}, ...] crossings
@@ -385,8 +388,50 @@ plan = r.solve(json.dumps({"vehicles": vehicles, "jobs": jobs}), time_limit_s=5.
 ```
 
 Every driver starts and ends at their own depot, deliveries land on their
-scheduled day, and each route stays inside the 8-hour shift. Drop a job's
+scheduled day, and each route stays inside the shift. Drop a job's
 `time_windows` to let the optimizer place it on whatever day is cheapest.
+
+---
+
+## Instead of OSRM
+
+Have something written for [OSRM](https://project-osrm.org)? It keeps working,
+with the same requests and the same form of answers. A cache from `mpee build`
+is already a map for it.
+
+```python
+from mpee import osrm                              # was: import osrm
+
+engine = osrm.OSRM("data/greater-london-latest.osm.pbf")
+A, B = (-0.1281, 51.5080), (-0.0984, 51.5138)      # (lon, lat) here, as in OSRM
+engine.Route(osrm.RouteParameters(coordinates=[A, B], steps=True))
+engine.Table(osrm.TableParameters(coordinates=[A, B]))
+```
+
+`Nearest`, `Match`, `Trip` and `Tile` are there too. So are the server and the
+other tools, with OSRM's own options:
+
+```bash
+mpee osrm-extract -p car.lua london.osm.pbf && mpee osrm-contract london.osrm
+mpee osrm-routed london.osrm                       # http://127.0.0.1:5000
+curl 'http://127.0.0.1:5000/route/v1/driving/-0.1281,51.5080;-0.0984,51.5138'
+```
+
+Beyond OSRM, on the same engine:
+
+```python
+m = engine.Matrix(places)                          # stays compressed in memory
+m[0, 1]; m[0]; m.save("seconds.mtz")               # one cell; a row; a file
+engine.Isochrone(A, contours=(300, 600))           # GeoJSON: how far in 5 and 10 min
+engine.Optimize({"vehicles": [{"id": 1, "start": A, "end": A}],
+                 "jobs": [{"id": 1, "location": B}]}, time_limit=1)
+```
+
+Large tables are where it gains most: 1000 × 1000 places in London took 58 ms
+against 1.1 s for OSRM 6.0. Most other requests are faster too; a few, such as
+alternative routes, are a draw. Turns have no price by angle, and Lua profiles
+other than the stock ones are not supported.
+**[Guide, all measurements and differences](https://github.com/punnerud/mpee/blob/main/docs/osrm.md)**
 
 ---
 

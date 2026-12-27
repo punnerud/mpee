@@ -202,7 +202,7 @@ def cmd_reverse(args) -> int:
     r = _open_router(_resolve_pp(args))   # geocoding-only: no .ch loaded
     if not r.has_names():
         raise SystemExit(
-            f"error: no .names sidecar next to {pp} — rebuild the cache "
+            "error: no .names sidecar next to the cache — rebuild the cache "
             "(`mpee build`) with this version to enable geocoding")
     name = r.reverse(args.point[0], args.point[1])
     if args.json:
@@ -216,7 +216,7 @@ def cmd_geocode(args) -> int:
     r = _open_router(_resolve_pp(args))   # geocoding-only: no .ch loaded
     if not r.has_names():
         raise SystemExit(
-            f"error: no .names sidecar next to {pp} — rebuild the cache "
+            "error: no .names sidecar next to the cache — rebuild the cache "
             "(`mpee build`) with this version to enable geocoding")
     near = _latlon(args.near) if args.near else None
     hit = r.geocode(args.query, near=near)
@@ -225,7 +225,9 @@ def cmd_geocode(args) -> int:
     if args.json:
         print(json.dumps(hit))
         return 0
-    print(hit["name"])
+    line = " ".join(filter(None, [hit["name"], hit.get("housenumber")]))
+    town = " ".join(filter(None, [hit.get("postcode"), hit.get("city")]))
+    print(line + (f", {town}" if town else "") + (" (approx)" if hit.get("approximate") else ""))
     print(f"{hit['lat']:.6f},{hit['lon']:.6f}")
     return 0
 
@@ -234,7 +236,7 @@ def cmd_crossing(args) -> int:
     r = _open_router(_resolve_pp(args))   # geocoding-only: no .ch loaded
     if not r.has_names():
         raise SystemExit(
-            f"error: no .names sidecar next to {pp} — rebuild the cache "
+            "error: no .names sidecar next to the cache — rebuild the cache "
             "(`mpee build`) with this version to enable geocoding")
     near = _latlon(args.near) if args.near else None
     hits = r.intersection(args.a, args.b, near=near, radius_km=args.radius_km)
