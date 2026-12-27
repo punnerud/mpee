@@ -111,26 +111,29 @@ pub fn contract(map: &str, exclude: u16) -> Result<PathBuf, String> {
     let streets = crate::streets::Streets::load_mmap(format!("{map}.streets").as_ref(), pp.graph.n)
         .map_err(|e| format!("{map}.streets: {e}"))?;
     let (g, dist) = (&pp.graph, &pp.edge_dist);
-    let (mut head, mut to, mut w, mut d) = (vec![0u32], Vec::new(), Vec::new(), Vec::new());
-    for u in 0..g.n {
-        for k in g.head[u] as usize..g.head[u + 1] as usize {
-            let v = g.edge_to[k];
-            let off = !g.edge_w[k].is_finite()
-                || exclude != 0
-                && dist[k] != 0.0
-                && streets.between(u as u32, v).is_some_and(|(s, _)| streets.flags(s) & exclude != 0);
-            if !off {
-                to.push(v);
-                w.push(g.edge_w[k]);
-                d.push(dist[k]);
+    let j = if exclude == 0 && g.edge_w.iter().all(|w| w.is_finite()) {
+        crate::junctions::Junctions::new(g, &pp.reverse, dist)
+    } else {
+        let (mut head, mut to, mut w, mut d) = (vec![0u32], Vec::new(), Vec::new(), Vec::new());
+        for u in 0..g.n {
+            for k in g.head[u] as usize..g.head[u + 1] as usize {
+                let v = g.edge_to[k];
+                let off = !g.edge_w[k].is_finite()
+                    || exclude != 0
+                        && dist[k] != 0.0
+                        && streets.between(u as u32, v).is_some_and(|(s, _)| streets.flags(s) & exclude != 0);
+                if !off {
+                    to.push(v);
+                    w.push(g.edge_w[k]);
+                    d.push(dist[k]);
+                }
             }
+            head.push(to.len() as u32);
         }
-        head.push(to.len() as u32);
-    }
-    let graph = crate::graph::CsrGraph { n: g.n, head: head.into(), edge_to: to.into(), edge_w: w.into() };
-    let (rev, _) = crate::bidir::transpose_with_dist(&graph, &d);
-    let j = crate::junctions::Junctions::new(&graph, &rev, &d);
-    drop((graph, rev, d));
+        let graph = crate::graph::CsrGraph { n: g.n, head: head.into(), edge_to: to.into(), edge_w: w.into() };
+        let (rev, _) = crate::bidir::transpose_with_dist(&graph, &d);
+        crate::junctions::Junctions::new(&graph, &rev, &d)
+    };
     let first = regions(map);
     let mut h = if first.len() > 1 {
         let region: Vec<u32> = j.kept.iter().map(|&v| first.partition_point(|&f| f <= v) as u32 - 1).collect();
