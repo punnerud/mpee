@@ -56,11 +56,7 @@ impl Engine {
         let ch = dijeng::cache_ch::load_bytes(ch).map_err(err_to_js)?;
         let n = pp.coords.as_slice().len();
         let coords = Buffer::from(pp.coords.as_slice().to_vec());
-        // Keep the plain road adjacency (same node order as coords) so a whole
-        // street can be drawn via `street_segments`.
-        let road_graph = pp.graph;
         let mut routing = RoutingService::new(ch, coords);
-        routing.set_road_graph(road_graph);
         if !names.is_empty() {
             match dijeng::names::NameTable::load_bytes(names, n) {
                 Ok(nt) => routing.set_names(nt),

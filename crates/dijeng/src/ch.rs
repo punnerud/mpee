@@ -901,11 +901,11 @@ pub fn matrix_with_dist_chunked<F>(
     srcs: &[u32],
     dsts: &[u32],
     src_chunk: usize,
-    on_chunk: F,
+    mut on_chunk: F,
 ) where
     F: FnMut(usize, usize, &[f32], &[f32]),
 {
-    mmm::stream(&mmm::Plan::new(ch, &Ends::nodes(srcs), &Ends::nodes(dsts)), src_chunk, on_chunk);
+    mmm::stream(&mmm::Plan::new(ch, &Ends::nodes(srcs), &Ends::nodes(dsts)), src_chunk, |a, b, d, m| on_chunk(a, b, d, m));
 }
 
 /// Many-to-many times only.

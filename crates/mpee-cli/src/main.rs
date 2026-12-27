@@ -566,11 +566,7 @@ fn cmd_build(pbf: &Path, profile: &str, progress: bool, force: bool, keep_csr: b
 // -------------------------------------------------------------------------
 
 fn cmd_route(from: (f64, f64), to: (f64, f64), ch_path: &Path, pp_path: &Path) -> Result<()> {
-    let pp = dijeng::cache_pp::load_mmap(pp_path)
-        .with_context(|| format!("load PP cache {}", pp_path.display()))?;
-    let ch = dijeng::cache_ch::load_mmap(ch_path)
-        .with_context(|| format!("load CH cache {}", ch_path.display()))?;
-    let svc = dijeng::routing::RoutingService::new(ch, pp.coords);
+    let svc = dijeng::routing::RoutingService::open(pp_path, Some(ch_path))?;
 
     let resp = svc
         .route(from.0 as f32, from.1 as f32, to.0 as f32, to.1 as f32)
@@ -604,35 +600,7 @@ fn cmd_route(from: (f64, f64), to: (f64, f64), ch_path: &Path, pp_path: &Path) -
 /// never routes, so we skip the largest file), attaching the `.names` sidecar
 /// derived from the PP path when present.
 fn load_geocoder(pp_path: &Path) -> Result<dijeng::routing::RoutingService> {
-    let pp = dijeng::cache_pp::load_mmap(pp_path)
-        .with_context(|| format!("load PP cache {}", pp_path.display()))?;
-    let n = pp.coords.as_slice().len();
-    let mut svc = dijeng::routing::RoutingService::new_geocoding(pp.coords);
-
-    let pp_str = pp_path.to_string_lossy();
-    let names_path = pp_str
-        .strip_suffix(".pp")
-        .map(|b| format!("{b}.names"))
-        .unwrap_or_else(|| format!("{pp_str}.names"));
-    if Path::new(&names_path).is_file() {
-        match dijeng::names::NameTable::load_mmap(&names_path, n) {
-            Ok(nt) => svc.set_names(nt),
-            Err(e) => eprintln!("WARN: ignoring names sidecar {names_path}: {e}"),
-        }
-    }
-
-    // Optional house-number address sidecar (missing ⇒ street-only geocoding).
-    let addr_path = pp_str
-        .strip_suffix(".pp")
-        .map(|b| format!("{b}.addr"))
-        .unwrap_or_else(|| format!("{pp_str}.addr"));
-    if Path::new(&addr_path).is_file() {
-        match dijeng::addresses::AddressIndex::load_mmap(&addr_path) {
-            Ok(ai) => svc.set_addresses(ai),
-            Err(e) => eprintln!("WARN: ignoring address sidecar {addr_path}: {e}"),
-        }
-    }
-    Ok(svc)
+    Ok(dijeng::routing::RoutingService::open(pp_path, None)?)
 }
 
 /// Format an address hit as "Street 42, 0123 City".
@@ -769,15 +737,13 @@ fn cmd_solve(
     // 2. mmap-load the dijeng caches (~20 µs each regardless of size).
     eprintln!("[2/5] mmap CH {}", ch_path.display());
     let t = std::time::Instant::now();
-    let pp = dijeng::cache_pp::load_mmap(pp_path)
-        .with_context(|| format!("load PP cache {}", pp_path.display()))?;
-    let ch = dijeng::cache_ch::load_mmap(ch_path)
-        .with_context(|| format!("load CH cache {}", ch_path.display()))?;
+    let svc = dijeng::routing::RoutingService::open(pp_path, Some(ch_path))?;
+    let graph = &svc.hierarchy().expect("opened with a hierarchy").graph_fwd;
     eprintln!(
         "      loaded in {:.2} ms (graph_n={}, edges={})",
         t.elapsed().as_secs_f64() * 1000.0,
-        ch.graph_fwd.n,
-        ch.graph_fwd.head.last().copied().unwrap_or(0),
+        graph.n,
+        graph.head.last().copied().unwrap_or(0),
     );
 
     // 3. Collect every (lat, lon) referenced by the problem: vehicles first
@@ -795,7 +761,7 @@ fn cmd_solve(
         use dijeng::budget::{fmt_bytes, plan_for_budget_with_n_src, MatrixBudget};
         let budget = MatrixBudget {
             max_bytes: matrix_budget_mb * 1024 * 1024,
-            graph_n: ch.graph_fwd.n as u32,
+            graph_n: graph.n as u32,
             bytes_per_output_cell: 8,
         };
         let plan = plan_for_budget_with_n_src(&budget, n_points as u32, n_points as u32);
@@ -817,7 +783,6 @@ fn cmd_solve(
             "[4/5] dijeng::matrix_with_distance in-memory ({n_points}×{n_points}, no budget cap)"
         );
     }
-    let svc = dijeng::routing::RoutingService::new(ch, pp.coords);
     let t = std::time::Instant::now();
     let (durations, distances, snap_src, _snap_dst) = svc.matrix_with_distance_budgeted_mapped(
         &coords_latlon,

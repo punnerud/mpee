@@ -35,6 +35,7 @@ pub mod osm;
 pub mod osm_profile;
 #[cfg(feature = "native")]
 pub mod paged;
+pub mod places;
 pub mod polyline;
 #[cfg(feature = "native")]
 pub mod preprocess;
@@ -57,6 +58,7 @@ pub mod isochrone;
 // RoutingService::trip is native-gated.
 #[cfg(feature = "native")]
 pub mod matching;
+pub mod streets;
 pub mod trip;
 pub mod turns;
 pub mod wordladder;

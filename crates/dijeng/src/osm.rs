@@ -10,10 +10,18 @@ use crate::addresses::AddrRec;
 use crate::cache;
 use crate::graph::CsrGraph;
 use crate::osm_profile::{kmh_to_mps, parse_maxspeed, surface_cap_kmh, Profile, ProfileSpec};
+use crate::streets::{self, flag};
 use osmpbf::{BlobDecode, BlobReader, Element, ElementReader};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+/// Latitude and longitude as stored in OSM: 1e-7 degrees.
+type Pos = (i32, i32);
+
+fn degrees(p: Pos) -> (f32, f32) {
+    ((p.0 as f64 / 1e7) as f32, (p.1 as f64 / 1e7) as f32)
+}
 
 /// Address tags collected from one OSM element (`addr:*`).
 #[derive(Clone, Default)]
@@ -49,7 +57,7 @@ impl NodeAddr {
 #[derive(Default)]
 struct ParseAcc {
     ways: Vec<WayRec>,
-    nodes: Vec<(i64, f32, f32)>,
+    nodes: Vec<(i64, i32, i32)>,
     /// Nodes carrying `addr:*` (id + tags); coords resolved later from the map.
     addr_nodes: Vec<(i64, NodeAddr)>,
     /// Building/area ways with `addr:housenumber`+`addr:street` (centroid later).
@@ -102,7 +110,7 @@ fn resolve_addresses(
     addr_nodes: Vec<(i64, NodeAddr)>,
     way_addrs: Vec<(Vec<i64>, NodeAddr)>,
     interp_ways: Vec<(Vec<i64>, Box<str>)>,
-    node_coords: &HashMap<i64, (f32, f32)>,
+    node_coords: &HashMap<i64, Pos>,
 ) -> Vec<AddrRec> {
     let mk = |lat: f32, lon: f32, hn: &str, st: &str, a: &NodeAddr| AddrRec {
         lat,
@@ -118,7 +126,8 @@ fn resolve_addresses(
     // Standalone address nodes.
     for (id, a) in &addr_nodes {
         if let (Some(hn), Some(st)) = (&a.housenumber, &a.street) {
-            if let Some(&(lat, lon)) = node_coords.get(id) {
+            if let Some(&p) = node_coords.get(id) {
+                let (lat, lon) = degrees(p);
                 out.push(mk(lat, lon, hn, st, a));
             }
         }
@@ -134,7 +143,8 @@ fn resolve_addresses(
                     continue; // skip the repeated closing ref
                 }
                 last = Some(*r);
-                if let Some(&(lat, lon)) = node_coords.get(r) {
+                if let Some(&p) = node_coords.get(r) {
+                    let (lat, lon) = degrees(p);
                     sx += lat as f64;
                     sy += lon as f64;
                     k += 1;
@@ -156,7 +166,7 @@ fn resolve_addresses(
             .filter_map(|r| {
                 let a = *node_addr.get(r)?;
                 let n = leading_int(a.housenumber.as_deref()?)?;
-                let c = *node_coords.get(r)?;
+                let c = degrees(*node_coords.get(r)?);
                 Some((n, c, a))
             })
             .collect();
@@ -298,7 +308,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
             for elem in block.elements() {
                 match elem {
                     Element::Node(n) => {
-                        acc.nodes.push((n.id(), n.lat() as f32, n.lon() as f32));
+                        acc.nodes.push((n.id(), n.decimicro_lat(), n.decimicro_lon()));
                         let mut a = NodeAddr::default();
                         for (k, v) in n.tags() {
                             NodeAddr::read(k, v, &mut a);
@@ -311,7 +321,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
                         }
                     }
                     Element::DenseNode(n) => {
-                        acc.nodes.push((n.id(), n.lat() as f32, n.lon() as f32));
+                        acc.nodes.push((n.id(), n.decimicro_lat(), n.decimicro_lon()));
                         let mut a = NodeAddr::default();
                         for (k, v) in n.tags() {
                             NodeAddr::read(k, v, &mut a);
@@ -360,7 +370,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
 
     // Build HashMap for coordinate lookup.
     let t2 = std::time::Instant::now();
-    let mut node_coords: HashMap<i64, (f32, f32)> = HashMap::with_capacity(nodes.len());
+    let mut node_coords: HashMap<i64, Pos> = HashMap::with_capacity(nodes.len());
     for (id, lat, lon) in nodes {
         node_coords.insert(id, (lat, lon));
     }
@@ -372,7 +382,9 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
 
     let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &node_coords);
     println!("[osm] addresses: {} points (nodes + way centroids + interpolation)", addresses.len());
-    finalize_csr(ways, node_coords, addresses, obstacles, restrictions)
+    let mut parse = finalize_csr(ways, node_coords, addresses, obstacles, restrictions)?;
+    parse.streets.data_version = data_version(path);
+    Ok(parse)
 }
 
 /// Single-pass parse: collect all node coordinates + drivable ways.
@@ -388,7 +400,7 @@ pub fn load_osm_routing<P: AsRef<Path>>(
     // We collect ALL nodes in one large HashMap. That's greedy memory use —
     // for London ~5-10M nodes × 16 bytes ≈ 80-160 MB — but it lets us
     // read the file in a single pass.
-    let mut node_coords: HashMap<i64, (f32, f32)> = HashMap::with_capacity(8_000_000);
+    let mut node_coords: HashMap<i64, Pos> = HashMap::with_capacity(8_000_000);
     let mut ways: Vec<WayRec> = Vec::with_capacity(300_000);
     let mut addr_nodes: Vec<(i64, NodeAddr)> = Vec::new();
     let mut way_addrs: Vec<(Vec<i64>, NodeAddr)> = Vec::new();
@@ -405,7 +417,7 @@ pub fn load_osm_routing<P: AsRef<Path>>(
         .for_each(|elem| match elem {
             Element::Node(n) => {
                 total_nodes += 1;
-                node_coords.insert(n.id(), (n.lat() as f32, n.lon() as f32));
+                node_coords.insert(n.id(), (n.decimicro_lat(), n.decimicro_lon()));
                 let mut a = NodeAddr::default();
                 for (k, v) in n.tags() {
                     NodeAddr::read(k, v, &mut a);
@@ -419,7 +431,7 @@ pub fn load_osm_routing<P: AsRef<Path>>(
             }
             Element::DenseNode(n) => {
                 total_nodes += 1;
-                node_coords.insert(n.id(), (n.lat() as f32, n.lon() as f32));
+                node_coords.insert(n.id(), (n.decimicro_lat(), n.decimicro_lon()));
                 let mut a = NodeAddr::default();
                 for (k, v) in n.tags() {
                     NodeAddr::read(k, v, &mut a);
@@ -462,7 +474,9 @@ pub fn load_osm_routing<P: AsRef<Path>>(
 
     let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &node_coords);
     println!("[osm] addresses: {} points (nodes + way centroids + interpolation)", addresses.len());
-    finalize_csr(ways, node_coords, addresses, obstacles, restrictions)
+    let mut parse = finalize_csr(ways, node_coords, addresses, obstacles, restrictions)?;
+    parse.streets.data_version = data_version(path);
+    Ok(parse)
 }
 
 /// Everything one OSM parse produces: the routing graph + per-edge distances,
@@ -476,11 +490,29 @@ pub struct OsmParse {
     pub name_pool: Vec<String>,
     pub street_nodes: Vec<Vec<u32>>,
     pub addresses: Vec<AddrRec>,
+    /// Road segments and way attributes for the `.streets` sidecar.
+    pub streets: streets::Parsed,
+}
+
+/// When the OSM data was current, from the file header (`""` if unknown).
+fn data_version(path: &Path) -> String {
+    let header = BlobReader::from_path(path).ok().and_then(|mut r| r.next()?.ok()?.to_headerblock().ok());
+    let Some(t) = header.and_then(|h| h.osmosis_replication_timestamp()) else { return String::new() };
+    // Days → civil date (Howard Hinnant's algorithm).
+    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    let z = days + 719_468;
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + z.div_euclid(146_097) * 400 + (m <= 2) as i64;
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
 fn finalize_csr(
     ways: Vec<WayRec>,
-    node_coords: HashMap<i64, (f32, f32)>,
+    node_coords: HashMap<i64, Pos>,
     addresses: Vec<AddrRec>,
     obstacles: Vec<(i64, Obstacle)>,
     restrictions: Vec<Restriction>,
@@ -507,7 +539,38 @@ fn finalize_csr(
     let signals: HashSet<i64> =
         obstacles.iter().filter(|(_, o)| *o == Obstacle::Signals).map(|(id, _)| *id).collect();
     let mut dropped = 0usize;
-    for WayRec { refs, oneway, speed_mps, name: wname, local_only: local, .. } in &ways {
+    let mut st = streets::Parsed::default();
+    let (mut clockwise, mut counter) = (0u32, 0u32);
+    for way in &ways {
+        let WayRec { refs, oneway, speed_mps, name: wname, local_only: local, .. } = way;
+        let way_idx = st.way_id.len() as u32;
+        st.way_id.push(way.id);
+        st.way_flags.push(way.flags);
+        st.way_class.push(way.class);
+        let [reference, dest, exits, pron, fwd, bwd] = way.texts.clone();
+        st.way_text.push([wname.clone(), reference, dest, exits, pron, fwd, bwd]);
+        let mut speed_mps = *speed_mps;
+        if let Some(secs) = way.duration_s {
+            // A timetable beats any assumed speed.
+            let p: Vec<_> = refs.iter().filter_map(|r| node_coords.get(r)).map(|&p| degrees(p)).collect();
+            let len: f32 = p.windows(2).map(|w| haversine_m(w[0].0, w[0].1, w[1].0, w[1].1)).sum();
+            let v = (len / secs).max(0.1);
+            speed_mps = (v, v);
+        }
+        if way.flags & (flag::ROUNDABOUT | flag::CIRCULAR) != 0 && refs.len() > 3 && refs.first() == refs.last() {
+            // Traffic circulates clockwise where people drive on the left.
+            let p: Vec<_> = refs.iter().filter_map(|r| node_coords.get(r)).collect();
+            let o = *p[0];
+            let area: f64 = p
+                .windows(2)
+                .map(|w| {
+                    let d = |q: &Pos| ((q.1 - o.1) as f64, (q.0 - o.0) as f64);
+                    let ((x0, y0), (x1, y1)) = (d(w[0]), d(w[1]));
+                    x0 * y1 - x1 * y0
+                })
+                .sum();
+            if (area < 0.0) != matches!(oneway, OneWay::Backward) { clockwise += 1 } else { counter += 1 }
+        }
         // Intern this way's street name once.
         let wname_id: u32 = match wname {
             Some(s) => {
@@ -529,9 +592,11 @@ fn finalize_csr(
             let a_idx = match id_map.get(&win[0]) {
                 Some(&i) => i,
                 None => match node_coords.get(&win[0]) {
-                    Some(&xy) => {
+                    Some(&p) => {
                         let i = coords.len() as u32;
-                        coords.push(xy);
+                        coords.push(degrees(p));
+                        st.pos.push(((p.0 + 5).div_euclid(10), (p.1 + 5).div_euclid(10)));
+                        st.osm_id.push(win[0]);
                         node_name.push(NO_NAME);
                         id_map.insert(win[0], i);
                         i
@@ -545,9 +610,11 @@ fn finalize_csr(
             let b_idx = match id_map.get(&win[1]) {
                 Some(&i) => i,
                 None => match node_coords.get(&win[1]) {
-                    Some(&xy) => {
+                    Some(&p) => {
                         let i = coords.len() as u32;
-                        coords.push(xy);
+                        coords.push(degrees(p));
+                        st.pos.push(((p.0 + 5).div_euclid(10), (p.1 + 5).div_euclid(10)));
+                        st.osm_id.push(win[1]);
                         node_name.push(NO_NAME);
                         id_map.insert(win[1], i);
                         i
@@ -574,21 +641,25 @@ fn finalize_csr(
             if a_idx == b_idx {
                 continue;
             }
-            let (a_lat, a_lon) = coords[a_idx as usize];
-            let (b_lat, b_lon) = coords[b_idx as usize];
-            let dist_m = haversine_m(a_lat, a_lon, b_lat, b_lon).max(1e-3);
+            let (pa, pb) = (st.pos[a_idx as usize], st.pos[b_idx as usize]);
+            let dist_m = (streets::metres(pa, pb) as f32).max(1e-3);
             // Time to reach `to`, including the average wait if it is a signal.
-            let dur_s = |mps: f32, to: i64| {
-                (dist_m / mps).max(1e-4) + if signals.contains(&to) { SIGNAL_WAIT_S } else { 0.0 }
-            };
+            let wait = |to: i64| if signals.contains(&to) { SIGNAL_WAIT_S } else { 0.0 };
+            let mut secs = (f32::INFINITY, f32::INFINITY);
             if !matches!(oneway, OneWay::Backward) {
-                edges.push((a_idx, b_idx, dur_s(speed_mps.0, win[1]), dist_m));
+                secs.0 = (dist_m / speed_mps.0).max(1e-4);
+                edges.push((a_idx, b_idx, secs.0 + wait(win[1]), dist_m));
                 local_only.push(*local);
             }
             if !matches!(oneway, OneWay::Forward) {
-                edges.push((b_idx, a_idx, dur_s(speed_mps.1, win[0]), dist_m));
+                secs.1 = (dist_m / speed_mps.1).max(1e-4);
+                edges.push((b_idx, a_idx, secs.1 + wait(win[0]), dist_m));
                 local_only.push(*local);
             }
+            st.ends.push((a_idx, b_idx));
+            st.secs.push(secs);
+            st.metres.push(dist_m);
+            st.way.push(way_idx);
         }
     }
     println!(
@@ -611,6 +682,8 @@ fn finalize_csr(
     let n_roads = coords.len();
     let expanded = crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned);
     let edges = expanded.edges;
+    st.base = expanded.base.clone();
+    st.left_hand = clockwise > counter;
     for &b in &expanded.base[n_roads..] {
         coords.push(coords[b as usize]);
         node_name.push(node_name[b as usize]);
@@ -644,6 +717,7 @@ fn finalize_csr(
         name_pool,
         street_nodes,
         addresses,
+        streets: st,
     })
 }
 
@@ -665,7 +739,65 @@ struct WayRec {
     name: Option<Box<str>>,
     /// Only for reaching places on it (`access=private|destination|…`).
     local_only: bool,
+    /// `streets::flag` bits and road class.
+    flags: u16,
+    class: u8,
+    /// Ref, destinations, exits, pronunciation, lanes forward and backward.
+    texts: [Option<Box<str>>; 6],
+    /// `duration=*` of a ferry.
+    duration_s: Option<f32>,
 }
+
+/// Importance of a road, 0 (motorway) to 10; links share their road's class
+/// and are told apart by `flag::RAMP`.
+fn road_class(highway: &str) -> u8 {
+    match highway.trim_end_matches("_link") {
+        "motorway" => 0,
+        "trunk" => 1,
+        "primary" => 2,
+        "secondary" => 3,
+        "tertiary" => 4,
+        "unclassified" | "road" | "ferry" => 5,
+        "residential" => 6,
+        "living_street" => 7,
+        "service" => 8,
+        "track" => 9,
+        _ => 10,
+    }
+}
+
+/// `HH:MM`, `HH:MM:SS`, minutes, or ISO 8601 (`PT1H30M`) → seconds.
+fn parse_duration(v: &str) -> Option<f32> {
+    let secs = if let Some(iso) = v.strip_prefix("PT") {
+        let (mut sum, mut num) = (0.0, String::new());
+        for c in iso.chars() {
+            let unit = match c {
+                'H' => 3600.0,
+                'M' => 60.0,
+                'S' => 1.0,
+                _ => {
+                    num.push(c);
+                    continue;
+                }
+            };
+            sum += num.parse::<f32>().ok()? * unit;
+            num.clear();
+        }
+        sum
+    } else {
+        let p: Vec<f32> = v.split(':').map(|x| x.trim().parse()).collect::<Result<_, _>>().ok()?;
+        match p[..] {
+            [m] => m * 60.0,
+            [h, m] => h * 3600.0 + m * 60.0,
+            [h, m, s] => h * 3600.0 + m * 60.0 + s,
+            _ => return None,
+        }
+    };
+    (secs > 0.0).then_some(secs)
+}
+
+/// Assumed speed of a ferry without a `duration`.
+const FERRY_KMH: f32 = 5.0;
 
 /// Average delay at a traffic signal (OSRM's car profile uses the same).
 const SIGNAL_WAIT_S: f32 = 2.0;
@@ -726,9 +858,31 @@ fn read_way<'a>(
     let mut name = None;
     let mut surface = None;
     let mut access: Option<(usize, &str)> = None;
+    let (mut circular, mut toll, mut tunnel, mut ferry, mut duration) = (false, false, false, false, None);
+    let (mut refs_tag, mut int_ref, mut exits, mut pron) = (None, None, None, None);
+    // `destination`, `destination:ref`, each also per direction.
+    let mut dest: [[Option<&str>; 3]; 2] = Default::default();
+    let mut lanes: [Option<&str>; 3] = [None; 3];
     for (k, v) in tags {
         match k {
             "highway" => highway = Some(v),
+            "route" => ferry = v == "ferry",
+            "duration" => duration = parse_duration(v),
+            "toll" => toll = v == "yes",
+            "tunnel" => tunnel = v != "no",
+            "ref" => refs_tag = Some(v),
+            "int_ref" => int_ref = Some(v),
+            "junction:ref" => exits = Some(v),
+            "name:pronunciation" => pron = Some(v),
+            "destination" => dest[0][0] = Some(v),
+            "destination:forward" => dest[0][1] = Some(v),
+            "destination:backward" => dest[0][2] = Some(v),
+            "destination:ref" => dest[1][0] = Some(v),
+            "destination:ref:forward" => dest[1][1] = Some(v),
+            "destination:ref:backward" => dest[1][2] = Some(v),
+            "turn:lanes" => lanes[0] = Some(v),
+            "turn:lanes:forward" => lanes[1] = Some(v),
+            "turn:lanes:backward" => lanes[2] = Some(v),
             "maxspeed" => limit = parse_maxspeed(v),
             "maxspeed:forward" => limit_fwd = parse_maxspeed(v),
             "maxspeed:backward" => limit_bwd = parse_maxspeed(v),
@@ -742,7 +896,10 @@ fn read_way<'a>(
             }
             "oneway:bicycle" if mode == Profile::Bicycle => oneway_mode = parse_oneway(v),
             "oneway:foot" if mode == Profile::Foot => oneway_mode = parse_oneway(v),
-            "junction" => roundabout = v == "roundabout",
+            "junction" => {
+                roundabout = v == "roundabout";
+                circular = v == "circular";
+            }
             // A square, not a road along its outline.
             "area" if v == "yes" && is_motor(mode) => return None,
             _ => {
@@ -754,10 +911,12 @@ fn read_way<'a>(
             }
         }
     }
-    let highway = highway?;
-    if !profile.accepts(highway) {
-        return None;
-    }
+    let highway = match highway {
+        Some(h) if profile.accepts(h) => h,
+        None if ferry => "ferry",
+        _ => return None,
+    };
+    let ferry = highway == "ferry";
     let local_only = match access.map(|(_, v)| v) {
         Some("private" | "destination" | "customers" | "delivery" | "residents" | "permit") => true,
         Some(
@@ -766,7 +925,7 @@ fn read_way<'a>(
         ) => return None,
         _ => false,
     };
-    let implied = if highway == "motorway" || highway == "motorway_link" || roundabout {
+    let implied = if highway == "motorway" || highway == "motorway_link" || roundabout || circular {
         OneWay::Forward
     } else {
         OneWay::No
@@ -777,6 +936,9 @@ fn read_way<'a>(
         _ => oneway_mode.or(oneway).unwrap_or(implied),
     };
     let speed = |dir: Option<f32>| {
+        if ferry {
+            return kmh_to_mps(FERRY_KMH);
+        }
         let mut kmh = profile.speed_kmh(highway, dir.or(limit));
         if let (true, Some(cap)) = (is_motor(mode), surface) {
             kmh = kmh.min(cap);
@@ -785,7 +947,45 @@ fn read_way<'a>(
     };
     let speed_mps = (speed(limit_fwd), speed(limit_bwd));
     let refs = refs();
+    let mut flags = 0;
+    for (on, bit) in [
+        (roundabout, flag::ROUNDABOUT),
+        (circular, flag::CIRCULAR),
+        (toll, flag::TOLL),
+        (highway.starts_with("motorway"), flag::MOTORWAY),
+        (ferry, flag::FERRY),
+        (tunnel, flag::TUNNEL),
+        (highway.ends_with("_link"), flag::RAMP),
+        (local_only, flag::RESTRICTED),
+    ] {
+        flags |= if on { bit } else { 0 };
+    }
+    // Signs on the direction that can be driven (a plain tag applies to
+    // one-way roads, as in OSRM).
+    let backward = matches!(oneway, OneWay::Backward);
+    let sign = |t: [Option<&str>; 3]| {
+        let plain = if matches!(oneway, OneWay::No) { None } else { t[0] };
+        t[if backward { 2 } else { 1 }].or(plain).map(|v| v.split(';').map(str::trim).collect::<Vec<_>>().join(", "))
+    };
+    let destinations = match (sign(dest[1]), sign(dest[0])) {
+        (Some(r), Some(d)) => Some(format!("{r}: {d}")),
+        (r, d) => r.or(d),
+    };
+    let joined = |v: &str| v.split(';').map(str::trim).collect::<Vec<_>>().join("; ");
+    let own = |v: Option<&str>| v.map(Into::into);
+    let texts = [
+        refs_tag.or(int_ref).map(|v| joined(v).into()),
+        destinations.map(Into::into),
+        own(exits),
+        own(pron),
+        own(if backward { None } else { lanes[1].or(if matches!(oneway, OneWay::Forward) { lanes[0] } else { None }) }),
+        own(lanes[2].or(if backward { lanes[0] } else { None })),
+    ];
     (refs.len() >= 2).then(|| WayRec {
+        flags,
+        class: road_class(highway),
+        texts,
+        duration_s: duration.filter(|_| ferry),
         id,
         refs,
         oneway,
@@ -1061,6 +1261,10 @@ mod tests {
             speed_mps: (1.0, 1.0),
             name: None,
             local_only: false,
+            flags: 0,
+            class: 5,
+            texts: Default::default(),
+            duration_s: None,
         };
         let ways = [mk(10, &[1, 2]), mk(11, &[2, 3]), mk(12, &[4, 2]), mk(13, &[2, 5]), mk(14, &[2, 6]), mk(15, &[7, 6])];
         let ids: HashMap<i64, u32> = (1..8).map(|i| (i, i as u32)).collect();

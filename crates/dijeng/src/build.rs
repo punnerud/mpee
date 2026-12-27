@@ -15,11 +15,13 @@
 use std::path::{Path, PathBuf};
 
 use crate::osm_profile::{Profile, ProfileSpec};
+use crate::streets::Net;
 
 /// Bump when the same `.pbf` + profile yields different routes or sidecars, so
 /// caches from older versions are rebuilt instead of silently reused.
 /// 2: turn restrictions, access rules, realistic car speeds, `.addr`.
-const BUILD_VERSION: &str = "2";
+/// 3: `.streets` (snap along roads, guidance), ferries.
+const BUILD_VERSION: &str = "3";
 
 /// Paths written (or reused) and graph size, returned by [`build_cache`].
 pub struct BuildResult {
@@ -168,6 +170,7 @@ pub fn build_cache_dem(
         name_pool,
         street_nodes,
         addresses,
+        streets,
     } = osm::load_osm_routing_par(pbf, profile.clone()).map_err(|e| format!("osm load: {e}"))?;
     if keep_csr {
         if let Err(e) = cache::save(&csr_path, &graph, &coords, edge_dist.as_slice()) {
@@ -265,21 +268,28 @@ pub fn build_cache_dem(
     }
     street_offsets[k] = street_node_flat.len() as u32;
 
+    let net = Net { graph: pre.graph, reverse, dist: pre.edge_dist };
     cache_pp::save(
         pp_path.as_path(),
-        &pre.graph,
-        &reverse,
+        &net.graph,
+        &net.reverse,
         &pre.light_count,
         &pre.new_id,
         &new_coords,
         delta,
-        pre.edge_dist.as_slice(),
+        &net.dist,
         &rev_edge_dist,
     )
     .map_err(|e| format!("pp save: {e}"))?;
 
+    let streets_path = PathBuf::from(format!("{base}.streets"));
+    streets
+        .finish(&pre.new_id, &net)
+        .save(&streets_path)
+        .map_err(|e| format!("streets save: {e}"))?;
+
     let t = std::time::Instant::now();
-    let h = ch::build_with_dist(&pre.graph, pre.edge_dist.as_slice());
+    let h = ch::build_with_dist(&net.graph, &net.dist);
     let build_secs = t.elapsed().as_secs_f64();
     cache_ch::save(ch_path.as_path(), &h).map_err(|e| format!("ch save: {e}"))?;
 
@@ -327,8 +337,8 @@ pub fn build_cache_dem(
         ch_path,
         names_path,
         addr_path,
-        nodes: pre.graph.n,
-        edges: pre.graph.m(),
+        nodes: net.graph.n,
+        edges: net.graph.m(),
         build_secs,
         cached: false,
     })

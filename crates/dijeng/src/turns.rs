@@ -19,10 +19,7 @@
 //!
 //! A destination can then be reached at its original node or at any copy, so
 //! every copied node gets a *sink* that all of them feed at zero distance.
-//! [`Copies::detect`] recovers sinks and copies from the finished CH, which
-//! keeps the cache formats unchanged and lets older caches load as before.
-
-use crate::ch::ContractionHierarchy;
+//! `streets::Net::streets` can recover sinks and copies from the graph alone.
 
 /// Time to turn round at a dead end.
 pub(crate) const U_TURN_S: f32 = 20.0;
@@ -33,40 +30,6 @@ const SINK_W_ORIGINAL: f32 = 0.0;
 /// Weight of the edge copy → sink: also zero, so it never shows up in a
 /// duration, but with the sign bit set so the two can be told apart by bits.
 const SINK_W_COPY: f32 = -0.0;
-
-/// Where copied nodes live in a loaded graph (all ids are input/CSR ids).
-pub struct Copies {
-    /// Original node → the node routes to it end at: its sink, or itself.
-    pub sink_of: Vec<u32>,
-    /// True for every state/arrival copy and sink, i.e. never snap to these.
-    pub hidden: Vec<bool>,
-}
-
-impl Copies {
-    pub fn detect(ch: &ContractionHierarchy, inv_perm: &[u32]) -> Copies {
-        let n = ch.graph_fwd.n;
-        let mut out = Copies { sink_of: (0..n as u32).collect(), hidden: vec![false; n] };
-        if ch.edge_dist_fwd.len() != ch.graph_fwd.edge_to.len() {
-            return out;
-        }
-        for u in 0..n {
-            for k in ch.graph_fwd.head[u] as usize..ch.graph_fwd.head[u + 1] as usize {
-                if ch.edge_dist_fwd[k] != 0.0 || ch.via_fwd[k] != u32::MAX {
-                    continue;
-                }
-                let (from, sink) = (inv_perm[u], inv_perm[ch.graph_fwd.edge_to[k] as usize]);
-                let bits = ch.graph_fwd.edge_w[k].to_bits();
-                if bits == SINK_W_ORIGINAL.to_bits() {
-                    out.sink_of[from as usize] = sink;
-                    out.hidden[sink as usize] = true;
-                } else if bits == SINK_W_COPY.to_bits() {
-                    out.hidden[from as usize] = true;
-                }
-            }
-        }
-        out
-    }
-}
 
 #[cfg(feature = "native")]
 pub use build::*;
@@ -378,20 +341,25 @@ mod build {
         use crate::graph::CsrGraph;
         use crate::routing::RoutingService;
 
-        /// Node `i` sits at longitude `i`/1000 so snapping picks it exactly.
+        /// Nodes sit on a curve, so that no road passes through a node that
+        /// isn't on it and snapping to a node's position picks it exactly.
+        fn at(i: u32) -> (f32, f32) {
+            (i as f32 * i as f32 / 20000.0, i as f32 / 1000.0)
+        }
+
         fn service(n: usize, ex: &Expanded) -> RoutingService {
             assert!(ex.base.len() >= n);
             let (g, dist) = CsrGraph::from_edges_with_dist(ex.base.len(), &ex.edges);
             let ch = crate::ch::build_with_dist(&g, &dist);
             let coords: Vec<(f32, f32)> =
-                ex.base.iter().map(|&b| (0.0, b as f32 / 1000.0)).collect();
+                ex.base.iter().map(|&b| at(b)).collect();
             RoutingService::new(ch, coords.into())
         }
 
         fn path(svc: &RoutingService, a: u32, b: u32) -> Option<Vec<u32>> {
-            let r = svc.route(0.0, a as f32 / 1000.0, 0.0, b as f32 / 1000.0)?;
+            let r = svc.route(at(a).0, at(a).1, at(b).0, at(b).1)?;
             // The matrix must agree with the route it stands for.
-            let m = svc.matrix(&[(0.0, a as f32 / 1000.0)], &[(0.0, b as f32 / 1000.0)]).0;
+            let m = svc.matrix(&[at(a)], &[at(b)]).0;
             assert!((m[0] - r.duration_s).abs() < 1e-2);
             assert!(a != b || m[0] == 0.0);
             Some(r.geometry.iter().map(|p| (p.1 * 1000.0).round() as u32).collect())
@@ -402,7 +370,7 @@ mod build {
         }
 
         fn via(svc: &RoutingService, stops: &[u32]) -> Vec<Vec<u32>> {
-            let pts: Vec<_> = stops.iter().map(|&s| (0.0, s as f32 / 1000.0)).collect();
+            let pts: Vec<_> = stops.iter().map(|&s| at(s)).collect();
             let legs = svc.route_via(&pts).unwrap();
             legs.iter()
                 .map(|l| l.geometry.iter().map(|p| (p.1 * 1000.0).round() as u32).collect())

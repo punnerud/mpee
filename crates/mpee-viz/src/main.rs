@@ -318,16 +318,12 @@ fn solve_in_process(args: &Args, state: &Arc<RwLock<AppState>>) -> Result<()> {
     }
 
     set_phase(state, "mmap", "mmap CH + PP caches", 0.10);
-    let pp = dijeng::cache_pp::load_mmap(&args.pp)
-        .with_context(|| format!("load PP cache {}", args.pp.display()))?;
-    let ch = dijeng::cache_ch::load_mmap(&args.ch)
-        .with_context(|| format!("load CH cache {}", args.ch.display()))?;
 
     let (coords, vehicle_starts, vehicle_ends, job_indices) = collect_coords(&problem)?;
     let n_points = coords.len();
     set_phase(state, "snap", &format!("{} coords ready, building snap index", n_points), 0.15);
 
-    let svc = dijeng::routing::RoutingService::new(ch, pp.coords);
+    let svc = dijeng::routing::RoutingService::open(&args.pp.as_ref(), Some(&args.ch.as_ref()))?;
     let matrix_budget_mb =
         dijeng::budget::resolve_matrix_budget_mb(args.matrix_budget_mb);
     set_phase(

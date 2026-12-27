@@ -254,8 +254,6 @@ impl Engine {
 #[pyclass]
 struct Router {
     routing: dijeng::routing::RoutingService,
-    // Keep the mmap-backed PP cache alive for the Router's lifetime.
-    _pp: dijeng::cache_pp::PpFull,
 }
 
 /// Wrap a Python callable as a brooom custom constraint. The callable is invoked
@@ -383,47 +381,11 @@ impl Router {
     #[new]
     #[pyo3(signature = (pp_path, ch_path = None))]
     fn new(pp_path: &str, ch_path: Option<&str>) -> PyResult<Self> {
-        let pp = dijeng::cache_pp::load_mmap(pp_path)
-            .map_err(|e| PyRuntimeError::new_err(format!("load PP cache {pp_path}: {e}")))?;
-        let n = pp.coords.as_slice().len();
-        let coords = dijeng::buffer::Buffer::from(pp.coords.as_slice().to_vec());
-        // `ch_path=None` opens a geocoding-only Router (reverse/geocode/
-        // intersection/snap) without loading the large `.ch` — handy for a
-        // pure geocoding service. routing methods then raise a clear error.
-        let mut routing = match ch_path {
-            Some(cp) => {
-                let ch = dijeng::cache_ch::load_mmap(cp)
-                    .map_err(|e| PyRuntimeError::new_err(format!("load CH cache {cp}: {e}")))?;
-                dijeng::routing::RoutingService::new(ch, coords)
-            }
-            None => dijeng::routing::RoutingService::new_geocoding(coords),
-        };
-
-        // Auto-attach the street-name sidecar if present (`x.osm.pbf.names`,
-        // derived from the `.pp` path), enabling offline geocoding. Absent or
-        // mismatched → routing still works, geocoding just returns None.
-        let names_path = pp_path
-            .strip_suffix(".pp")
-            .map(|base| format!("{base}.names"))
-            .unwrap_or_else(|| format!("{pp_path}.names"));
-        if std::path::Path::new(&names_path).is_file() {
-            match dijeng::names::NameTable::load_mmap(&names_path, n) {
-                Ok(nt) => routing.set_names(nt),
-                Err(e) => eprintln!("[mpee] ignoring names sidecar {names_path}: {e}"),
-            }
-        }
-        // House-number address sidecar (optional; enables address geocoding).
-        let addr_path = pp_path
-            .strip_suffix(".pp")
-            .map(|base| format!("{base}.addr"))
-            .unwrap_or_else(|| format!("{pp_path}.addr"));
-        if std::path::Path::new(&addr_path).is_file() {
-            match dijeng::addresses::AddressIndex::load_mmap(&addr_path) {
-                Ok(ai) => routing.set_addresses(ai),
-                Err(e) => eprintln!("[mpee] ignoring address sidecar {addr_path}: {e}"),
-            }
-        }
-        Ok(Self { routing, _pp: pp })
+        // Without a `.ch` this is a geocoding-only Router (reverse/geocode/
+        // intersection/snap); routing methods then raise a clear error.
+        let routing = dijeng::routing::RoutingService::open(pp_path.as_ref(), ch_path.map(AsRef::as_ref))
+            .map_err(|e| PyRuntimeError::new_err(format!("could not open the map: {e}")))?;
+        Ok(Self { routing })
     }
 
     /// Build a `.pp` + `.ch` cache from an OSM `.pbf` extract. This is the
@@ -1282,7 +1244,6 @@ fn region_depot(region: &str) -> (f64, f64) {
 }
 
 fn solve_in_process(args: &SolverArgs, state: &Arc<RwLock<AppState>>) -> anyhow::Result<()> {
-    use anyhow::Context;
 
     let (depot_lat, depot_lon) = region_depot(&args.region);
     let shape_desc = if args.radius_km > 0.0 {
@@ -1345,16 +1306,12 @@ fn solve_in_process(args: &SolverArgs, state: &Arc<RwLock<AppState>>) -> anyhow:
     }
 
     set_phase(state, "mmap", "mmap CH + PP caches", 0.10);
-    let pp = dijeng::cache_pp::load_mmap(&args.pp)
-        .with_context(|| format!("load PP cache {}", args.pp))?;
-    let ch = dijeng::cache_ch::load_mmap(&args.ch)
-        .with_context(|| format!("load CH cache {}", args.ch))?;
 
     let (coords, vehicle_starts, vehicle_ends, job_indices) = collect_coords(&problem)?;
     let n_points = coords.len();
     set_phase(state, "snap", &format!("{} coords ready", n_points), 0.15);
 
-    let svc = dijeng::routing::RoutingService::new(ch, pp.coords);
+    let svc = dijeng::routing::RoutingService::open(&args.pp.as_ref(), Some(&args.ch.as_ref()))?;
     let matrix_budget_mb =
         dijeng::budget::resolve_matrix_budget_mb(args.matrix_budget_mb);
     set_phase(

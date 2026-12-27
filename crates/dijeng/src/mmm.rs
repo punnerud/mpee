@@ -381,7 +381,7 @@ fn in_order<'a>(cells: &'a mut [f32], nt: usize, first: usize, order: &[u32]) ->
 
 /// Stream the matrix in blocks of at most `chunk` rows (rounded up to a
 /// multiple of [`LANES`]): `on_chunk(from, to, durations, distances)`.
-pub fn stream(plan: &Plan, chunk: usize, mut on_chunk: impl FnMut(usize, usize, &[f32], &[f32])) {
+pub fn stream(plan: &Plan, chunk: usize, mut on_chunk: impl FnMut(usize, usize, &mut [f32], &mut [f32])) {
     let (ns, nt) = (plan.src.ends.len(), plan.dst.ends.len());
     if ns * nt == 0 {
         return;
@@ -393,7 +393,7 @@ pub fn stream(plan: &Plan, chunk: usize, mut on_chunk: impl FnMut(usize, usize, 
         let to = (from + chunk).min(ns);
         let cells = (to - from) * nt;
         plan.fill(from, &mut dur[..cells], &mut dist[..cells]);
-        on_chunk(from, to, &dur[..cells], &dist[..cells]);
+        on_chunk(from, to, &mut dur[..cells], &mut dist[..cells]);
         from = to;
     }
 }
