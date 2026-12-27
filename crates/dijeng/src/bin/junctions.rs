@@ -3,7 +3,7 @@
 //!
 //!   junctions <map> [places]      (reads <map>.pp and <map>.ch)
 
-use dijeng::{cache_ch, cache_pp, ch, graph::CsrGraph, mmm};
+use dijeng::{cache_ch, cache_pp, ch, graph::CsrGraph, junctions::Junctions, mmm};
 use std::time::Instant;
 
 fn main() {
@@ -13,55 +13,10 @@ fn main() {
     let pp = cache_pp::load_mmap(format!("{map}.pp")).unwrap();
     let (g, rev) = (&pp.graph, &pp.reverse);
     let n = g.n;
-    let out = |v: u32| g.head[v as usize] as usize..g.head[v as usize + 1] as usize;
-    let into = |v: u32| rev.head[v as usize] as usize..rev.head[v as usize + 1] as usize;
-
-    // A shape point only passes traffic on: from one neighbour to one other,
-    // in one direction or both. Zero-length edges belong to turn copies.
     let t = Instant::now();
-    let mut keep = vec![true; n];
-    for v in 0..n as u32 {
-        let (o, i) = (out(v), into(v));
-        if o.len() != i.len() || !(1..=2).contains(&o.len()) || o.clone().any(|k| pp.edge_dist[k] == 0.0) {
-            continue;
-        }
-        let mut a = g.edge_to[o].to_vec();
-        let mut b = rev.edge_to[i].to_vec();
-        a.sort_unstable();
-        b.sort_unstable();
-        let through = if a.len() == 1 { a[0] != b[0] } else { a == b && a[0] != a[1] };
-        keep[v as usize] = !(through && a.iter().chain(&b).all(|&x| x != v));
-    }
-    let mut id = vec![u32::MAX; n];
-    let mut kept = Vec::new();
-    for v in 0..n {
-        if keep[v] {
-            id[v] = kept.len() as u32;
-            kept.push(v as u32);
-        }
-    }
-    let (mut head, mut to, mut w, mut d) = (vec![0u32], vec![], vec![], vec![]);
-    for &u in &kept {
-        for k in out(u) {
-            let (mut prev, mut at) = (u, g.edge_to[k]);
-            let (mut secs, mut metres) = (g.edge_w[k] as f64, pp.edge_dist[k] as f64);
-            while !keep[at as usize] {
-                let next = out(at).find(|&k| g.edge_to[k] != prev).unwrap();
-                secs += g.edge_w[next] as f64;
-                metres += pp.edge_dist[next] as f64;
-                (prev, at) = (at, g.edge_to[next]);
-            }
-            if at != u {
-                to.push(id[at as usize]);
-                w.push(secs as f32);
-                d.push(metres as f32);
-            }
-        }
-        head.push(to.len() as u32);
-    }
-    let m = to.len();
+    let Junctions { kept, id, graph: small, dist: d } = Junctions::new(g, rev, &pp.edge_dist);
+    let m = small.m();
     println!("nodes {n} -> {} ({:.1} %), edges {} -> {m}, {:.1} s", kept.len(), 100.0 * kept.len() as f64 / n as f64, g.m(), t.elapsed().as_secs_f64());
-    let small = CsrGraph { n: kept.len(), head: head.into(), edge_to: to.into(), edge_w: w.into() };
     let t = Instant::now();
     let new = ch::build_with_dist(&small, &d);
     println!("contracted in {:.1} s", t.elapsed().as_secs_f64());
