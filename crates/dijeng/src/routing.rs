@@ -13,7 +13,7 @@ use crate::buffer::Buffer;
 use crate::ch::ContractionHierarchy;
 use crate::geo_index::LatLonGrid;
 use crate::places::Leg;
-use crate::search::NONE;
+use crate::cache_ch::inverse;
 use crate::streets::{Net, Snap, SnapRules, Streets};
 
 /// Panic message when a routing matrix is requested on a geocoding-only
@@ -83,13 +83,14 @@ impl RoutingService {
     /// large maps; prefer [`open`](Self::open).
     pub fn new(ch: ContractionHierarchy, coords: Buffer<(f32, f32)>) -> Self {
         assert_eq!(coords.len(), ch.graph_fwd.n, "coords.len() must equal ch.graph_fwd.n");
-        let net = Net::from_ch(&ch, &inverse(&ch.perm));
+        let net = Net::from_ch(&ch, &inverse(&ch.perm, ch.graph_fwd.n));
         let streets = net.streets(&coords);
         Self::with_streets(ch, coords, net, streets)
     }
 
-    pub fn with_streets(ch: ContractionHierarchy, coords: Buffer<(f32, f32)>, net: Net, streets: Streets) -> Self {
-        let inv_perm = inverse(&ch.perm).into();
+    pub fn with_streets(mut ch: ContractionHierarchy, coords: Buffer<(f32, f32)>, net: Net, streets: Streets) -> Self {
+        let stored = std::mem::take(&mut ch.back);
+        let inv_perm = if stored.is_empty() { inverse(&ch.perm, ch.graph_fwd.n).into() } else { stored };
         Self { ch: Some(ch), coords, inv_perm, streets, net, exclude: 0, node_grid: None, names: None, addresses: None }
     }
 
@@ -591,16 +592,6 @@ impl RoutingService {
         let legs = self.leg_alternatives(&a, &b, alts, max_stretch, max_share);
         (!legs.is_empty()).then(|| legs.into_iter().map(|l| self.response(l)).collect())
     }
-}
-
-fn inverse(perm: &[u32]) -> Vec<u32> {
-    let mut inv = vec![0u32; perm.iter().filter(|&&i| i != NONE).count()];
-    for (csr, &internal) in perm.iter().enumerate() {
-        if internal != NONE {
-            inv[internal as usize] = csr as u32;
-        }
-    }
-    inv
 }
 
 fn points(places: &[Snap]) -> Vec<(f32, f32)> {

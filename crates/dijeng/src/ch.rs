@@ -22,7 +22,7 @@ use crate::graph::CsrGraph;
 use crate::mmm::{self, Ends};
 #[cfg(feature = "native")]
 use crate::paged::{ChLayout, PagedMmap, TouchBuf};
-use crate::search::{Label, Search, Seed, Side, NONE};
+use crate::search::{Search, Seed, Side, NONE};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::time::Instant;
@@ -86,6 +86,8 @@ pub struct ContractionHierarchy {
     /// of the hierarchy (see `junctions`). For SSSPCH1A caches and freshly
     /// built CHs that haven't been reordered, this is the identity.
     pub perm: Buffer<u32>,
+    /// The way back: input graph id per internal id. Empty when not stored.
+    pub back: Buffer<u32>,
 }
 
 /// Build CH from a (typically directed) CSR graph. Returns the augmented
@@ -468,6 +470,7 @@ fn build_ordered(g: &CsrGraph, edge_dist: &[f32], region: Option<&[u32]>) -> (Co
         edge_dist_fwd: new_edge_dist_fwd.into(),
         edge_dist_bwd: new_edge_dist_bwd.into(),
         perm: inv.into(),
+        back: Vec::new().into(),
     };
     (h, top)
 }

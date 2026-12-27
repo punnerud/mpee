@@ -36,6 +36,7 @@
 //!                 shape points, which the hierarchy leaves out)
 //!   ...:  edge_dist_fwd m_aug × f32  (SSSPCH1D — distance metres)
 //!   ...:  edge_dist_bwd m_aug × f32  (SSSPCH1D)
+//!   ...:  back          n × u32   (CH-id → input-CSR-id; missing in older files)
 
 use crate::buffer::Buffer;
 use crate::ch::ContractionHierarchy;
@@ -91,8 +92,18 @@ pub fn save<P: AsRef<Path>>(path: P, h: &ContractionHierarchy) -> std::io::Resul
     // SSSPCH1D dual-channel trailer: per-edge distance metres for fwd + bwd.
     w.write_all(slice_u8(&h.edge_dist_fwd[..]))?;
     w.write_all(slice_u8(&h.edge_dist_bwd[..]))?;
+    w.write_all(slice_u8(&inverse(&h.perm, n)))?;
     w.flush()?;
     Ok(())
+}
+
+/// `perm` the other way round, for the `n` nodes it has.
+pub fn inverse(perm: &[u32], n: usize) -> Vec<u32> {
+    let mut back = vec![0u32; n];
+    for (v, &i) in perm.iter().enumerate().filter(|x| *x.1 != u32::MAX) {
+        back[i as usize] = v as u32;
+    }
+    back
 }
 
 fn graph_nodes(header: &[u8], n: usize) -> usize {
@@ -154,6 +165,8 @@ pub fn load_bytes(bytes: &[u8]) -> std::io::Result<ContractionHierarchy> {
     let edge_dist_fwd = Buffer::<f32>::from_bytes_copy(bytes, off, m_aug);
     off += 4 * m_aug;
     let edge_dist_bwd = Buffer::<f32>::from_bytes_copy(bytes, off, m_aug);
+    off += 4 * m_aug;
+    let back = Buffer::<u32>::from_bytes_copy(bytes, off, if bytes.len() == off + 4 * n { n } else { 0 });
 
     Ok(ContractionHierarchy {
         graph_fwd: CsrGraph { n, head: head_fwd, edge_to: edge_to_fwd, edge_w: edge_w_fwd },
@@ -166,6 +179,7 @@ pub fn load_bytes(bytes: &[u8]) -> std::io::Result<ContractionHierarchy> {
         edge_dist_fwd,
         edge_dist_bwd,
         perm,
+        back,
     })
 }
 
@@ -238,7 +252,10 @@ pub fn load_mmap<P: AsRef<Path>>(path: P) -> std::io::Result<ContractionHierarch
     off += 4 * n_graph;
     let edge_dist_fwd = Buffer::<f32>::from_mmap(mmap_arc.clone(), off, m_aug);
     off += 4 * m_aug;
-    let edge_dist_bwd = Buffer::<f32>::from_mmap(mmap_arc, off, m_aug);
+    let edge_dist_bwd = Buffer::<f32>::from_mmap(mmap_arc.clone(), off, m_aug);
+    off += 4 * m_aug;
+    let stored = mmap_arc.len() == off + 4 * n;
+    let back = Buffer::<u32>::from_mmap(mmap_arc, off, if stored { n } else { 0 });
 
     Ok(ContractionHierarchy {
         graph_fwd: CsrGraph {
@@ -261,6 +278,7 @@ pub fn load_mmap<P: AsRef<Path>>(path: P) -> std::io::Result<ContractionHierarch
         edge_dist_fwd,
         edge_dist_bwd,
         perm,
+        back,
     })
 }
 
