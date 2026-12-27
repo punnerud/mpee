@@ -373,7 +373,7 @@ impl Ctx<'_> {
             exits: text(Text::Exits),
             rotary: String::new(),
             mode: self.travel_mode(seg),
-            left_hand: self.svc.streets.left_hand,
+            left_hand: self.svc.streets.left_hand(seg),
             intersections: Vec::new(),
         }
     }

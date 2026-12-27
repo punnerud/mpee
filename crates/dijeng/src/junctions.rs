@@ -91,8 +91,9 @@ impl Junctions {
 
 /// An order of the nodes in which places near each other have ids near each
 /// other, and the points along a stretch of road follow one another right
-/// after a junction at its end: old id to new.
-pub fn order(g: &CsrGraph, rev: &CsrGraph, dist: &[f32], coords: &[(f32, f32)]) -> Vec<u32> {
+/// after a junction at its end: old id to new. The nodes of a `region`, where
+/// given, stay together.
+pub fn order(g: &CsrGraph, rev: &CsrGraph, dist: &[f32], coords: &[(f32, f32)], region: Option<&[u32]>) -> Vec<u32> {
     let j = Junctions::new(g, rev, dist);
     let is_junction = |v: u32| j.id[v as usize] != u32::MAX;
     let spread = |deg: f32, span: f32| {
@@ -108,12 +109,13 @@ pub fn order(g: &CsrGraph, rev: &CsrGraph, dist: &[f32], coords: &[(f32, f32)]) 
         }
         x
     };
-    let mut kept: Vec<(u64, u32)> = j
+    let of = |v: u32| region.map_or(0, |r| r[v as usize]);
+    let mut kept: Vec<(u32, u64, u32)> = j
         .kept
         .iter()
         .map(|&v| {
             let (lat, lon) = coords[v as usize];
-            (spread(lat, 180.0) << 1 | spread(lon, 360.0), v)
+            (of(v), spread(lat, 180.0) << 1 | spread(lon, 360.0), v)
         })
         .collect();
     kept.sort_unstable();
@@ -124,7 +126,8 @@ pub fn order(g: &CsrGraph, rev: &CsrGraph, dist: &[f32], coords: &[(f32, f32)]) 
         next += 1;
     };
     let out = |v: u32| g.head[v as usize] as usize..g.head[v as usize + 1] as usize;
-    for (_, u) in kept {
+    for i in 0..kept.len() {
+        let u = kept[i].2;
         give(u, &mut new);
         for k in out(u) {
             let (mut prev, mut at) = (u, g.edge_to[k]);
@@ -302,7 +305,7 @@ mod tests {
         let net = country();
         let n = net.graph.n;
         let coords: Vec<(f32, f32)> = (0..n).map(|v| ((v * 37 % 50) as f32, (v * 11 % 90) as f32)).collect();
-        let new = order(&net.graph, &net.reverse, &net.dist, &coords);
+        let new = order(&net.graph, &net.reverse, &net.dist, &coords, None);
         let mut all = new.clone();
         all.sort_unstable();
         assert!(all.iter().copied().eq(0..n as u32));

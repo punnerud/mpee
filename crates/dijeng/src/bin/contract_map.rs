@@ -2,9 +2,14 @@
 //!
 //!   contract_map <map> <new name>
 //!   contract_map <file.osm.pbf>          (build it from scratch)
+//!   contract_map <new name> = <map>...   (join maps)
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.get(1).is_some_and(|a| a == "=") {
+        println!("{:?}", dijeng::build::join(&args[2..], &args[0], true).unwrap());
+        return;
+    }
     if args.len() == 1 {
         let profile = dijeng::osm_profile::Profile::Car;
         dijeng::build::build_cache(args[0].as_ref(), profile, true, true, false).unwrap();

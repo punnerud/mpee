@@ -167,6 +167,14 @@ impl AddressIndex {
         }
     }
 
+    /// Every address, as it was collected.
+    pub fn records(&self) -> impl Iterator<Item = AddrRec> + '_ {
+        (0..self.len()).map(|i| {
+            let AddressHit { lat, lon, street, housenumber, city, postcode, .. } = self.hit(i, false);
+            AddrRec { lat, lon, housenumber, street, city, postcode }
+        })
+    }
+
     /// Street id by name (case-insensitive; exact wins, else first substring).
     pub fn find_street_id(&self, query: &str) -> Option<u32> {
         let q = query.trim().to_lowercase();

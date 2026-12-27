@@ -278,6 +278,19 @@ fn build_ordered(g: &CsrGraph, edge_dist: &[f32], region: Option<&[u32]>) -> (Co
         (total_shortcuts as f64 + g.m() as f64) / g.m() as f64
     );
 
+    // Below the top the order between regions is free: keep each together.
+    if let Some(region) = region {
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        let key = |v: u32| {
+            let r = rank[v as usize];
+            if r as usize >= n - top { (0, 0, n as u32 - r) } else { (1, region[v as usize], n as u32 - r) }
+        };
+        order.sort_unstable_by_key(|&v| key(v));
+        for (i, &v) in order.iter().enumerate() {
+            rank[v as usize] = (n - 1 - i) as u32;
+        }
+    }
+
     // ---- Build augmented CSR from fwd[] and bwd[] ----
     // For each vertex sort so that upward edges (rank[target] > rank[u])
     // come FIRST. up_count_fwd[u] = number of upward edges.

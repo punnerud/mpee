@@ -53,6 +53,11 @@ pub mod varint;
 #[cfg(feature = "native")]
 pub mod elevation;
 pub mod isochrone;
+#[cfg(feature = "native")]
+pub mod join;
+#[cfg(feature = "native")]
+#[doc(hidden)]
+pub mod testing;
 pub mod junctions;
 // matching rides on the native-gated parallel CH matrix (see routing.rs);
 // trip stays buildable everywhere (tsp_order is pure), its service wrapper
