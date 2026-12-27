@@ -388,6 +388,9 @@ fn clear(base: &str) {
 /// [`crate::join`]). It is used like any other. Returns the number of nodes
 /// and edges.
 pub fn join(maps: &[String], base: &str, progress: bool) -> Result<(usize, usize), String> {
+    if maps.len() < 2 {
+        return Err("joining takes at least two maps".into());
+    }
     if maps.iter().any(|m| m == base) {
         return Err(format!("{base}: the joined map needs a name of its own"));
     }

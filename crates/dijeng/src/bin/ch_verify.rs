@@ -40,6 +40,10 @@ fn main() -> std::io::Result<()> {
         for (label, v) in [("A", a), ("B", b)] {
             let degf = g.head[v as usize + 1] - g.head[v as usize];
             let degb = pp.reverse.head[v as usize + 1] - pp.reverse.head[v as usize];
+            if h.perm[v as usize] == u32::MAX {
+                println!("{label}={v}: on a road between two junctions, not in the hierarchy");
+                return Ok(());
+            }
             let internal = h.perm[v as usize] as usize;
             let chf = h.graph_fwd.head[internal + 1] - h.graph_fwd.head[internal];
             let chb = h.graph_bwd.head[internal + 1] - h.graph_bwd.head[internal];
@@ -73,6 +77,10 @@ fn main() -> std::io::Result<()> {
             continue;
         }
         if g.head[d as usize + 1] - g.head[d as usize] == 0 {
+            continue;
+        }
+        // Only junctions are in the hierarchy of a built map.
+        if h.perm[s as usize] == u32::MAX || h.perm[d as usize] == u32::MAX {
             continue;
         }
         pairs.push((s, d));
@@ -117,7 +125,7 @@ fn verify_matrix(
     let mut pts: Vec<u32> = Vec::with_capacity(n_pts);
     while pts.len() < n_pts {
         let v = rng.range(g.n as u32);
-        if g.head[v as usize + 1] - g.head[v as usize] > 0 {
+        if g.head[v as usize + 1] - g.head[v as usize] > 0 && h.perm[v as usize] != u32::MAX {
             pts.push(h.perm[v as usize]);
         }
     }

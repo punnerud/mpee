@@ -64,6 +64,19 @@ int main(int argc, char **argv) {
     mpee_free(body);
     mpee_close(m);
 
+    /* A map joined with itself is that map. */
+    char both[4096];
+    const char *maps[] = {argv[1], argv[1]};
+    CHECK(snprintf(both, sizeof both, "%s.both", argv[1]) < (int)sizeof both);
+    CHECK(mpee_join(maps, 1, both, &error) == -1 && error);
+    mpee_free(error);
+    CHECK(mpee_join(maps, 2, both, NULL) == 0);
+    double t2, d2;
+    m = mpee_open(both, NULL, NULL);
+    CHECK(m && mpee_route(m, at, 2, &t2, &d2, NULL) == 0);
+    CHECK(fabs(t2 - t) < 0.01 && fabs(d2 - d) < 0.1);
+    mpee_close(m);
+
     osrmc_error_t e = NULL;
     osrmc_config_t config = osrmc_config_construct(argv[1], &e);
     osrmc_osrm_t osrm = osrmc_osrm_construct(config, &e);

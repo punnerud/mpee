@@ -43,6 +43,11 @@ void mpee_free(void *p);
  * "foot" or a .profile file. 0 when done, -1 on error. */
 int mpee_build(const char *pbf, const char *profile, const char *map, char **error);
 
+/* Make one map of `n` maps that overlap or meet, such as neighbouring
+ * countries. It is opened and used like any other; work within one part leaves
+ * the others on disk. 0 when done, -1 on error. */
+int mpee_join(const char *const *maps, size_t n, const char *map, char **error);
+
 /* Open a map made by mpee_build, osrm-extract + osrm-contract, or `mpee build`.
  * `limits` may be NULL: then there are none. */
 mpee_t *mpee_open(const char *map, const mpee_limits_t *limits, char **error);

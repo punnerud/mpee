@@ -60,7 +60,7 @@ fn main() {
     // K distinct random CH-internal node ids from the loaded hierarchy.
     let ids: Vec<u32> = if let Some(k) = args[2].strip_prefix("random:") {
         let k: usize = k.parse().expect("random:K");
-        let count = ch.perm.len();
+        let count = ch.graph_fwd.n;
         assert!(count >= 2, "graph too small");
         let mut s: u64 = 0x1234_5678_9abc_def1;
         let mut seen = std::collections::HashSet::new();
