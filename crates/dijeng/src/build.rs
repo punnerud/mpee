@@ -55,7 +55,8 @@ impl StdoutSilencer {
         let _ = std::io::stdout().flush();
         unsafe {
             let saved = libc::dup(1);
-            let devnull = libc::open(b"/dev/null\0".as_ptr() as *const libc::c_char, libc::O_WRONLY);
+            let null: &[u8] = if cfg!(windows) { b"NUL\0" } else { b"/dev/null\0" };
+            let devnull = libc::open(null.as_ptr() as *const libc::c_char, libc::O_WRONLY);
             if saved >= 0 && devnull >= 0 {
                 libc::dup2(devnull, 1);
                 libc::close(devnull);

@@ -228,6 +228,11 @@ impl PagedMmap {
         }
     }
 
+    /// No `madvise` here: the OS trims the mapping itself under memory pressure.
+    #[cfg(not(unix))]
+    fn madvise_dont_need(&self, _page_id: u64) {}
+
+    #[cfg(unix)]
     fn madvise_dont_need(&self, page_id: u64) {
         let addr = self.mmap.as_ptr() as usize + (page_id as usize) * self.page_size;
         let mmap_end = self.mmap.as_ptr() as usize + self.mmap.len();

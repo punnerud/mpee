@@ -74,7 +74,9 @@ fn main_network(ch: &ContractionHierarchy, copies: &Copies, inv_perm: &[u32]) ->
     }
     let largest = (0..sizes.len()).max_by_key(|&i| sizes[i]).unwrap_or(0);
     let mut best: Option<(usize, Vec<bool>, Vec<bool>)> = None;
-    for hub in (0..n).filter(|&v| comp[v] as usize == largest).take(16) {
+    let hubs = (0..n)
+        .filter(|&v| comp[v] as usize == largest && !copies.hidden[inv_perm[v] as usize]);
+    for hub in hubs.take(16) {
         let (down, a) = sweep(&ch.graph_fwd, hub as u32);
         let (up, b) = sweep(&ch.graph_bwd, hub as u32);
         let size = a.min(b);
@@ -546,21 +548,11 @@ impl RoutingService {
             return None;
         }
         // Per-leg routes with geometry, following the chosen order.
-        let mut legs: Vec<RouteResponse> = Vec::with_capacity(n);
-        let mut total_dur = 0.0f32;
-        let mut total_dist = 0.0f32;
-        let leg_pairs = order
-            .windows(2)
-            .map(|w| (w[0], w[1]))
-            .chain(roundtrip.then(|| (*order.last().unwrap(), order[0])));
-        for (a, b) in leg_pairs {
-            let (sla, slo) = pts[a];
-            let (dla, dlo) = pts[b];
-            let r = self.route(sla, slo, dla, dlo)?;
-            total_dur += r.duration_s;
-            total_dist += r.distance_m;
-            legs.push(r);
-        }
+        let tour: Vec<(f32, f32)> =
+            order.iter().chain(roundtrip.then_some(&order[0])).map(|&i| pts[i]).collect();
+        let legs = self.route_via(&tour)?;
+        let total_dur = legs.iter().map(|l| l.duration_s).sum();
+        let total_dist = legs.iter().map(|l| l.distance_m).sum();
         Some(TripResponse { order, legs, duration_s: total_dur, distance_m: total_dist })
     }
 
@@ -851,7 +843,16 @@ impl RoutingService {
         let dst_int = self.dst_internal(ch, dst_csr);
         // CH weight is duration (seconds). Path is in CH-internal IDs.
         let (duration_s, path_internal) = ch::query_with_path(ch, src_int, dst_int)?;
-        let path_csr = self.path_to_csr(&path_internal, dst_csr);
+        Some(self.response(duration_s, self.path_to_csr(&path_internal, dst_csr), src_csr, dst_csr))
+    }
+
+    fn response(
+        &self,
+        duration_s: f32,
+        path_csr: Vec<u32>,
+        src_csr: u32,
+        dst_csr: u32,
+    ) -> RouteResponse {
         let geometry: Vec<(f32, f32)> =
             path_csr.iter().map(|&csr| self.coords[csr as usize]).collect();
         // Sum haversine over consecutive points to get the actual road distance.
@@ -863,14 +864,134 @@ impl RoutingService {
         }
         let source_snapped = self.coords[src_csr as usize];
         let destination_snapped = self.coords[dst_csr as usize];
-        Some(RouteResponse {
+        RouteResponse {
             distance_m,
             duration_s,
             geometry,
             source_snapped,
             destination_snapped,
             path_csr,
-        })
+        }
+    }
+
+    /// Route through `pts` in the given order, one leg per consecutive pair.
+    /// Unlike separate [`route`](Self::route) calls, each leg carries on in the
+    /// direction the previous one arrived: no U-turn at a stop unless it is at
+    /// a dead end (or there is no other way on). Each leg is the fastest given
+    /// how the previous one arrived. `None` if some leg has no route.
+    pub fn route_via(&self, pts: &[(f32, f32)]) -> Option<Vec<RouteResponse>> {
+        let ch = self.ch.as_ref()?;
+        let nodes: Vec<u32> = pts.iter().map(|&(la, lo)| self.nearest_node(la, lo)).collect();
+        let mut scratch = ch::PathScratch::new(ch.graph_fwd.n);
+        let mut legs: Vec<RouteResponse> = Vec::with_capacity(nodes.len().saturating_sub(1));
+        // The last two nodes driven, as they are in the graph (maybe copies).
+        let mut arrived: Option<(u32, u32)> = None;
+        for w in nodes.windows(2) {
+            let (src, dst) = (w[0], w[1]);
+            if src == dst {
+                legs.push(self.response(0.0, vec![src], src, dst));
+                continue;
+            }
+            let onward = arrived.and_then(|(prev, at)| {
+                // `at` knows which turns are banned from here; an access-zone
+                // arrival copy has no way out, so leave from the road itself.
+                self.leg_onward(ch, prev, at, dst, &mut scratch)
+                    .or_else(|| self.leg_onward(ch, prev, src, dst, &mut scratch))
+            });
+            let (duration, path) = match onward {
+                Some(leg) => leg,
+                None => self.route_nodes(src, dst)?,
+            };
+            if let [.., prev, at] = path[..] {
+                arrived = Some((prev, at));
+            }
+            legs.push(self.response(duration, path, src, dst));
+        }
+        Some(legs)
+    }
+
+    /// Fastest way from node `at` to `dst` having just come from `prev`,
+    /// without turning round in the road. A* over (came from, at) states whose
+    /// bound is the CH's own answer; that answer is final as soon as it doesn't
+    /// turn round in the road, so usually a single query settles it.
+    fn leg_onward(
+        &self,
+        ch: &ContractionHierarchy,
+        prev: u32,
+        at: u32,
+        dst: u32,
+        scratch: &mut ch::PathScratch,
+    ) -> Option<(f32, Vec<u32>)> {
+        const MAX_STATES: usize = 20_000;
+        struct Visit {
+            prev: u32,
+            at: u32,
+            time: f32,
+            parent: usize,
+            /// The CH's route from here is allowed as it stands.
+            settled: bool,
+        }
+        let target = self.dst_internal(ch, dst);
+        // Copies share the coordinates of the road node they stand for.
+        let place = |v: u32| self.coords[self.inv_perm[v as usize] as usize];
+        let roads = |g: &crate::graph::CsrGraph, via: &[u32], v: u32| -> Vec<(u32, f32)> {
+            (g.head[v as usize] as usize..g.head[v as usize + 1] as usize)
+                .filter(|&k| via[k] == u32::MAX && place(g.edge_to[k]) != place(v))
+                .map(|k| (g.edge_to[k], g.edge_w[k]))
+                .collect()
+        };
+        let mut visits: Vec<Visit> = Vec::new();
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut visit = |prev: u32, at: u32, time: f32, parent: usize, visits: &mut Vec<Visit>, heap: &mut std::collections::BinaryHeap<_>| {
+            let Some(rest) = ch::query_with_path_into(ch, at, target, scratch) else { return };
+            let dead_end = |prev: u32, at: u32| {
+                roads(&ch.graph_fwd, &ch.via_fwd, at)
+                    .iter()
+                    .chain(&roads(&ch.graph_bwd, &ch.via_bwd, at))
+                    .all(|e| place(e.0) == place(prev))
+            };
+            let path = &scratch.path;
+            let back = path.get(1).is_some_and(|&v| place(v) == place(prev));
+            let turns_here = back && dead_end(prev, at);
+            // Further on too: turn-restriction copies only rule out U-turns for
+            // as long as their own restriction needs it.
+            let allowed = (!back || turns_here)
+                && path.windows(3).all(|w| place(w[0]) != place(w[2]) || dead_end(w[0], w[1]));
+            // Turning at the stop itself costs nothing extra: the car is parked.
+            let turning = if turns_here && parent != usize::MAX { crate::turns::U_TURN_S } else { 0.0 };
+            heap.push((
+                std::cmp::Reverse(((time + turning + rest) as f64 * 1e4) as u64),
+                std::cmp::Reverse(visits.len()),
+            ));
+            visits.push(Visit { prev, at, time: time + turning, parent, settled: allowed });
+        };
+        let start = (ch.perm[prev as usize], ch.perm[at as usize]);
+        visit(start.0, start.1, 0.0, usize::MAX, &mut visits, &mut heap);
+        while let Some((_, std::cmp::Reverse(i))) = heap.pop() {
+            let Visit { prev, at, time, settled, .. } = visits[i];
+            if settled {
+                let mut chain = Vec::new();
+                let mut j = visits[i].parent;
+                while j != usize::MAX {
+                    chain.push(self.inv_perm[visits[j].at as usize]);
+                    j = visits[j].parent;
+                }
+                chain.reverse();
+                let (rest, path) = ch::query_with_path(ch, at, target)?;
+                chain.extend(self.path_to_csr(&path, dst));
+                return Some((time + rest, chain));
+            }
+            if !seen.insert((prev, at)) || seen.len() > MAX_STATES {
+                continue;
+            }
+            for (next, w) in roads(&ch.graph_fwd, &ch.via_fwd, at) {
+                if place(next) != place(prev) && !seen.contains(&(at, next)) {
+                    visit(at, next, time + w, i, &mut visits, &mut heap);
+                }
+            }
+        }
+        None
     }
 
     /// Per-segment annotations for an already-computed route geometry-in-CSR

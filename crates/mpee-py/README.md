@@ -181,6 +181,11 @@ r = mpee.Router("data/greater-london-latest.osm.pbf.pp",
 leg = r.route(51.5080, -0.1281, 51.5138, -0.0984)
 print(f"{leg['distance_km']:.2f} km, {leg['duration_min']:.1f} min")
 
+# Several stops in order. Each leg continues in the direction the last one
+# arrived: no U-turn at a stop unless it is at a dead end.
+trip = r.route_via([(51.5080, -0.1281), (51.5138, -0.0984), (51.5055, -0.0754)])
+print(f"{trip['distance_km']:.2f} km", [leg["duration_min"] for leg in trip["legs"]])
+
 # Optimize 50 deliveries across 5 vehicles.
 stops = [(51.51, -0.12), (51.49, -0.10), ...]   # your (lat, lon) list
 plan = r.optimize(stops, vehicles=5, capacity=20, time_limit_s=5.0)
@@ -193,6 +198,10 @@ for route in plan["routes"]:
 r.snap(51.50, -0.12)          # nearest routable road node
 r.table(stops)                # full N×N duration + distance table
 r.bbox()                      # coverage of the loaded map
+
+# table() and optimize() price each leg on its own, so they don't include the
+# occasional loop needed to avoid turning round at a stop. Pass a planned
+# route's stops to route_via() for the path and time actually driven.
 
 # Geocoding (offline, if a .names sidecar was built — see CLI section 4):
 r.reverse(51.5080, -0.1281)                  # → "Trafalgar Square" (or None)

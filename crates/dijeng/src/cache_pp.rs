@@ -8,7 +8,7 @@
 //! All mmap-loaded in one syscall. Cold start = ~1 ms.
 //!
 //! Format (little-endian, alle 4-byte-aligned):
-//! ```
+//! ```text
 //! 0:    magic        "SSSPP2A\0"        (8 bytes)
 //! 8:    n            u64
 //! 16:   m            u64
