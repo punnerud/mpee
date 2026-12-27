@@ -366,7 +366,12 @@ impl RoutingService {
     /// Whether driving off along the segment of `from` keeps the heading.
     fn faces(&self, heading: Option<Heading>, from: &Snap, to_b: bool) -> bool {
         heading.is_none_or(|h| {
-            from.node.is_some() || self.streets.base[h.prev as usize] == self.dir(from.seg, to_b).0
+            let (behind, ahead) = self.dir(from.seg, to_b);
+            let prev = self.streets.base[h.prev as usize];
+            match from.node {
+                None => prev == behind,
+                Some(at) => prev != ahead || self.turn_cost(prev, at, true) == 0.0,
+            }
         })
     }
 
@@ -440,7 +445,23 @@ impl RoutingService {
     /// a parked vehicle; copies (see `turns`) have it in their edges already.
     fn turn_cost(&self, prev: u32, at: u32, parked: bool) -> f32 {
         let base = |v: u32| self.streets.base[v as usize];
-        if !self.streets.at(at).all(|(_, w, _)| w == base(prev)) {
+        // In front of a barrier the only way on is back, for the time of the
+        // road and of turning.
+        let met = if parked && base(at) == at {
+            self.net.head_of(base(prev), at, &self.streets.base).map_or(at, |h| h.0)
+        } else {
+            at
+        };
+        let mut on = self.net.out(met).filter(|e| e.2 != 0.0);
+        let barrier = base(met) != met
+            && on.next().is_some_and(|(to, secs, _)| {
+                base(to) == base(prev)
+                    && on.next().is_none()
+                    && self.streets.between(met, to).is_some_and(|(s, f)| secs >= self.streets.travel(s, f) + crate::turns::U_TURN_S - 0.01)
+            });
+        if barrier {
+            0.0
+        } else if !self.streets.at(at).all(|(_, w, _)| w == base(prev)) {
             f32::INFINITY
         } else if parked || base(at) != at {
             0.0

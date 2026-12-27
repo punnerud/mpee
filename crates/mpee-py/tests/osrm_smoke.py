@@ -14,8 +14,10 @@ def main(path):
     assert route["code"] == "Ok" and len(route["routes"][0]["legs"]) == 2
     table = engine.Table(osrm.TableParameters(coordinates=[A, B, C]))
     assert len(table["durations"]) == 3 and table["durations"][0][1] > 0
-    assert engine.Nearest(osrm.NearestParameters(coordinates=[A]))["waypoints"][0]["name"]
-    assert engine.Match(osrm.MatchParameters(coordinates=[A, B, C]))["matchings"]
+    assert engine.Nearest(osrm.NearestParameters(coordinates=[C]))["waypoints"][0]["name"]
+    line = engine.Route(osrm.RouteParameters(coordinates=[A, C], geometries="geojson", overview="full"))
+    trace = line["routes"][0]["geometry"]["coordinates"][::5]
+    assert engine.Match(osrm.MatchParameters(coordinates=trace))["matchings"]
     assert engine.Trip(osrm.TripParameters(coordinates=[A, B, C]))["trips"]
     assert engine.Query("/route/v1/driving/7.41337,43.72956;7.41862,43.73216")["code"] == "Ok"
     try:

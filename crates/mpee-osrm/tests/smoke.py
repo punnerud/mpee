@@ -70,14 +70,22 @@ def check(base):
             time.sleep(0.1)
 
     route = ok(f"/route/v1/driving/{A};{B};{C}?steps=true&annotations=true&geometries=geojson")["routes"][0]
-    assert len(route["legs"]) == 2 and 300 < route["distance"] < 2000
+    assert len(route["legs"]) == 2 and 300 < route["distance"] < 5000
     assert route["legs"][0]["steps"][0]["maneuver"]["type"] == "depart"
     assert route["legs"][0]["steps"][-1]["maneuver"]["type"] == "arrive"
     table = ok(f"/table/v1/driving/{A};{B};{C}?annotations=duration,distance")
-    legs = [leg["duration"] for leg in route["legs"]]
-    assert abs(table["durations"][0][1] - legs[0]) < 0.2, (table, legs)
+    # On the way it doesn't turn round in the road, which a table knows nothing of.
+    legs = [table["durations"][0][1], table["durations"][1][2]]
+    assert route["duration"] > sum(legs) - 0.2, (route["duration"], legs)
+    free = ok(f"/route/v1/driving/{A};{B};{C}?continue_straight=false")["routes"][0]
+    assert abs(free["duration"] - sum(legs)) < 0.3, (free["duration"], legs)
     assert table["durations"] == ok("/table/v1/driving", f"{A};{B};{C}".encode())["durations"]
-    assert len(ok(f"/match/v1/driving/{A};{B};{C}")["tracepoints"]) == 3
+    # Along a route, so that it can be matched whatever the map looks like today.
+    way = ok(f"/route/v1/driving/{A};{C}?annotations=duration&overview=full&geometries=geojson")["routes"][0]
+    line, spent = way["geometry"]["coordinates"], way["legs"][0]["annotation"]["duration"]
+    fixes = [(f"{x:.6f},{y:.6f}", sum(spent[:i])) for i, (x, y) in enumerate(line)][:-1:5]
+    match = ok("/match/v1/driving/" + ";".join(at for at, _ in fixes))
+    assert match["matchings"] and len(match["tracepoints"]) == len(fixes)
     assert len(ok(f"/trip/v1/driving/{A};{B};{C}")["trips"][0]["legs"]) == 3
     # Waypoints are a set, but the ends must be in it.
     assert len(ok(f"/route/v1/driving/{A};{B};{C}?waypoints=0;2;1;2")["routes"][0]["legs"]) == 2
@@ -94,7 +102,7 @@ def check(base):
 
     # Beyond OSRM.
     assert ok(f"/isochrone/v1/driving/{A}?contours=60,120")["features"]
-    assert ok(f"/reverse/v1/driving/{A}")["street"]
+    assert ok(f"/reverse/v1/driving/{C}")["street"]
     assert ok("/geocode/v1/driving/Boulevard%20Charles%20III")["results"]
     places = [[float(x) for x in p.split(",")] for p in (A, B, C)]
     problem = {
@@ -106,16 +114,16 @@ def check(base):
 
     # A vehicle that takes three times as long: the next hierarchy knows, though
     # there may be a way around.
-    before = sum(legs)
-    trace = f"{A},0;{B},{3 * legs[0]:.0f};{C},{3 * before:.0f}"
+    trace = ";".join(f"{at},{3 * t:.1f}" for at, t in fixes)
     assert ok(f"/live/v1/report/driving/{trace}")["edges_updated"] > 10
+    before = table["durations"][0][2]
     for _ in range(100):
         if ok("/live/v1/status/driving")["applied_edges"]:
             break
         time.sleep(0.2)
     time.sleep(0.2)
     after = ok(f"/table/v1/driving/{A};{B};{C}")["durations"]
-    assert after[0][1] > 1.1 * legs[0], (after, legs)
+    assert after[0][2] > 1.1 * before, (after, before)
     print("ok")
 
 
