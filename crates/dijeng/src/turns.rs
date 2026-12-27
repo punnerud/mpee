@@ -24,6 +24,9 @@
 
 use crate::ch::ContractionHierarchy;
 
+/// Time to turn round at a dead end.
+pub(crate) const U_TURN_S: f32 = 20.0;
+
 /// Weight of the edge original → sink. Sink edges are the only ones with zero
 /// distance and time (real edges are clamped above 0).
 const SINK_W_ORIGINAL: f32 = 0.0;
@@ -70,13 +73,11 @@ pub use build::*;
 
 #[cfg(feature = "native")]
 mod build {
-    use super::{SINK_W_COPY, SINK_W_ORIGINAL};
+    use super::{SINK_W_COPY, SINK_W_ORIGINAL, U_TURN_S};
     use rayon::prelude::*;
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap, HashSet};
 
-    /// Time to turn round at a dead end.
-    const U_TURN_S: f32 = 20.0;
     /// Longest detour (seconds) searched for a legal way round a restriction.
     const MAX_DETOUR_S: f32 = 900.0;
     /// … and the most states one such search may settle.
@@ -398,6 +399,53 @@ mod build {
 
         fn two_way(list: &[(u32, u32, f32)]) -> Vec<Edge> {
             list.iter().flat_map(|&(a, b, w)| [(a, b, w, w), (b, a, w, w)]).collect()
+        }
+
+        fn via(svc: &RoutingService, stops: &[u32]) -> Vec<Vec<u32>> {
+            let pts: Vec<_> = stops.iter().map(|&s| (0.0, s as f32 / 1000.0)).collect();
+            let legs = svc.route_via(&pts).unwrap();
+            legs.iter()
+                .map(|l| l.geometry.iter().map(|p| (p.1 * 1000.0).round() as u32).collect())
+                .collect()
+        }
+
+        #[test]
+        fn stops_are_passed_without_turning_round() {
+            let e = block();
+            let local = vec![false; e.len()];
+            let plain = service(7, &expand(7, &e, &local, &HashSet::new(), &[]));
+            // Back to 5 after stopping at 2: on round the block, though turning
+            // in the road at 2 (or just past it, at 3) would be far shorter.
+            assert_eq!(via(&plain, &[0, 2, 5]), [vec![0, 1, 2], vec![2, 3, 4, 6, 5]]);
+            // Nothing to avoid: the same as separate routes.
+            assert_eq!(via(&plain, &[0, 1, 5]), [vec![0, 1], vec![1, 5]]);
+            // 0 is a dead end, so turning there is fine; same stop twice too.
+            assert_eq!(via(&plain, &[1, 0, 0, 5]), [vec![1, 0], vec![0], vec![0, 1, 5]]);
+            // Stopping in the junction doesn't lift its restriction.
+            let ex = expand(7, &e, &local, &HashSet::new(), &[vec![0, 1, 5]]);
+            assert_eq!(via(&service(7, &ex), &[0, 1, 5])[1], [1, 2, 3, 4, 6, 5]);
+        }
+
+        #[test]
+        fn no_u_turn_just_beyond_a_restriction_either() {
+            // A long ring 1─2─…─9─1 with 0 and 10 off node 1. Arriving at the
+            // stop in 1 from 0 with 0→1→10 banned, then on to 0: the way back
+            // is all the way round, however far the restriction reaches.
+            let mut l: Vec<(u32, u32, f32)> = (1..9).map(|i| (i, i + 1, 10.)).collect();
+            l.extend([(9, 1, 10.), (0, 1, 10.), (1, 10, 10.), (0, 10, 10.)]);
+            let e = two_way(&l);
+            let ex = expand(11, &e, &vec![false; e.len()], &HashSet::new(), &[vec![0, 1, 10]]);
+            let legs = via(&service(11, &ex), &[0, 2, 1]);
+            assert_eq!(legs[1], [2, 3, 4, 5, 6, 7, 8, 9, 1]);
+        }
+
+        #[test]
+        fn a_stop_on_a_private_road_can_be_left_again() {
+            let e = two_way(&[(0, 1, 20.), (1, 3, 20.), (0, 4, 5.), (4, 3, 5.)]);
+            let local: Vec<bool> = (0..e.len()).map(|i| i >= 4).collect();
+            let svc = service(5, &expand(5, &e, &local, &HashSet::new(), &[]));
+            assert_eq!(via(&svc, &[0, 4, 3]), [vec![0, 4], vec![4, 3]]);
+            assert_eq!(via(&svc, &[0, 4, 1]), [vec![0, 4], vec![4, 3, 1]]);
         }
 
         // 0 ─ 1 ─ 2 ─ 3 ─ 4     1→5 is the turn; 4─6─5 is the long way round.

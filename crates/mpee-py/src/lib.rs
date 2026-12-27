@@ -358,6 +358,22 @@ fn parse_dimensions(
         .map_err(|e| PyRuntimeError::new_err(format!("dimensions: {e}")))
 }
 
+fn route_dict(
+    py: Python<'_>, resp: dijeng::routing::RouteResponse, geometry: bool,
+) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("distance_m", resp.distance_m)?;
+    d.set_item("distance_km", resp.distance_m / 1000.0)?;
+    d.set_item("duration_s", resp.duration_s)?;
+    d.set_item("duration_min", resp.duration_s / 60.0)?;
+    d.set_item("source_snapped", resp.source_snapped)?;
+    d.set_item("destination_snapped", resp.destination_snapped)?;
+    if geometry {
+        d.set_item("geometry", resp.geometry)?;
+    }
+    Ok(d)
+}
+
 #[pymethods]
 impl Router {
     /// Open a prebuilt cache pair. `pp_path` is the `.pp` file, `ch_path`
@@ -511,17 +527,33 @@ impl Router {
         self.require_routing()?;
         let resp = self.routing.route(from_lat, from_lon, to_lat, to_lon)
             .ok_or_else(|| PyRuntimeError::new_err("no route found between the snapped points"))?;
-        let d = PyDict::new_bound(py);
-        d.set_item("distance_m", resp.distance_m)?;
-        d.set_item("distance_km", resp.distance_m / 1000.0)?;
-        d.set_item("duration_s", resp.duration_s)?;
-        d.set_item("duration_min", resp.duration_s / 60.0)?;
-        d.set_item("source_snapped", (resp.source_snapped.0, resp.source_snapped.1))?;
-        d.set_item("destination_snapped", (resp.destination_snapped.0, resp.destination_snapped.1))?;
-        if geometry {
-            let geo: Vec<(f32, f32)> = resp.geometry;
-            d.set_item("geometry", geo)?;
+        route_dict(py, resp, geometry)
+    }
+
+    /// Route through several (lat, lon) stops in the given order. Returns a
+    /// dict with the totals and `legs`, one `route()`-style dict per
+    /// consecutive pair. Each leg carries on in the direction the previous one
+    /// arrived, so the vehicle doesn't make a U-turn at a stop unless it is at
+    /// a dead end — which separate `route()` calls cannot know.
+    #[pyo3(signature = (points, geometry = false))]
+    fn route_via<'py>(
+        &self, py: Python<'py>, points: Vec<(f32, f32)>, geometry: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.require_routing()?;
+        if points.len() < 2 {
+            return Err(pyo3::exceptions::PyValueError::new_err("route_via needs at least 2 points"));
         }
+        let legs = py.allow_threads(|| self.routing.route_via(&points))
+            .ok_or_else(|| PyRuntimeError::new_err("no route found between two of the stops"))?;
+        let distance_m: f32 = legs.iter().map(|l| l.distance_m).sum();
+        let duration_s: f32 = legs.iter().map(|l| l.duration_s).sum();
+        let d = PyDict::new_bound(py);
+        d.set_item("distance_m", distance_m)?;
+        d.set_item("distance_km", distance_m / 1000.0)?;
+        d.set_item("duration_s", duration_s)?;
+        d.set_item("duration_min", duration_s / 60.0)?;
+        let legs = legs.into_iter().map(|l| route_dict(py, l, geometry)).collect::<PyResult<Vec<_>>>()?;
+        d.set_item("legs", legs)?;
         Ok(d)
     }
 
