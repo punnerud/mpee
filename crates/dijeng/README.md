@@ -184,8 +184,20 @@ speed_factor = 0.92         # global realism multiplier
 mpee build map.osm.pbf delivery_van.profile   # caches: <map>.delivery_van.{pp,ch}
 ```
 
-Measured effect (London, Heathrow → centre): car 28.7 min via the M4;
-`delivery_van` (motorway blocked) 33.8 min on surface streets. The fully
+The builtin `car` drives at 80 % of the limit (class averages where no limit is
+tagged), as OSRM's car profile does. On 3,000 random routes in southern Norway
+its durations are 0.99× OSRM 6.0's in the median (p5–p95: 0.93–1.00); delay per
+turn is not modelled, so routes with many turns come out slightly fast. To audit
+another area, pipe coordinate pairs through `examples/route_batch.rs`.
+
+Turn restrictions and access rules are compiled into the graph by duplicating
+nodes where the way you arrived matters (`src/turns.rs`), so queries need no
+special handling. It costs graph size where restrictions are dense: +6 % nodes
+for southern Norway, +82 % for Greater London, where a 10k × 10k matrix takes
+about 1.5× the CPU time. The London benchmarks in this
+repository were measured on the smaller graph without these rules.
+
+The fully
 programmable path is `CustomProfile::speed_fn` — a closure
 `f(highway, maxspeed) -> Option<speed_kmh>` evaluated per way at build time,
 which embedders (Python/PySpell, any Rust caller) plug their own costing

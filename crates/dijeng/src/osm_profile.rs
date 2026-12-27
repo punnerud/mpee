@@ -62,11 +62,10 @@ impl Profile {
     /// (bike, foot) ignore it.
     pub fn speed_kmh(&self, highway: &str, maxspeed_tag: Option<f32>) -> f32 {
         match self {
-            Profile::Car => maxspeed_tag.unwrap_or_else(|| car_speed(highway)),
-            // Motorcycles obey speed limits but cap at the same class default
-            // when the limit is missing. Slight bonus on small roads.
+            Profile::Car => car_travel_speed(highway, maxspeed_tag),
+            // As a car, with a slight bonus on small roads.
             Profile::Motorcycle => {
-                let base = maxspeed_tag.unwrap_or_else(|| car_speed(highway));
+                let base = car_travel_speed(highway, maxspeed_tag);
                 let bonus = match highway {
                     "tertiary" | "tertiary_link" | "unclassified" | "residential" => 1.05,
                     _ => 1.0,
@@ -141,25 +140,52 @@ const FOOT_WALKABLE: &[&str] = &[
     "cycleway",
 ];
 
+/// Share of the speed limit a car averages once bends, traffic and slowing for
+/// junctions are counted. A limit is a ceiling, not a travel speed; 0.8 is what
+/// OSRM's car profile uses.
+const LIMIT_TO_TRAVEL_SPEED: f32 = 0.8;
+
+fn car_travel_speed(highway: &str, maxspeed_tag: Option<f32>) -> f32 {
+    match maxspeed_tag {
+        Some(limit) => limit * LIMIT_TO_TRAVEL_SPEED,
+        None => car_speed(highway),
+    }
+}
+
+/// Average travel speed on roads without a `maxspeed` tag (as OSRM's car
+/// profile). Already a travel speed, so not scaled further.
 fn car_speed(highway: &str) -> f32 {
     match highway {
-        "motorway" => 110.0,
-        "motorway_link" => 70.0,
-        "trunk" => 90.0,
-        "trunk_link" => 60.0,
-        "primary" => 75.0,
-        "primary_link" => 50.0,
-        "secondary" => 65.0,
-        "secondary_link" => 45.0,
-        "tertiary" => 55.0,
-        "tertiary_link" => 40.0,
-        "unclassified" => 40.0,
-        "residential" => 30.0,
+        "motorway" => 90.0,
+        "motorway_link" => 45.0,
+        "trunk" => 85.0,
+        "trunk_link" => 40.0,
+        "primary" => 65.0,
+        "primary_link" => 30.0,
+        "secondary" => 55.0,
+        "secondary_link" => 25.0,
+        "tertiary" => 40.0,
+        "tertiary_link" => 20.0,
+        "unclassified" => 25.0,
+        "residential" => 25.0,
         "living_street" => 10.0,
-        "service" => 20.0,
-        "road" => 35.0,
+        "service" => 15.0,
         _ => 25.0,
     }
+}
+
+/// Highest realistic car speed on a `surface=*` value, if it limits at all.
+pub fn surface_cap_kmh(surface: &str) -> Option<f32> {
+    Some(match surface {
+        "cement" | "compacted" | "fine_gravel" => 80.0,
+        "paving_stones" | "metal" | "bricks" => 60.0,
+        "grass" | "wood" | "sett" | "grass_paver" | "gravel" | "unpaved" | "ground" | "dirt"
+        | "pebblestone" => 40.0,
+        "cobblestone" | "clay" => 30.0,
+        "earth" | "stone" | "rocky" | "sand" => 20.0,
+        "mud" => 10.0,
+        _ => return None,
+    })
 }
 
 fn bike_speed(highway: &str) -> f32 {
@@ -421,6 +447,15 @@ impl ProfileSpec {
         }
     }
 
+    /// The builtin whose traffic rules (access tags, one-ways, turn
+    /// restrictions) apply: custom profiles follow their `base`, else a car.
+    pub fn mode(&self) -> Profile {
+        match self {
+            ProfileSpec::Builtin(p) => *p,
+            ProfileSpec::Custom(c) => c.base.unwrap_or(Profile::Car),
+        }
+    }
+
     pub fn accepts(&self, highway: &str) -> bool {
         match self {
             ProfileSpec::Builtin(p) => p.accepts(highway),
@@ -531,8 +566,9 @@ mod tests {
 
     #[test]
     fn car_uses_maxspeed_when_present() {
-        assert_eq!(Profile::Car.speed_kmh("residential", None), 30.0);
-        assert_eq!(Profile::Car.speed_kmh("residential", Some(50.0)), 50.0);
+        assert_eq!(Profile::Car.speed_kmh("residential", None), 25.0);
+        // A limit is a ceiling: 50 km/h roads are driven at ~40 on average.
+        assert_eq!(Profile::Car.speed_kmh("residential", Some(50.0)), 40.0);
     }
 
     #[test]
@@ -568,9 +604,9 @@ mod tests {
         // Explicit speed, capped by maxspeed, scaled by factor.
         assert!((p.speed_kmh("motorway", None) - 95.0 * 0.9).abs() < 1e-4);
         assert!((p.speed_kmh("motorway", Some(80.0)) - 80.0 * 0.9).abs() < 1e-4);
-        // Base fallback with penalty: car service = 20 km/h → /2 ×0.9.
+        // Base fallback with penalty: car service = 15 km/h → /2 ×0.9.
         assert!(p.accepts("service"));
-        assert!((p.speed_kmh("service", None) - 20.0 * 0.9 / 2.0).abs() < 1e-4);
+        assert!((p.speed_kmh("service", None) - 15.0 * 0.9 / 2.0).abs() < 1e-4);
         // Unknown class not in base list → rejected.
         assert!(!p.accepts("runway"));
     }
@@ -583,7 +619,7 @@ mod tests {
         }));
         // Hook decides residential; everything else falls through to base.
         assert!((p.speed_kmh("residential", None) - 7.5).abs() < 1e-4);
-        assert!((p.speed_kmh("motorway", None) - 110.0).abs() < 1e-4);
+        assert!((p.speed_kmh("motorway", None) - 90.0).abs() < 1e-4);
     }
 
     #[test]

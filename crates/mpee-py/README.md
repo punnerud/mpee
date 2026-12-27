@@ -48,7 +48,16 @@ mpee build data/greater-london-latest.osm.pbf          # car (default)
 
 After this you are fully offline. The cache is reusable forever — a re-run of
 `mpee build` reuses it instantly (pass `--force` to rebuild, `--quiet` to
-hush progress).
+hush progress). Caches built by an older version with different routing rules
+are rebuilt automatically.
+
+**What a car route respects:** one-ways, `no_*`/`only_*` turn restrictions (via
+a node or a way), access tags (private/destination roads are used to reach an
+address on them, never to cut through), barriers such as bollards, and U-turns
+only at dead ends when avoiding a banned turn. Travel times assume 80 % of the
+speed limit plus a short wait at signals, like OSRM's car profile. **Not
+modelled:** time-dependent (`:conditional`) rules, delay per turn, live traffic,
+ferries, and vehicle height/weight limits.
 
 > **Download the area you operate in — not the whole world.** The cache scales
 > with map area: a city ≈ tens of MB, a whole country ≈ gigabytes (Norway ≈ 3
