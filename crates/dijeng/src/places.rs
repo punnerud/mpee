@@ -9,7 +9,7 @@
 use crate::ch::{self, ContractionHierarchy, PathScratch};
 use crate::mmm::{self, Ends, Plan};
 use crate::routing::RoutingService;
-use crate::search::Seed;
+use crate::search::{Seed, ToGo};
 use crate::streets::Snap;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
@@ -316,10 +316,9 @@ impl RoutingService {
         Some(Heading { prev: u, from: self.seed(ch, if stuck { v } else { at }, 0.0, 0.0) })
     }
 
-    /// Fastest way on from a stop without turning round in the road. A* over
-    /// (came from, at) states whose bound is the hierarchy's own answer; that
-    /// answer is final as soon as it doesn't turn round, so usually a single
-    /// query settles it.
+    /// Fastest way on from a stop without turning round in the road, other than
+    /// at a dead end. Mostly that is simply the fastest way; when it isn't, A*
+    /// over (came from, at) states, guided by the exact time to go.
     fn onward(
         &self,
         ch: &ContractionHierarchy,
@@ -329,71 +328,105 @@ impl RoutingService {
         targets: &[Seed],
         scratch: &mut PathScratch,
     ) -> Option<Leg> {
-        const MAX_STATES: usize = 20_000;
+        const MAX_STATES: usize = 5_000;
         let st = &self.streets;
         let base = |v: u32| st.base[v as usize];
+        let dead_end = |prev: u32, at: u32| st.at(at).all(|(_, w, _)| w == base(prev));
+        // Driven after the last node of the leg.
+        let (a, b) = st.ends[to.seg as usize];
+        let beyond = |last: u32| to.node.is_none().then(|| if base(last) == a { b } else { a });
+        // Turning at a stop itself costs nothing extra: the vehicle is parked.
+        let start = self.inv_perm[heading.from.node as usize];
+        let turn_cost = |prev: u32, at: u32, parked: bool| {
+            // Copies (see `turns`) have it in their edges already.
+            if !dead_end(prev, at) {
+                f32::INFINITY
+            } else if parked || base(at) != at {
+                0.0
+            } else {
+                crate::turns::U_TURN_S
+            }
+        };
+
+        let m = scratch.route(ch, &[self.seed(ch, start, 0.0, 0.0)], targets)?;
+        let nodes = self.graph_nodes(&scratch.path);
+        let mut way = vec![base(heading.prev)];
+        way.extend(nodes.iter().map(|&v| base(v)));
+        way.extend(nodes.last().and_then(|&v| beyond(v)));
+        if way.windows(3).all(|w| w[0] != w[2]) {
+            return Some(Leg {
+                secs: heading.from.dur + m.dur,
+                metres: heading.from.dist + m.dist,
+                from: *from,
+                to: *to,
+                nodes,
+            });
+        }
+
         struct Visit {
             prev: u32,
             at: u32,
             secs: f32,
             metres: f32,
             parent: usize,
-            /// The hierarchy's route from here may be driven as it stands.
-            settled: Option<Leg>,
+            /// The stop is reached: nothing more to drive.
+            done: bool,
         }
-        let mut visits: Vec<Visit> = Vec::new();
-        let mut heap: BinaryHeap<(std::cmp::Reverse<u64>, std::cmp::Reverse<usize>)> = BinaryHeap::new();
-        let dead_end = |prev: u32, at: u32| st.at(at).all(|(_, w, _)| w == base(prev));
-        let mut visit = |prev: u32, at: u32, secs: f32, metres: f32, parent: usize, visits: &mut Vec<Visit>, heap: &mut BinaryHeap<_>| {
-            let seed = [self.seed(ch, at, 0.0, 0.0)];
-            let Some(m) = scratch.route(ch, &seed, targets) else { return };
-            let nodes = self.graph_nodes(&scratch.path);
-            // Include the final stretch from the last node to the stop.
-            let end = match to.node {
-                Some(_) => None,
-                None => nodes.last().map(|&x| {
-                    let (a, b) = st.ends[to.seg as usize];
-                    if base(x) == a { b } else { a }
-                }),
-            };
-            let second = nodes.get(1).map(|&v| base(v)).or(end);
-            let back = second == Some(base(prev));
-            let turns_here = back && dead_end(prev, at);
-            let all: Vec<u32> = nodes.iter().map(|&v| base(v)).chain(end).collect();
-            let allowed = (!back || turns_here)
-                && all.windows(3).all(|w| w[0] != w[2] || dead_end(w[0], w[1]));
-            // Turning at the stop itself costs nothing extra: it is parked.
-            let secs = secs + if turns_here && !(parent == usize::MAX && from.node.is_some()) { crate::turns::U_TURN_S } else { 0.0 };
-            heap.push((
-                std::cmp::Reverse(((secs + m.dur) as f64 * 1e4) as u64),
-                std::cmp::Reverse(visits.len()),
-            ));
-            let settled = allowed.then(|| Leg { secs: secs + m.dur, metres: metres + m.dist, from: *from, to: *to, nodes });
-            visits.push(Visit { prev, at, secs, metres, parent, settled });
-        };
-        let at = self.inv_perm[heading.from.node as usize];
-        visit(heading.prev, at, heading.from.dur, heading.from.dist, usize::MAX, &mut visits, &mut heap);
+        let mut to_go = ToGo::new(ch, targets);
+        let mut visits = vec![Visit {
+            prev: heading.prev,
+            at: start,
+            secs: heading.from.dur,
+            metres: heading.from.dist,
+            parent: usize::MAX,
+            done: false,
+        }];
+        // Among equals the newest first, which walks straight to the stop.
+        let mut heap: BinaryHeap<(std::cmp::Reverse<u64>, usize)> = BinaryHeap::from([(std::cmp::Reverse(0), 0)]);
         let mut seen: HashSet<(u32, u32)> = HashSet::new();
-        while let Some((_, std::cmp::Reverse(i))) = heap.pop() {
-            if let Some(mut leg) = visits[i].settled.take() {
-                let mut j = visits[i].parent;
-                let mut first = Vec::new();
+        while let Some((_, i)) = heap.pop() {
+            let Visit { prev, at, secs, metres, parent, done } = visits[i];
+            if done {
+                let mut nodes = vec![at];
+                let mut j = parent;
                 while j != usize::MAX {
-                    first.push(visits[j].at);
+                    nodes.push(visits[j].at);
                     j = visits[j].parent;
                 }
-                first.reverse();
-                first.append(&mut leg.nodes);
-                leg.nodes = first;
-                return Some(leg);
+                // The visit that reached the stop repeats its node.
+                nodes.remove(0);
+                nodes.reverse();
+                return Some(Leg { secs, metres, from: *from, to: *to, nodes });
             }
-            let Visit { prev, at, secs, metres, .. } = visits[i];
-            if !seen.insert((prev, at)) || seen.len() > MAX_STATES {
+            if !seen.insert((prev, at)) {
                 continue;
             }
+            if seen.len() > MAX_STATES {
+                break;
+            }
+            let parked = parent == usize::MAX && from.node.is_some();
+            let mut push = |v: Visit, left: f32| {
+                let total = v.secs + left;
+                if total.is_finite() {
+                    heap.push((std::cmp::Reverse((total as f64 * 1e3) as u64), visits.len()));
+                    visits.push(v);
+                }
+            };
+            let (here, sink) = (ch.perm[at as usize], ch.perm[st.sink[base(at) as usize] as usize]);
+            let last = beyond(at);
+            for t in targets.iter().filter(|t| t.node == here || t.node == sink) {
+                let turn = if last == Some(base(prev)) { turn_cost(prev, at, parked) } else { 0.0 };
+                let done = Visit { prev, at, secs: secs + turn + t.dur, metres: metres + t.dist, parent: i, done: true };
+                push(done, 0.0);
+            }
             for (next, w, d) in self.net.out(at) {
-                if d != 0.0 && base(next) != base(prev) && !seen.contains(&(at, next)) {
-                    visit(at, next, secs + w, metres + d, i, &mut visits, &mut heap);
+                if d == 0.0 || seen.contains(&(at, next)) {
+                    continue;
+                }
+                let turn = if base(next) == base(prev) { turn_cost(prev, at, parked) } else { 0.0 };
+                if turn.is_finite() {
+                    let left = to_go.secs(ch.perm[next as usize]);
+                    push(Visit { prev: at, at: next, secs: secs + turn + w, metres: metres + d, parent: i, done: false }, left);
                 }
             }
         }

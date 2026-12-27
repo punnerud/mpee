@@ -221,6 +221,53 @@ impl Search {
     }
 }
 
+/// Exact times from any node to a fixed set of targets: one search back from
+/// the targets, then each node's answer from those of the nodes above it,
+/// worked out when first asked for ("CH potentials", Strasser & Zeitz 2021).
+/// For searches with rules of their own that want a perfect lower bound.
+pub struct ToGo<'a> {
+    down: Side<'a>,
+    back: Search,
+    known: std::collections::HashMap<u32, f32>,
+    todo: Vec<u32>,
+}
+
+impl<'a> ToGo<'a> {
+    pub fn new(ch: &'a ContractionHierarchy, targets: &[Seed]) -> Self {
+        let mut back = Search::new();
+        back.start(targets);
+        let side = Side::backward(ch);
+        while back.next_time().is_some() {
+            back.settle(&side, false);
+        }
+        ToGo { down: Side::forward(ch), back, known: Default::default(), todo: Vec::new() }
+    }
+
+    /// Seconds from CH node `v` to the nearest target; infinite if none.
+    pub fn secs(&mut self, v: u32) -> f32 {
+        self.todo.push(v);
+        while let Some(&u) = self.todo.last() {
+            if !self.known.contains_key(&u) {
+                let mut best = self.back.get(u).map_or(f32::INFINITY, |l| l.dur);
+                let waiting = self.todo.len();
+                for k in self.down.edges(u) {
+                    let to = self.down.up.edge_to[k];
+                    match self.known.get(&to) {
+                        Some(h) => best = best.min(h + self.down.up.edge_w[k]),
+                        None => self.todo.push(to),
+                    }
+                }
+                if self.todo.len() > waiting {
+                    continue;
+                }
+                self.known.insert(u, best);
+            }
+            self.todo.pop();
+        }
+        self.known[&v]
+    }
+}
+
 #[inline]
 fn push(h: &mut Vec<(f32, u32)>, item: (f32, u32)) {
     let mut i = h.len();
