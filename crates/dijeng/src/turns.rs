@@ -9,7 +9,8 @@
 //!   (`access=private|destination|…`) are entered through an *arrival* copy
 //!   that has no way back out to the public network. The original nodes keep
 //!   their way out, so routes may start or end in a zone but never cut through.
-//!   Barrier nodes (bollards …) are one-node zones nobody can pass.
+//!   Barrier nodes (bollards …) are one-node zones nobody can pass; there is a
+//!   copy per road leading up to them, from which one can only turn round.
 //! * **Turn restrictions.** Driving an approach that starts a restriction leads
 //!   to a *state* copy, "at y, having come from x", whose exits omit the banned
 //!   turn. Banning the turn alone would invite the router to carry on ten
@@ -19,10 +20,7 @@
 //!
 //! A destination can then be reached at its original node or at any copy, so
 //! every copied node gets a *sink* that all of them feed at zero distance.
-//! [`Copies::detect`] recovers sinks and copies from the finished CH, which
-//! keeps the cache formats unchanged and lets older caches load as before.
-
-use crate::ch::ContractionHierarchy;
+//! `streets::Net::streets` can recover sinks and copies from the graph alone.
 
 /// Time to turn round at a dead end.
 pub(crate) const U_TURN_S: f32 = 20.0;
@@ -33,40 +31,6 @@ const SINK_W_ORIGINAL: f32 = 0.0;
 /// Weight of the edge copy → sink: also zero, so it never shows up in a
 /// duration, but with the sign bit set so the two can be told apart by bits.
 const SINK_W_COPY: f32 = -0.0;
-
-/// Where copied nodes live in a loaded graph (all ids are input/CSR ids).
-pub struct Copies {
-    /// Original node → the node routes to it end at: its sink, or itself.
-    pub sink_of: Vec<u32>,
-    /// True for every state/arrival copy and sink, i.e. never snap to these.
-    pub hidden: Vec<bool>,
-}
-
-impl Copies {
-    pub fn detect(ch: &ContractionHierarchy, inv_perm: &[u32]) -> Copies {
-        let n = ch.graph_fwd.n;
-        let mut out = Copies { sink_of: (0..n as u32).collect(), hidden: vec![false; n] };
-        if ch.edge_dist_fwd.len() != ch.graph_fwd.edge_to.len() {
-            return out;
-        }
-        for u in 0..n {
-            for k in ch.graph_fwd.head[u] as usize..ch.graph_fwd.head[u + 1] as usize {
-                if ch.edge_dist_fwd[k] != 0.0 || ch.via_fwd[k] != u32::MAX {
-                    continue;
-                }
-                let (from, sink) = (inv_perm[u], inv_perm[ch.graph_fwd.edge_to[k] as usize]);
-                let bits = ch.graph_fwd.edge_w[k].to_bits();
-                if bits == SINK_W_ORIGINAL.to_bits() {
-                    out.sink_of[from as usize] = sink;
-                    out.hidden[sink as usize] = true;
-                } else if bits == SINK_W_COPY.to_bits() {
-                    out.hidden[from as usize] = true;
-                }
-            }
-        }
-        out
-    }
-}
 
 #[cfg(feature = "native")]
 pub use build::*;
@@ -108,7 +72,7 @@ mod build {
     ) -> Expanded {
         let mut base: Vec<u32> = (0..n as u32).collect();
         let edges = split_zones(&mut base, edges, local_only, barriers);
-        let mut edges = split_turns(&mut base, edges, banned);
+        let mut edges = split_turns(&mut base, edges, barriers, banned);
 
         let mut sink: HashMap<u32, u32> = HashMap::new();
         for copy in n..base.len() {
@@ -174,22 +138,39 @@ mod build {
                 base.len() as u32 - 1
             })
         };
+        let mut back: HashMap<(u32, u32), (f32, f32)> = HashMap::new();
+        for &(u, v, w, d) in edges.iter().filter(|e| barriers.contains(&e.0)) {
+            let known = back.entry((u, v)).or_insert((w, d));
+            if w < known.0 {
+                *known = (w, d);
+            }
+        }
+        // Up to a barrier and, for the time it takes to turn, back again.
+        let up_to = |from: u32, (u, v, w, d): Edge, base: &mut Vec<u32>, out: &mut Vec<Edge>| {
+            base.push(v);
+            let copy = base.len() as u32 - 1;
+            out.push((from, copy, w, d));
+            if let Some(&(w, d)) = back.get(&(v, u)) {
+                out.push((copy, from, w + U_TURN_S, d));
+            }
+        };
         for (&(u, v, w, d), &local) in edges.iter().zip(local_only) {
             let (uz, vz) = (zone[u as usize], zone[v as usize]);
-            if (!uz && vz) || barriers.contains(&v) {
+            if barriers.contains(&v) {
+                up_to(u, (u, v, w, d), base, &mut out);
+            } else if !uz && vz {
                 out.push((u, arrive(v, base, &mut todo), w, d));
             } else if uz || !local {
                 out.push((u, v, w, d));
             } // else: a local-only shortcut between two public nodes
         }
         while let Some(u) = todo.pop() {
-            if barriers.contains(&u) {
-                continue;
-            }
             let from = arrive(u, base, &mut todo);
             for &i in zone_out.get(&u).map_or(&[][..], |v| v) {
                 let (_, v, w, d) = edges[i];
-                if zone[v as usize] {
+                if barriers.contains(&v) {
+                    up_to(from, edges[i], base, &mut out);
+                } else if zone[v as usize] {
                     out.push((from, arrive(v, base, &mut todo), w, d));
                 }
             }
@@ -212,6 +193,7 @@ mod build {
         head: Vec<u32>,
         order: Vec<u32>,
         banned: &'a [Vec<u32>],
+        barriers: &'a HashSet<u32>,
         /// Per original node: its neighbour if it has just one, else `MANY`.
         /// Counts incoming roads too — a two-way road running into the exit of
         /// a one-way is a no-entry sign, not a place to turn round.
@@ -235,7 +217,8 @@ mod build {
         /// Legal continuations of a state.
         fn next(&self, s: &State) -> Vec<(State, f32, f32)> {
             let here = self.base[s.at as usize];
-            let dead_end = self.only_neighbour[here as usize] == s.prev;
+            let barrier = self.barriers.contains(&here);
+            let dead_end = barrier || self.only_neighbour[here as usize] == s.prev;
             let mut res = Vec::new();
             'edges: for e in self.out(s.at) {
                 let to = self.base[e.1 as usize];
@@ -256,7 +239,7 @@ mod build {
                     active.extend(ids.iter().map(|&p| (p, 1)));
                 }
                 active.sort_unstable();
-                let turning = if to == s.prev { U_TURN_S } else { 0.0 };
+                let turning = if to == s.prev && !barrier { U_TURN_S } else { 0.0 };
                 res.push((State { prev: here, at: e.1, active }, e.2 + turning, e.3));
             }
             res
@@ -292,7 +275,12 @@ mod build {
         }
     }
 
-    fn split_turns(base: &mut Vec<u32>, mut edges: Vec<Edge>, banned: &[Vec<u32>]) -> Vec<Edge> {
+    fn split_turns(
+        base: &mut Vec<u32>,
+        mut edges: Vec<Edge>,
+        barriers: &HashSet<u32>,
+        banned: &[Vec<u32>],
+    ) -> Vec<Edge> {
         if banned.is_empty() {
             return edges;
         }
@@ -323,7 +311,7 @@ mod build {
                 *slot = if *slot == UNSEEN || *slot == nb { nb } else { MANY };
             }
         }
-        let net = Net { base, edges: &edges, head, order, banned, only_neighbour, starts };
+        let net = Net { base, edges: &edges, head, order, banned, barriers, only_neighbour, starts };
 
         let entries: Vec<(usize, State)> = (0..edges.len())
             .filter_map(|i| net.entry(&edges[i]).map(|s| (i, s)))
@@ -378,20 +366,25 @@ mod build {
         use crate::graph::CsrGraph;
         use crate::routing::RoutingService;
 
-        /// Node `i` sits at longitude `i`/1000 so snapping picks it exactly.
+        /// Nodes sit on a curve, so that no road passes through a node that
+        /// isn't on it and snapping to a node's position picks it exactly.
+        fn at(i: u32) -> (f32, f32) {
+            (i as f32 * i as f32 / 20000.0, i as f32 / 1000.0)
+        }
+
         fn service(n: usize, ex: &Expanded) -> RoutingService {
             assert!(ex.base.len() >= n);
             let (g, dist) = CsrGraph::from_edges_with_dist(ex.base.len(), &ex.edges);
             let ch = crate::ch::build_with_dist(&g, &dist);
             let coords: Vec<(f32, f32)> =
-                ex.base.iter().map(|&b| (0.0, b as f32 / 1000.0)).collect();
+                ex.base.iter().map(|&b| at(b)).collect();
             RoutingService::new(ch, coords.into())
         }
 
         fn path(svc: &RoutingService, a: u32, b: u32) -> Option<Vec<u32>> {
-            let r = svc.route(0.0, a as f32 / 1000.0, 0.0, b as f32 / 1000.0)?;
+            let r = svc.route(at(a).0, at(a).1, at(b).0, at(b).1)?;
             // The matrix must agree with the route it stands for.
-            let m = svc.matrix(&[(0.0, a as f32 / 1000.0)], &[(0.0, b as f32 / 1000.0)]).0;
+            let m = svc.matrix(&[at(a)], &[at(b)]).0;
             assert!((m[0] - r.duration_s).abs() < 1e-2);
             assert!(a != b || m[0] == 0.0);
             Some(r.geometry.iter().map(|p| (p.1 * 1000.0).round() as u32).collect())
@@ -402,7 +395,7 @@ mod build {
         }
 
         fn via(svc: &RoutingService, stops: &[u32]) -> Vec<Vec<u32>> {
-            let pts: Vec<_> = stops.iter().map(|&s| (0.0, s as f32 / 1000.0)).collect();
+            let pts: Vec<_> = stops.iter().map(|&s| at(s)).collect();
             let legs = svc.route_via(&pts).unwrap();
             legs.iter()
                 .map(|l| l.geometry.iter().map(|p| (p.1 * 1000.0).round() as u32).collect())
@@ -520,6 +513,25 @@ mod build {
             assert_eq!(path(&svc, 0, 3).unwrap(), [0, 1, 2, 3]);
             assert_eq!(path(&svc, 0, 4).unwrap(), [0, 4]);
             assert_eq!(path(&svc, 4, 3).unwrap(), [4, 3]);
+        }
+
+        #[test]
+        fn one_can_turn_round_at_a_barrier() {
+            // The road past 1 is closed at 2, and 0→1→3 banned.
+            let e = two_way(&[(0, 1, 5.), (1, 2, 5.), (2, 4, 5.), (1, 3, 5.), (4, 3, 90.), (0, 3, 200.)]);
+            let local = vec![false; e.len()];
+            let shut = HashSet::from([2]);
+            let svc = service(5, &expand(5, &e, &local, &shut, &[vec![0, 1, 3]]));
+            assert_eq!(path(&svc, 0, 3).unwrap(), [0, 1, 2, 1, 3]);
+            assert_eq!(path(&svc, 0, 4).unwrap(), [0, 1, 2, 1, 3, 4]);
+            // The same after a stop, and it takes time.
+            let svc = service(5, &expand(5, &e, &local, &shut, &[]));
+            assert_eq!(via(&svc, &[0, 1, 0]), [vec![0, 1], vec![1, 2, 1, 0]]);
+            assert_eq!(svc.route(at(0).0, at(0).1, at(3).0, at(3).1).unwrap().duration_s, 10.0);
+            let legs = svc.route_via(&[at(0), at(1), at(0)]).unwrap();
+            assert!((legs[1].duration_s - 35.0).abs() < 0.1);
+            // Nobody gets past it that way.
+            assert_eq!(path(&svc, 1, 4).unwrap(), [1, 3, 4]);
         }
     }
 }

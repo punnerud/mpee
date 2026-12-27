@@ -223,9 +223,9 @@ cargo run --release --bin bench_matrix    -- london car 10000,30000
 cargo run --release --bin bench_knn       -- london 50000 160
 cargo run --release --bin bench_latency   -- london 200000
 
-# 4. Start the OSRM-compatible HTTP server (multi-profile)
-cargo run --release --bin serve
-# /car/route/v1/...  /bicycle/table/v1/...  etc.
+# 4. Start the OSRM-compatible HTTP server
+cargo run --release -p mpee-osrm --bin osrm-routed -- <map>
+# see docs/osrm.md
 ```
 
 Other profiles build the same way:
@@ -378,7 +378,6 @@ src/
     bench_osrm.rs     — comparison against an OSRM HTTP server
     parser_bench.rs   — verify parallel PBF parser
     rtbl_inspect.rs   — read an RTBL file and report contents + CRC
-    serve.rs          — OSRM-compatible HTTP server (multi-profile)
     intercity.rs      — misc
     ch_test.rs        — misc
     delta_repro.rs    — repro for delta-stepping

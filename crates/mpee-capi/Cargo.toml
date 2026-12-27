@@ -1,0 +1,16 @@
+[package]
+name = "mpee-capi"
+version = "0.1.0"
+edition = "2024"
+description = "C API of MPEE: include/mpee.h, and include/osrmc.h for programs written for libosrmc"
+license = "MIT"
+
+[lib]
+name = "mpee"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+dijeng = { path = "../dijeng" }
+mpee-osrm = { path = "../mpee-osrm" }
+serde_json = "1"
+libc = "0.2"

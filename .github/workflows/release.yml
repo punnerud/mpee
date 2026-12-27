@@ -65,7 +65,8 @@ jobs:
   macos:
     # Both architectures in one job: Mac runners are scarce, and waiting for
     # two of them has made whole releases time out.
-    runs-on: macos-latest
+    # Intel: builds both, and the arm64 runners are at times out of capacity.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

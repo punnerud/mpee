@@ -188,11 +188,16 @@ fn nearest_neighbour(dur: &[f32], n: usize, roundtrip: bool) -> Vec<usize> {
 
 /// 2-opt (segment reversal) + Or-opt (move 1–3 stops) to convergence.
 /// Positions 0 (and the last, for open paths) are pinned.
-fn local_search(dur: &[f32], n: usize, order: &mut Vec<usize>, roundtrip: bool) {
+///
+/// Costs are compared in `f64`, and a move must gain a thousandth of a second:
+/// with `f32` sums two orders can each look better than the other, forever.
+fn local_search(dur: &[f32], n: usize, order: &mut [usize], roundtrip: bool) {
+    const GAIN: f64 = 1e-3;
     let len = order.len();
     if len < 4 {
         return;
     }
+    let d = |i: usize, j: usize| at(dur, n, i, j) as f64;
     let lo = 1usize; // first movable position
     let hi = if roundtrip { len - 1 } else { len - 2 }; // last movable position
     let mut improved = true;
@@ -200,49 +205,41 @@ fn local_search(dur: &[f32], n: usize, order: &mut Vec<usize>, roundtrip: bool) 
         improved = false;
         // 2-opt: reverse order[a..=b].
         for a in lo..hi {
+            // Asymmetric matrices change interior arc cost on reversal too.
+            let (mut forth, mut back) = (0.0f64, 0.0f64);
             for b in (a + 1)..=hi {
-                let prev = order[a - 1];
-                let next = if b + 1 < len { order[b + 1] } else { order[0] };
-                let removed = at(dur, n, prev, order[a]) + at(dur, n, order[b], next);
-                let added = at(dur, n, prev, order[b]) + at(dur, n, order[a], next);
-                // Asymmetric matrices change interior arc cost on reversal too.
-                let mut interior_old = 0.0f32;
-                let mut interior_new = 0.0f32;
-                for k in a..b {
-                    interior_old += at(dur, n, order[k], order[k + 1]);
-                    interior_new += at(dur, n, order[k + 1], order[k]);
-                }
-                if added + interior_new + 1e-6 < removed + interior_old {
+                forth += d(order[b - 1], order[b]);
+                back += d(order[b], order[b - 1]);
+                let (prev, next) = (order[a - 1], order[(b + 1) % len]);
+                let old = d(prev, order[a]) + forth + d(order[b], next);
+                let new = d(prev, order[b]) + back + d(order[a], next);
+                if new + GAIN < old {
                     order[a..=b].reverse();
+                    (forth, back) = (back, forth);
                     improved = true;
                 }
             }
         }
         // Or-opt: relocate a segment of 1–3 stops.
         for seg in 1..=3usize {
-            for a in lo..=hi.saturating_sub(seg - 1) {
+            for a in lo..(hi + 2).saturating_sub(seg) {
                 let b = a + seg - 1;
-                if b > hi {
-                    break;
-                }
-                for ins in lo..=hi + 1 {
-                    if ins >= a && ins <= b + 1 {
-                        continue;
+                let (first, last) = (order[a], order[b]);
+                let (prev, next) = (order[a - 1], order[(b + 1) % len]);
+                let out = d(prev, first) + d(last, next) - d(prev, next);
+                // To between positions `p` and `p + 1`.
+                let better = |p: usize| {
+                    let (u, v) = (order[p], order[(p + 1) % len]);
+                    d(u, first) + d(last, v) - d(u, v) + GAIN < out
+                };
+                let place = (0..a - 1).chain(b + 1..hi + 1).find(|&p| better(p));
+                if let Some(p) = place {
+                    if p > b {
+                        order[a..=p].rotate_left(seg);
+                    } else {
+                        order[p + 1..=b].rotate_right(seg);
                     }
-                    let cost = |o: &[usize]| tour_cost(dur, n, o, roundtrip);
-                    let before = cost(order);
-                    let mut cand = Vec::with_capacity(len);
-                    cand.extend_from_slice(&order[..a]);
-                    cand.extend_from_slice(&order[b + 1..]);
-                    let ins_adj = if ins > b { ins - seg } else { ins };
-                    for (off, &v) in order[a..=b].iter().enumerate() {
-                        cand.insert(ins_adj + off, v);
-                    }
-                    if cost(&cand) + 1e-6 < before {
-                        *order = cand;
-                        improved = true;
-                        break;
-                    }
+                    improved = true;
                 }
             }
         }
@@ -333,6 +330,44 @@ mod tests {
             tour_cost(&d, n, &order, true) <= tour_cost(&d, n, &nn, true) + 1e-3,
             "local search must not be worse than its NN start"
         );
+    }
+
+    /// Travel times as they come, asymmetric and not round, used to send the
+    /// search around in circles.
+    #[test]
+    fn heuristic_ends_and_leaves_nothing_to_gain() {
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u32 << 24) as f32
+        };
+        for round in 0..200 {
+            let n = 14 + round % 50;
+            let pts: Vec<(f32, f32)> = (0..n).map(|_| (rnd() * 3000.0, rnd() * 3000.0)).collect();
+            let mut d = vec![0.0f32; n * n];
+            for i in 0..n {
+                for j in (0..n).filter(|&j| j != i) {
+                    d[i * n + j] = (pts[i].0 - pts[j].0).hypot(pts[i].1 - pts[j].1) * (1.0 + 0.2 * rnd());
+                }
+            }
+            for roundtrip in [true, false] {
+                let order = tsp_order(&d, n, roundtrip);
+                let mut sorted = order.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+                assert!(order[0] == 0 && (roundtrip || order[n - 1] == n - 1));
+                // No single stop is better placed elsewhere.
+                let cost = tour_cost(&d, n, &order, roundtrip);
+                for a in 1..n - !roundtrip as usize {
+                    for to in 1..n - !roundtrip as usize {
+                        let mut other = order.clone();
+                        let v = other.remove(a);
+                        other.insert(to, v);
+                        assert!(tour_cost(&d, n, &other, roundtrip) > cost - 0.05);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

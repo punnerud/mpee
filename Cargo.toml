@@ -4,6 +4,8 @@ members = [
     "crates/brooom",
     "crates/dijeng",
     "crates/matcodec",
+    "crates/mpee-osrm",
+    "crates/mpee-capi",
     "crates/mpee-cli",
     "crates/mpee-viz",
     "crates/mpee-py",

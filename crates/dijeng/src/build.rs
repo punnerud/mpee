@@ -15,11 +15,13 @@
 use std::path::{Path, PathBuf};
 
 use crate::osm_profile::{Profile, ProfileSpec};
+use crate::streets::Net;
 
 /// Bump when the same `.pbf` + profile yields different routes or sidecars, so
 /// caches from older versions are rebuilt instead of silently reused.
 /// 2: turn restrictions, access rules, realistic car speeds, `.addr`.
-const BUILD_VERSION: &str = "2";
+/// 3: `.streets` (snap along roads, guidance), ferries.
+const BUILD_VERSION: &str = "3";
 
 /// Paths written (or reused) and graph size, returned by [`build_cache`].
 pub struct BuildResult {
@@ -101,6 +103,122 @@ pub fn build_cache(
     build_cache_dem(pbf, profile, progress, force, keep_csr, None)
 }
 
+/// Make the hierarchy of an already built map again, leaving out some kinds
+/// of road (`streets::flag`): what requests that exclude them are answered
+/// from. With `exclude = 0`, the ordinary one.
+pub fn contract(map: &str, exclude: u16) -> Result<PathBuf, String> {
+    let pp = crate::cache_pp::load_mmap(format!("{map}.pp")).map_err(|e| format!("{map}.pp: {e}"))?;
+    let streets = crate::streets::Streets::load_mmap(format!("{map}.streets").as_ref(), pp.graph.n)
+        .map_err(|e| format!("{map}.streets: {e}"))?;
+    let (g, dist) = (&pp.graph, &pp.edge_dist);
+    let (mut head, mut to, mut w, mut d) = (vec![0u32], Vec::new(), Vec::new(), Vec::new());
+    for u in 0..g.n {
+        for k in g.head[u] as usize..g.head[u + 1] as usize {
+            let v = g.edge_to[k];
+            let off = !g.edge_w[k].is_finite()
+                || exclude != 0
+                && dist[k] != 0.0
+                && streets.between(u as u32, v).is_some_and(|(s, _)| streets.flags(s) & exclude != 0);
+            if !off {
+                to.push(v);
+                w.push(g.edge_w[k]);
+                d.push(dist[k]);
+            }
+        }
+        head.push(to.len() as u32);
+    }
+    let graph = crate::graph::CsrGraph { n: g.n, head: head.into(), edge_to: to.into(), edge_w: w.into() };
+    let h = crate::ch::build_with_dist(&graph, &d);
+    let path: PathBuf =
+        if exclude == 0 { format!("{map}.ch") } else { crate::streets::excluding_path(map, exclude) }.into();
+    let new = path.with_extension("ch.new");
+    crate::cache_ch::save(&new, &h)
+        .and_then(|_| std::fs::rename(&new, &path))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Another name for a built map, for [`set_speeds`] and [`contract`] to change
+/// without touching the first; hierarchies aren't taken along. Files are
+/// shared where the file system can.
+pub fn copy_map(map: &str, to: &str) -> Result<(), String> {
+    for (from, ext) in
+        [("pp", "pp.orig"), ("streets", "streets.orig"), ("pp", "pp"), ("streets", "streets"), ("names", "names"), ("addr", "addr"), ("elev", "elev")]
+    {
+        let (from, to) = (format!("{map}.{from}"), format!("{to}.{ext}"));
+        let _ = std::fs::remove_file(&to);
+        if Path::new(&from).is_file() {
+            std::fs::hard_link(&from, &to)
+                .or_else(|_| std::fs::copy(&from, &to).map(|_| ()))
+                .map_err(|e| format!("{to}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Put measured speeds (km/h, by the OSM ids of two neighbouring nodes; 0 =
+/// closed) into an already built map, in place of the profile's. Always
+/// relative to the map as extracted, so an empty list restores that. Follow
+/// up with [`contract`]. Returns how many stretches of road were found.
+pub fn set_speeds(map: &str, speeds: &std::collections::HashMap<(i64, i64), f32>) -> Result<usize, String> {
+    let file = |ext: &str| PathBuf::from(format!("{map}.{ext}"));
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    for ext in ["pp", "streets"] {
+        let (now, orig) = (file(ext), file(&format!("{ext}.orig")));
+        if !orig.is_file() {
+            if speeds.is_empty() {
+                return Ok(0);
+            }
+            std::fs::copy(&now, &orig).map_err(|e| err(&now, e))?;
+        }
+    }
+    let pp = crate::cache_pp::load_mmap(file("pp.orig")).map_err(|e| err(&file("pp.orig"), e))?;
+    let mut st = crate::streets::Streets::load_mmap(&file("streets.orig"), pp.graph.n)
+        .map_err(|e| err(&file("streets.orig"), e))?;
+    let id = |v: u32| st.osm_id[st.base[v as usize] as usize];
+    let measured = |u: u32, v: u32, metres: f32| {
+        let kmh = *speeds.get(&(id(u), id(v)))?;
+        Some(if kmh > 0.0 { metres / (kmh / 3.6) } else { f32::INFINITY })
+    };
+    let g = &pp.graph;
+    let mut w = g.edge_w.to_vec();
+    for u in 0..g.n as u32 {
+        for k in g.head[u as usize] as usize..g.head[u as usize + 1] as usize {
+            let v = g.edge_to[k];
+            if pp.edge_dist[k] == 0.0 {
+                continue;
+            }
+            if let Some(secs) = measured(u, v, pp.edge_dist[k]) {
+                // Whatever is spent waiting at the end stays the same.
+                let before = st.between(u, v).map_or(w[k], |(s, f)| st.travel(s, f));
+                w[k] = secs + (w[k] - before).max(0.0);
+            }
+        }
+    }
+    let mut found = 0;
+    let mut secs = st.secs.to_vec();
+    for (s, &(a, b)) in st.ends.iter().enumerate() {
+        let (ab, ba) = &mut secs[s];
+        for (u, v, t) in [(a, b, ab), (b, a, ba)] {
+            if let Some(new) = measured(u, v, st.metres[s]).filter(|_| t.is_finite()) {
+                *t = new;
+                found += 1;
+            }
+        }
+    }
+    st.secs = secs.into();
+    let graph = crate::graph::CsrGraph { n: g.n, head: g.head.clone(), edge_to: g.edge_to.clone(), edge_w: w.into() };
+    let (reverse, rev_dist) = crate::bidir::transpose_with_dist(&graph, &pp.edge_dist);
+    // Beside the old files, then in their place: they may be in use.
+    let (new_pp, new_st) = (file("pp.new"), file("streets.new"));
+    crate::cache_pp::save(&new_pp, &graph, &reverse, &pp.light_count, &pp.new_id, &pp.coords, pp.delta, &pp.edge_dist, &rev_dist)
+        .and_then(|_| st.save(&new_st))
+        .and_then(|_| std::fs::rename(&new_pp, file("pp")))
+        .and_then(|_| std::fs::rename(&new_st, file("streets")))
+        .map_err(|e| err(&file("pp"), e))?;
+    Ok(found)
+}
+
 /// `build_cache` with an optional DEM directory of SRTM `.hgt` tiles. When
 /// given: every node's elevation is sampled into a `.elev` sidecar, and for
 /// gravity-sensitive profiles (anything except builtin car/motorcycle) edge
@@ -115,8 +233,6 @@ pub fn build_cache_dem(
     keep_csr: bool,
     dem: Option<&Path>,
 ) -> Result<BuildResult, String> {
-    use crate::{cache, cache_ch, cache_pp, ch, names, osm, preprocess::preprocess};
-
     let profile: ProfileSpec = profile.into();
     let suffix = if matches!(profile, ProfileSpec::Builtin(Profile::Car)) {
         String::new()
@@ -137,7 +253,7 @@ pub fn build_cache_dem(
     let current = std::fs::read_to_string(&version_path)
         .map_or(false, |v| v.trim() == BUILD_VERSION);
     if !force && pp_path.is_file() && ch_path.is_file() && (current || !pbf.is_file()) {
-        let nodes = cache_pp::load_mmap(&pp_path)
+        let nodes = crate::cache_pp::load_mmap(&pp_path)
             .map(|p| p.coords.as_slice().len())
             .unwrap_or(0);
         return Ok(BuildResult {
@@ -151,6 +267,44 @@ pub fn build_cache_dem(
             build_secs: 0.0,
             cached: true,
         });
+    }
+
+    let (nodes, edges) = extract(pbf, profile, &base, progress, keep_csr, dem)?;
+    let build_secs = {
+        let _silencer = StdoutSilencer::new(!progress);
+        let t = std::time::Instant::now();
+        contract(&base, 0)?;
+        t.elapsed().as_secs_f64()
+    };
+    if let Err(e) = std::fs::write(&version_path, BUILD_VERSION) {
+        eprintln!("[build] failed to write {}: {e}", version_path.display());
+    }
+    Ok(BuildResult { csr_path, pp_path, ch_path, names_path, addr_path, nodes, edges, build_secs, cached: false })
+}
+
+/// Everything but the hierarchy: read the map, work out what may be driven and
+/// how fast, and write `<base>.pp`, `.streets` and the other sidecars. Follow
+/// up with [`contract`]. Returns the number of nodes and edges.
+pub fn extract(
+    pbf: &Path,
+    profile: impl Into<ProfileSpec>,
+    base: &str,
+    progress: bool,
+    keep_csr: bool,
+    dem: Option<&Path>,
+) -> Result<(usize, usize), String> {
+    use crate::{cache, cache_pp, names, osm, preprocess::preprocess};
+    let profile: ProfileSpec = profile.into();
+    let file = |ext: &str| PathBuf::from(format!("{base}.{ext}"));
+    let (csr_path, pp_path, names_path, addr_path) = (file("csr"), file("pp"), file("names"), file("addr"));
+    // Of an earlier build; nothing derived from it holds any more.
+    for old in ["ch", "version", "pp.orig", "streets.orig"] {
+        let _ = std::fs::remove_file(file(old));
+    }
+    for set in 1..1u16 << crate::streets::CLASSES.len() {
+        let on = |i: &usize| set >> i & 1 == 1;
+        let flags = (0..crate::streets::CLASSES.len()).filter(on).map(|i| crate::streets::CLASSES[i].1).sum();
+        let _ = std::fs::remove_file(crate::streets::excluding_path(base, flags));
     }
 
     // Suppress the engine's progress chatter when not wanted.
@@ -168,6 +322,7 @@ pub fn build_cache_dem(
         name_pool,
         street_nodes,
         addresses,
+        streets,
     } = osm::load_osm_routing_par(pbf, profile.clone()).map_err(|e| format!("osm load: {e}"))?;
     if keep_csr {
         if let Err(e) = cache::save(&csr_path, &graph, &coords, edge_dist.as_slice()) {
@@ -265,23 +420,23 @@ pub fn build_cache_dem(
     }
     street_offsets[k] = street_node_flat.len() as u32;
 
+    let net = Net { graph: pre.graph, reverse, dist: pre.edge_dist };
     cache_pp::save(
         pp_path.as_path(),
-        &pre.graph,
-        &reverse,
+        &net.graph,
+        &net.reverse,
         &pre.light_count,
         &pre.new_id,
         &new_coords,
         delta,
-        pre.edge_dist.as_slice(),
+        &net.dist,
         &rev_edge_dist,
     )
     .map_err(|e| format!("pp save: {e}"))?;
 
-    let t = std::time::Instant::now();
-    let h = ch::build_with_dist(&pre.graph, pre.edge_dist.as_slice());
-    let build_secs = t.elapsed().as_secs_f64();
-    cache_ch::save(ch_path.as_path(), &h).map_err(|e| format!("ch save: {e}"))?;
+    let mut streets = streets.finish(&pre.new_id, &net);
+    streets.profile = profile.mode().name().to_owned();
+    streets.save(&file("streets")).map_err(|e| format!("streets save: {e}"))?;
 
     // Street-name + intersection sidecar for offline geocoding (deletable when
     // only routing is needed — it never affects route/solve).
@@ -295,7 +450,7 @@ pub fn build_cache_dem(
         for old in 0..graph.n {
             new_elev[pre.new_id[old] as usize] = elev[old];
         }
-        let elev_path = PathBuf::from(format!("{base}.elev"));
+        let elev_path = file("elev");
         if let Err(e) = crate::elevation::save_elev(&elev_path, &new_elev) {
             eprintln!("[build] failed to write elevation sidecar: {e}");
         } else if progress {
@@ -311,25 +466,11 @@ pub fn build_cache_dem(
         Err(e) => eprintln!("[build] failed to write address sidecar: {e}"),
     }
 
-    if let Err(e) = std::fs::write(&version_path, BUILD_VERSION) {
-        eprintln!("[build] failed to write {}: {e}", version_path.display());
-    }
-
     // The .csr is only a PBF-parse accelerator for rebuilds; routing/solve use
     // .pp + .ch. Drop any stale one by default to keep the footprint small.
     if !keep_csr {
         let _ = std::fs::remove_file(&csr_path);
     }
 
-    Ok(BuildResult {
-        csr_path,
-        pp_path,
-        ch_path,
-        names_path,
-        addr_path,
-        nodes: pre.graph.n,
-        edges: pre.graph.m(),
-        build_secs,
-        cached: false,
-    })
+    Ok((net.graph.n, net.graph.m()))
 }

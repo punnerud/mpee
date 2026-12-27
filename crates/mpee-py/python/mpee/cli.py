@@ -297,7 +297,9 @@ def cmd_build(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="mpee",
-        description="MPEE — offline route calculations and optimization.")
+        description="MPEE — offline route calculations and optimization.",
+        epilog="Also OSRM's tools, with their own options: osrm-extract, osrm-contract, "
+               "osrm-routed, … (try `mpee osrm-routed --help`).")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pr = sub.add_parser("route", help="point-to-point driving route")
@@ -375,6 +377,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # `mpee osrm-routed map.osrm`: OSRM's tools, with their own options.
+    if argv and argv[0].startswith("osrm-"):
+        from . import osrm
+        if argv[0][5:] in osrm.TOOLS:
+            return osrm.tool(argv[0][5:], argv[1:])
     args = build_parser().parse_args(argv)
     return args.func(args)
 

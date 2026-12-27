@@ -20,6 +20,31 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --workspace --exclude mpee-py --locked
+  osrm:
+    # The tools, the C library and the Python module on a real map.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p mpee-osrm -p mpee-capi
+      - run: curl -fsSL --retry 8 --retry-all-errors --retry-delay 15 -o monaco.osm.pbf https://download.geofabrik.de/europe/monaco-latest.osm.pbf
+      - run: python3 crates/mpee-osrm/tests/smoke.py target/release monaco.osm.pbf
+      - name: C library
+        run: |
+          target/release/osrm-extract monaco.osm.pbf
+          target/release/osrm-contract monaco.osrm
+          cc -Wall -Werror -Icrates/mpee-capi/include crates/mpee-capi/examples/smoke.c \
+             -Ltarget/release -lmpee -Wl,-rpath,target/release -o smoke
+          ./smoke monaco.osrm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Python module
+        run: |
+          pip install maturin
+          maturin build --release --out dist --manifest-path crates/mpee-py/Cargo.toml
+          pip install --no-index --find-links dist mpee
+          python crates/mpee-py/tests/osrm_smoke.py monaco.osrm
   wasm:
     runs-on: ubuntu-latest
     steps:

@@ -1,7 +1,7 @@
 # Live layer — design
 
 **Status: L0 shipped** (`/live/v1/report` + `/live/v1/status` + delay store +
-rebuild-and-swap thread in `serve`, see below); L1–L3 remain design. This is the plan for giving MPEE live
+rebuild-and-swap thread, `osrm-routed --live <seconds>`); L1–L3 remain design. This is the plan for giving MPEE live
 travel times without a traffic-data subscription: the fleet itself, plus a
 handful of cheap external probes, becomes the sensor network. It builds
 directly on two things that already exist: the matrix broker's temporal

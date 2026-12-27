@@ -20,6 +20,7 @@ crate-type = ["cdylib"]
 # solver thread populated.
 brooom     = { path = "../brooom", default-features = false, features = ["parallel", "gpu", "pyspell-python"] }  # no ONNX/OSRM/clap — keep rayon + wgpu + the constraint DSL
 dijeng = { path = "../dijeng" }
+mpee-osrm = { path = "../mpee-osrm" }
 
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py38"] }
 
