@@ -97,7 +97,38 @@ pub fn build(g: &CsrGraph) -> ContractionHierarchy {
 }
 
 pub fn build_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> ContractionHierarchy {
+    build_ordered(g, edge_dist, None).0
+}
+
+/// How hard a node may be to contract and still belong to its region's part of
+/// the hierarchy; harder ones go to the shared top.
+const REGION_PRIORITY: i32 = 4;
+
+/// A hierarchy in which the inside of every region is contracted without
+/// regard to the others, and what is left is a top shared by all: from a node
+/// in a region, everything upwards is in that region or in the top. Returns
+/// the size of the top; its nodes come first (ids `0..top`).
+pub fn build_in_regions(g: &CsrGraph, edge_dist: &[f32], region: &[u32]) -> (ContractionHierarchy, usize) {
+    assert_eq!(region.len(), g.n);
+    build_ordered(g, edge_dist, Some(region))
+}
+
+fn build_ordered(g: &CsrGraph, edge_dist: &[f32], region: Option<&[u32]>) -> (ContractionHierarchy, usize) {
     let n = g.n;
+    // Nodes with a road to another region wait for the top.
+    let mut border = vec![false; if region.is_some() { n } else { 0 }];
+    if let Some(region) = region {
+        for u in 0..n {
+            for &v in &g.edge_to[g.head[u] as usize..g.head[u + 1] as usize] {
+                if region[u] != region[v as usize] {
+                    border[u] = true;
+                    border[v as usize] = true;
+                }
+            }
+        }
+    }
+    let mut inside = region.is_some();
+    let mut top = n;
     let t_total = Instant::now();
     let has_dist = edge_dist.len() == g.m();
 
@@ -180,8 +211,17 @@ pub fn build_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> ContractionHierarchy 
     let mut last_progress_rank: u32 = 0;
     let mut neighbor_set: Vec<u32> = Vec::with_capacity(64);
 
-    while let Some((Reverse(p_old), v)) = pq.pop() {
-        if contracted[v as usize] {
+    loop {
+        let next = pq.pop();
+        if inside && next.map_or(true, |(Reverse(p), _)| p > REGION_PRIORITY) {
+            inside = false;
+            top = n - next_rank as usize;
+            pq.clear();
+            pq.extend((0..n).filter(|&v| !contracted[v]).map(|v| (Reverse(current_priority[v]), v as u32)));
+            continue;
+        }
+        let Some((Reverse(p_old), v)) = next else { break };
+        if contracted[v as usize] || inside && border[v as usize] {
             continue;
         }
         if p_old != current_priority[v as usize] {
@@ -393,7 +433,7 @@ pub fn build_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> ContractionHierarchy 
         t_reorder.elapsed().as_secs_f64()
     );
 
-    ContractionHierarchy {
+    let h = ContractionHierarchy {
         graph_fwd: CsrGraph {
             n,
             head: new_head_fwd.into(),
@@ -414,7 +454,8 @@ pub fn build_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> ContractionHierarchy 
         edge_dist_fwd: new_edge_dist_fwd.into(),
         edge_dist_bwd: new_edge_dist_bwd.into(),
         perm: inv.into(),
-    }
+    };
+    (h, top)
 }
 
 /// After a rank-ordered build (`SSSPCH1B`), the *internal* vertex ID for an
