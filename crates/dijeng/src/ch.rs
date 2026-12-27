@@ -82,7 +82,8 @@ pub struct ContractionHierarchy {
     pub edge_dist_fwd: Buffer<f32>,
     pub edge_dist_bwd: Buffer<f32>,
     /// Maps a vertex ID from the *input* CSR graph to the internal
-    /// rank-ordered ID used by `query`. For SSSPCH1A caches and freshly
+    /// rank-ordered ID used by `query`; `u32::MAX` for shape points left out
+    /// of the hierarchy (see `junctions`). For SSSPCH1A caches and freshly
     /// built CHs that haven't been reordered, this is the identity.
     pub perm: Buffer<u32>,
 }
@@ -551,36 +552,9 @@ impl PathScratch {
     }
 
     /// The search of [`Self::route`] alone; the path is had from `unpack`,
-    /// which takes as long again, or in part from `ends`.
+    /// which takes as long again.
     pub(crate) fn meet(&mut self, ch: &ContractionHierarchy, srcs: &[Seed], dsts: &[Seed]) -> Option<Meeting> {
         self.run(ch, srcs, dsts, 0.0, &mut Vec::new())
-    }
-
-    /// First two nodes of the path, and the last two in reverse; the second is
-    /// missing when the path is a single node.
-    pub(crate) fn ends(&self, ch: &ContractionHierarchy, m: Meeting) -> [(u32, Option<u32>); 2] {
-        let (fwd, bwd) = (&self.fwd.labels, &self.bwd.labels);
-        // Climb to the seed; the last step taken from it, as (seed, edge, to).
-        let climb = |labels: &[Label], i: u32| {
-            let (mut l, mut step) = (labels[i as usize], None);
-            while l.parent != NONE {
-                let up = labels[l.parent as usize];
-                step = Some((up.node, l.edge as usize, l.node));
-                l = up;
-            }
-            (l.node, step)
-        };
-        let ((first, out), (last, back)) = (climb(fwd, m.f), climb(bwd, m.b));
-        // The step that reached the meeting point.
-        let top = |labels: &[Label], i: u32| {
-            let l = labels[i as usize];
-            (l.parent != NONE).then(|| (labels[l.parent as usize].node, l.edge as usize, l.node))
-        };
-        let f = (&ch.graph_fwd, &ch.up_count_fwd[..], &ch.via_fwd[..]);
-        let b = (&ch.graph_bwd, &ch.up_count_bwd[..], &ch.via_bwd[..]);
-        let second = out.map(|s| hop(f, s, true)).or_else(|| top(bwd, m.b).map(|s| hop(b, s, false)));
-        let before = back.map(|s| hop(b, s, true)).or_else(|| top(fwd, m.f).map(|s| hop(f, s, false)));
-        [(first, second), (last, before)]
     }
 
     /// Unpacked node path through a meeting point.
@@ -738,30 +712,6 @@ fn find_edge(g: &CsrGraph, up_count: &[u32], from: u32, target: u32, upward: boo
         }
     }
     None
-}
-
-/// The node next to one end of an edge `(from, edge, to)` once unpacked: next
-/// to `from` if `start`, otherwise next to `to`.
-fn hop(
-    (g, up_count, via): (&CsrGraph, &[u32], &[u32]),
-    (mut from, mut edge, mut to): (u32, usize, u32),
-    start: bool,
-) -> u32 {
-    loop {
-        let v = via[edge];
-        let inner = match (v, start) {
-            (u32::MAX, _) => None,
-            (_, true) => find_edge(g, up_count, from, v, false),
-            (_, false) => find_edge(g, up_count, v, to, true),
-        };
-        match (inner, start) {
-            (Some(e), true) => (edge, to) = (e, v),
-            (Some(e), false) => (edge, from) = (e, v),
-            // Not a shortcut, or one whose halves are missing.
-            (None, true) => return if v == u32::MAX { to } else { v },
-            (None, false) => return if v == u32::MAX { from } else { v },
-        }
-    }
 }
 
 /// Recursively unpack a forward shortcut. Appends INTERMEDIATE vertices

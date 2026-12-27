@@ -13,6 +13,7 @@ use crate::buffer::Buffer;
 use crate::ch::ContractionHierarchy;
 use crate::geo_index::LatLonGrid;
 use crate::places::Leg;
+use crate::search::NONE;
 use crate::streets::{Net, Snap, SnapRules, Streets};
 
 /// Panic message when a routing matrix is requested on a geocoding-only
@@ -138,7 +139,7 @@ impl RoutingService {
         };
         let mut svc = if let Some(path) = ch {
             let ch = crate::cache_ch::load_mmap(path).map_err(|e| named(path, e))?;
-            if ch.graph_fwd.n != n {
+            if ch.perm.len() != n {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("{} and {} are from different builds", path.display(), pp_path.display()),
@@ -457,13 +458,13 @@ impl RoutingService {
         cell_deg: f32,
         metric_dist: bool,
     ) -> Option<Vec<crate::isochrone::IsochroneBand>> {
-        let ch = self.ch.as_ref()?;
+        self.ch.as_ref()?;
         let src = self.nearest_node(lat, lon);
-        let src_int = ch.perm[src as usize];
         Some(crate::isochrone::isochrone(
-            ch,
-            |internal| self.coords[self.inv_perm[internal as usize] as usize],
-            src_int,
+            &self.net,
+            |u, v| !self.is_excluded(u, v),
+            |v| self.coords[v as usize],
+            src,
             limits,
             cell_deg,
             metric_dist,
@@ -593,9 +594,11 @@ impl RoutingService {
 }
 
 fn inverse(perm: &[u32]) -> Vec<u32> {
-    let mut inv = vec![0u32; perm.len()];
+    let mut inv = vec![0u32; perm.iter().filter(|&&i| i != NONE).count()];
     for (csr, &internal) in perm.iter().enumerate() {
-        inv[internal as usize] = csr as u32;
+        if internal != NONE {
+            inv[internal as usize] = csr as u32;
+        }
     }
     inv
 }

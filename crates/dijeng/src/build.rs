@@ -128,7 +128,11 @@ pub fn contract(map: &str, exclude: u16) -> Result<PathBuf, String> {
         head.push(to.len() as u32);
     }
     let graph = crate::graph::CsrGraph { n: g.n, head: head.into(), edge_to: to.into(), edge_w: w.into() };
-    let h = crate::ch::build_with_dist(&graph, &d);
+    let (rev, _) = crate::bidir::transpose_with_dist(&graph, &d);
+    let j = crate::junctions::Junctions::new(&graph, &rev, &d);
+    drop((graph, rev, d));
+    let mut h = crate::ch::build_with_dist(&j.graph, &j.dist);
+    h.perm = j.id.iter().map(|&i| if i == u32::MAX { i } else { h.perm[i as usize] }).collect::<Vec<_>>().into();
     let path: PathBuf =
         if exclude == 0 { format!("{map}.ch") } else { crate::streets::excluding_path(map, exclude) }.into();
     let new = path.with_extension("ch.new");
@@ -293,7 +297,7 @@ pub fn extract(
     keep_csr: bool,
     dem: Option<&Path>,
 ) -> Result<(usize, usize), String> {
-    use crate::{cache, cache_pp, names, osm, preprocess::preprocess};
+    use crate::{cache, cache_pp, names, osm, preprocess::relabel};
     let profile: ProfileSpec = profile.into();
     let file = |ext: &str| PathBuf::from(format!("{base}.{ext}"));
     let (csr_path, pp_path, names_path, addr_path) = (file("csr"), file("pp"), file("names"), file("addr"));
@@ -393,7 +397,11 @@ pub fn extract(
     let avg_deg = graph.m() as f32 / graph.n.max(1) as f32;
     let delta = (avg_w / avg_deg).max(1e-4);
 
-    let pre = preprocess(&graph, Some(delta), edge_dist.as_slice());
+    let new_id = {
+        let (rev, _) = crate::bidir::transpose_with_dist(&graph, edge_dist.as_slice());
+        crate::junctions::order(&graph, &rev, edge_dist.as_slice(), &coords)
+    };
+    let pre = relabel(&graph, Some(delta), edge_dist.as_slice(), new_id);
     let (reverse, rev_edge_dist) =
         crate::bidir::transpose_with_dist(&pre.graph, pre.edge_dist.as_slice());
     let mut new_coords = vec![(0.0f32, 0.0f32); graph.n];

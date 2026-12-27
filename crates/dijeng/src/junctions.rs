@@ -89,6 +89,55 @@ impl Junctions {
     }
 }
 
+/// An order of the nodes in which places near each other have ids near each
+/// other, and the points along a stretch of road follow one another right
+/// after a junction at its end: old id to new.
+pub fn order(g: &CsrGraph, rev: &CsrGraph, dist: &[f32], coords: &[(f32, f32)]) -> Vec<u32> {
+    let j = Junctions::new(g, rev, dist);
+    let is_junction = |v: u32| j.id[v as usize] != u32::MAX;
+    let spread = |deg: f32, span: f32| {
+        let mut x = ((deg / span + 0.5).clamp(0.0, 1.0) as f64 * u32::MAX as f64) as u64;
+        for (s, m) in [
+            (16, 0x0000_FFFF_0000_FFFFu64),
+            (8, 0x00FF_00FF_00FF_00FF),
+            (4, 0x0F0F_0F0F_0F0F_0F0F),
+            (2, 0x3333_3333_3333_3333),
+            (1, 0x5555_5555_5555_5555),
+        ] {
+            x = (x | x << s) & m;
+        }
+        x
+    };
+    let mut kept: Vec<(u64, u32)> = j
+        .kept
+        .iter()
+        .map(|&v| {
+            let (lat, lon) = coords[v as usize];
+            (spread(lat, 180.0) << 1 | spread(lon, 360.0), v)
+        })
+        .collect();
+    kept.sort_unstable();
+    let mut new = vec![u32::MAX; g.n];
+    let mut next = 0u32;
+    let mut give = |v: u32, new: &mut [u32]| {
+        new[v as usize] = next;
+        next += 1;
+    };
+    let out = |v: u32| g.head[v as usize] as usize..g.head[v as usize + 1] as usize;
+    for (_, u) in kept {
+        give(u, &mut new);
+        for k in out(u) {
+            let (mut prev, mut at) = (u, g.edge_to[k]);
+            while !is_junction(at) && new[at as usize] == u32::MAX {
+                give(at, &mut new);
+                let on = out(at).find(|&k| g.edge_to[k] != prev).expect("a way on");
+                (prev, at) = (at, g.edge_to[on]);
+            }
+        }
+    }
+    new
+}
+
 /// From a shape point along its road to the junction at one end.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Way {
@@ -109,33 +158,87 @@ pub fn ways(net: &Net, is_junction: impl Fn(u32) -> bool, open: impl Fn(u32, u32
     if is_junction(v) {
         return vec![Way { end: v, secs: 0.0, metres: 0.0, passed: Vec::new() }];
     }
-    let steps = |at: u32| -> Vec<(u32, f32, f32)> {
-        if forward {
-            net.out(at).filter(|e| e.1.is_finite() && open(at, e.0)).collect()
-        } else {
-            let g = &net.reverse;
-            (g.head[at as usize] as usize..g.head[at as usize + 1] as usize)
-                .map(|k| (g.edge_to[k], g.edge_w[k]))
-                .filter(|&(u, w)| w.is_finite() && open(u, at))
-                .map(|(u, w)| (u, w, net.out(u).find(|e| e.0 == at && e.1 == w).map_or(0.0, |e| e.2)))
-                .collect()
-        }
-    };
-    steps(v)
-        .into_iter()
-        .filter_map(|(first, secs, metres)| {
-            let (mut prev, mut at, mut secs, mut metres) = (v, first, secs as f64, metres as f64);
+    roads(net, is_junction, open, v, forward)
+}
+
+/// Steps along the road from `at`, or back along it: `(node, seconds, metres)`.
+fn steps<'a>(net: &'a Net, open: &'a impl Fn(u32, u32) -> bool, at: u32, forward: bool) -> impl Iterator<Item = (u32, f32, f32)> + 'a {
+    let g = if forward { &net.graph } else { &net.reverse };
+    (g.head[at as usize] as usize..g.head[at as usize + 1] as usize).filter_map(move |k| {
+        let (to, secs) = (g.edge_to[k], g.edge_w[k]);
+        let ok = secs.is_finite() && if forward { open(at, to) } else { open(to, at) };
+        ok.then(|| {
+            let metres = if forward {
+                net.dist[k]
+            } else {
+                net.out(to).find(|e| e.0 == at && e.1 == secs).map_or(0.0, |e| e.2)
+            };
+            (to, secs, metres)
+        })
+    })
+}
+
+/// From `v` over the step `first` to the next junction; `pass` is told of the
+/// shape points on the way. Gives `(junction, seconds, metres)`.
+fn follow(
+    net: &Net,
+    is_junction: &impl Fn(u32) -> bool,
+    open: &impl Fn(u32, u32) -> bool,
+    v: u32,
+    first: (u32, f32, f32),
+    forward: bool,
+    mut pass: impl FnMut(u32, f32, f32),
+) -> Option<(u32, f32, f32)> {
+    let (mut prev, mut at, mut secs, mut metres) = (v, first.0, first.1 as f64, first.2 as f64);
+    while !is_junction(at) {
+        pass(at, secs as f32, metres as f32);
+        let (next, w, d) = steps(net, open, at, forward).find(|e| e.0 != prev)?;
+        secs += w as f64;
+        metres += d as f64;
+        (prev, at) = (at, next);
+    }
+    Some((at, secs as f32, metres as f32))
+}
+
+fn roads(net: &Net, is_junction: impl Fn(u32) -> bool, open: impl Fn(u32, u32) -> bool, v: u32, forward: bool) -> Vec<Way> {
+    steps(net, &open, v, forward)
+        .filter_map(|first| {
             let mut passed = Vec::new();
-            while !is_junction(at) {
-                passed.push((at, secs as f32, metres as f32));
-                let (next, w, d) = steps(at).into_iter().find(|e| e.0 != prev)?;
-                secs += w as f64;
-                metres += d as f64;
-                (prev, at) = (at, next);
-            }
-            Some(Way { end: at, secs: secs as f32, metres: metres as f32, passed })
+            let (end, secs, metres) =
+                follow(net, &is_junction, &open, v, first, forward, |n, s, m| passed.push((n, s, m)))?;
+            Some(Way { end, secs, metres, passed })
         })
         .collect()
+}
+
+/// Add the shape points of the fastest road from junction `u` to the next
+/// junction `v`; `before` is the node the path came to `u` from.
+pub fn draw(
+    net: &Net,
+    is_junction: impl Fn(u32) -> bool,
+    open: impl Fn(u32, u32) -> bool,
+    before: Option<u32>,
+    u: u32,
+    v: u32,
+    out: &mut Vec<u32>,
+) {
+    let (from, mut best) = (out.len(), f32::INFINITY);
+    // Paths hardly ever go back where they came from; look there last.
+    for back in [false, true] {
+        for first in steps(net, &open, u, true).filter(|e| (Some(e.0) == before) == back) {
+            let start = out.len();
+            match follow(net, &is_junction, &open, u, first, true, |n, _, _| out.push(n)) {
+                Some((end, secs, _)) if end == v && secs < best => {
+                    best = secs;
+                    out.drain(from..start);
+                }
+                _ => out.truncate(start),
+            }
+        }
+        if best.is_finite() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +295,25 @@ mod tests {
         let (graph, dist) = CsrGraph::from_edges_with_dist(n as usize, &edges);
         let (reverse, _) = bidir::transpose_with_dist(&graph, &dist);
         Net { graph, reverse, dist: dist.into() }
+    }
+
+    #[test]
+    fn stretches_are_numbered_in_a_row() {
+        let net = country();
+        let n = net.graph.n;
+        let coords: Vec<(f32, f32)> = (0..n).map(|v| ((v * 37 % 50) as f32, (v * 11 % 90) as f32)).collect();
+        let new = order(&net.graph, &net.reverse, &net.dist, &coords);
+        let mut all = new.clone();
+        all.sort_unstable();
+        assert!(all.iter().copied().eq(0..n as u32));
+        let j = Junctions::new(&net.graph, &net.reverse, &net.dist);
+        let is_junction = |v: u32| j.id[v as usize] != u32::MAX;
+        for v in (0..n as u32).filter(|&v| !is_junction(v)) {
+            for w in ways(&net, is_junction, |_, _| true, v, true) {
+                let ids: Vec<u32> = std::iter::once(v).chain(w.passed.iter().map(|p| p.0)).map(|v| new[v as usize]).collect();
+                assert!(ids.windows(2).all(|w| w[0].abs_diff(w[1]) == 1), "{ids:?}");
+            }
+        }
     }
 
     #[test]

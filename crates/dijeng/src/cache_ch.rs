@@ -20,7 +20,7 @@
 //!   0:    magic         "SSSPCH1A" or "SSSPCH1B"  (8 bytes)
 //!   8:    n             u64
 //!   16:   m_aug         u64
-//!   24:   _reserved     u64                  (zero — alignment)
+//!   24:   n_graph       u64   nodes of the input graph (zero: as many as n)
 //!   32:   head_fwd      (n+1) × u32
 //!   ...:  edge_to_fwd   m_aug × u32
 //!   ...:  edge_w_fwd    m_aug × f32
@@ -32,7 +32,8 @@
 //!   ...:  via_bwd       m_aug × u32
 //!   ...:  up_count_bwd  n × u32
 //!   ...:  rank          n × u32
-//!   ...:  perm          n × u32   (input-CSR-id → CH-id)
+//!   ...:  perm          n_graph × u32   (input-CSR-id → CH-id; u32::MAX for
+//!                 shape points, which the hierarchy leaves out)
 //!   ...:  edge_dist_fwd m_aug × f32  (SSSPCH1D — distance metres)
 //!   ...:  edge_dist_bwd m_aug × f32  (SSSPCH1D)
 
@@ -73,7 +74,7 @@ pub fn save<P: AsRef<Path>>(path: P, h: &ContractionHierarchy) -> std::io::Resul
     w.write_all(MAGIC)?;
     w.write_all(&(n as u64).to_le_bytes())?;
     w.write_all(&(m_aug as u64).to_le_bytes())?;
-    w.write_all(&0u64.to_le_bytes())?; // reserved
+    w.write_all(&(if h.perm.len() == n { 0 } else { h.perm.len() as u64 }).to_le_bytes())?;
 
     w.write_all(slice_u8(&h.graph_fwd.head[..]))?;
     w.write_all(slice_u8(&h.graph_fwd.edge_to[..]))?;
@@ -94,6 +95,13 @@ pub fn save<P: AsRef<Path>>(path: P, h: &ContractionHierarchy) -> std::io::Resul
     Ok(())
 }
 
+fn graph_nodes(header: &[u8], n: usize) -> usize {
+    match u64::from_le_bytes(header[24..32].try_into().unwrap()) {
+        0 => n,
+        m => m as usize,
+    }
+}
+
 /// Load a CH cache from an in-memory byte slice (wasm / no-mmap path). Copies
 /// each array into an owned buffer; same layout as [`load_mmap`].
 pub fn load_bytes(bytes: &[u8]) -> std::io::Result<ContractionHierarchy> {
@@ -105,11 +113,12 @@ pub fn load_bytes(bytes: &[u8]) -> std::io::Result<ContractionHierarchy> {
     }
     let n = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
     let m_aug = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+    let n_graph = graph_nodes(bytes, n);
 
     let expected = HEADER_BYTES
         + 4 * (n + 1) + 4 * m_aug + 4 * m_aug + 4 * m_aug + 4 * n
         + 4 * (n + 1) + 4 * m_aug + 4 * m_aug + 4 * m_aug + 4 * n
-        + 4 * n + 4 * n + 4 * m_aug + 4 * m_aug;
+        + 4 * n + 4 * n_graph + 4 * m_aug + 4 * m_aug;
     if bytes.len() < expected {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -140,8 +149,8 @@ pub fn load_bytes(bytes: &[u8]) -> std::io::Result<ContractionHierarchy> {
     off += 4 * n;
     let rank = Buffer::<u32>::from_bytes_copy(bytes, off, n);
     off += 4 * n;
-    let perm = Buffer::<u32>::from_bytes_copy(bytes, off, n);
-    off += 4 * n;
+    let perm = Buffer::<u32>::from_bytes_copy(bytes, off, n_graph);
+    off += 4 * n_graph;
     let edge_dist_fwd = Buffer::<f32>::from_bytes_copy(bytes, off, m_aug);
     off += 4 * m_aug;
     let edge_dist_bwd = Buffer::<f32>::from_bytes_copy(bytes, off, m_aug);
@@ -172,6 +181,7 @@ pub fn load_mmap<P: AsRef<Path>>(path: P) -> std::io::Result<ContractionHierarch
     }
     let n = u64::from_le_bytes(mmap[8..16].try_into().unwrap()) as usize;
     let m_aug = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
+    let n_graph = graph_nodes(&mmap, n);
 
     let expected = HEADER_BYTES
         + 4 * (n + 1)   // head_fwd
@@ -185,7 +195,7 @@ pub fn load_mmap<P: AsRef<Path>>(path: P) -> std::io::Result<ContractionHierarch
         + 4 * m_aug     // via_bwd
         + 4 * n         // up_count_bwd
         + 4 * n         // rank
-        + 4 * n         // perm
+        + 4 * n_graph   // perm
         + 4 * m_aug     // edge_dist_fwd
         + 4 * m_aug;    // edge_dist_bwd
     if mmap.len() < expected {
@@ -224,8 +234,8 @@ pub fn load_mmap<P: AsRef<Path>>(path: P) -> std::io::Result<ContractionHierarch
     off += 4 * n;
     let rank = Buffer::<u32>::from_mmap(mmap_arc.clone(), off, n);
     off += 4 * n;
-    let perm = Buffer::<u32>::from_mmap(mmap_arc.clone(), off, n);
-    off += 4 * n;
+    let perm = Buffer::<u32>::from_mmap(mmap_arc.clone(), off, n_graph);
+    off += 4 * n_graph;
     let edge_dist_fwd = Buffer::<f32>::from_mmap(mmap_arc.clone(), off, m_aug);
     off += 4 * m_aug;
     let edge_dist_bwd = Buffer::<f32>::from_mmap(mmap_arc, off, m_aug);

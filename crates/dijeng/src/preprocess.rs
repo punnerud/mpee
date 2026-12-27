@@ -48,8 +48,12 @@ pub fn preprocess(
     partition_delta: Option<f32>,
     edge_dist: &[f32],
 ) -> Preprocessed {
+    relabel(g, partition_delta, edge_dist, bfs_reorder(g))
+}
+
+/// `preprocess` with an order of one's own: `new_id[old_id]` = new id.
+pub fn relabel(g: &CsrGraph, partition_delta: Option<f32>, edge_dist: &[f32], new_id: Vec<u32>) -> Preprocessed {
     let n = g.n;
-    let new_id = bfs_reorder(g);
     let has_dist = edge_dist.len() == g.m();
 
     // Build new CSR with reordered vertices.
