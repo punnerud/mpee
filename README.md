@@ -94,11 +94,11 @@ OSRM's ~37 s. ([full table](crates/dijeng/README.md#comparison-with-osrm))</sub>
 > generator + 4-way harness) and the honest gap analysis in
 > [`benchmarks/results/`](crates/brooom/benchmarks/results).
 
-> **Scope:** MPEE covers a single downloaded area — it isn't a
-> route-anywhere-on-Earth offline map. Pick the OSM extract that matches your
-> operating area; the cache scales with it (a city ≈ tens of MB, a whole
-> country ≈ GBs). There's no global tiling, by design — within your area, one
-> cache is simpler and faster.
+> **Scope:** pick the OSM extracts that match where you operate; the cache
+> scales with them (a city ≈ tens of MB, a whole country ≈ GBs). Countries are
+> built one by one and joined with `mpee join`, see
+> [Several countries](#several-countries). The largest map measured so far is
+> Norway + Sweden; the whole planet has not been built this way.
 
 ## Where MPEE fits
 
@@ -508,6 +508,40 @@ engine, which can also hand a table over compressed (`osrm-matrix`, or `Matrix`
 in Python): it never exists unpacked. **[Guide, measurements against OSRM 6.0 and
 differences →](docs/osrm.md)**
 
+## Several countries
+
+```bash
+mpee build norway-latest.osm.pbf
+mpee build sweden-latest.osm.pbf
+mpee join nordic norway-latest.osm.pbf sweden-latest.osm.pbf
+mpee route 59.9110,10.7500 59.3293,18.0686 --cache nordic
+```
+
+Also `Router.join([...], "nordic")` in Python and `mpee_join()` in C. The
+extracts must overlap or meet, as Geofabrik's do: roads across a border are
+found by their OSM ids. The result is an ordinary map for routes, N×N, the
+solver and the OSRM interface.
+
+Each country keeps to its own part of the files, and a search only reads its own
+country and the roads that matter across borders. The detours through a
+neighbour are already worked out, so its files stay on disk until a stop or a
+drawn route is there.
+
+Measured on Norway + Sweden (31.3 million nodes, 5.5 GB on disk):
+
+| | Norway alone | Norway + Sweden |
+|---|---|---|
+| Peak memory, 1000 × 1000 Norwegian stops | 452 MB | 451–459 MB |
+| Processor time for that table | 0.40 s | 0.24–0.36 s |
+| Peak memory, 1000 × 1000 stops in both countries | – | 844 MB |
+
+Among 1.5 million Norwegian pairs with the same start and end in both maps, none
+got slower, and 52,775 got more than a minute faster through Sweden (at most 97
+minutes). A map contracted in one piece gives the same times to within 0.02 s.
+<sub>Self-reported, one machine (Apple M3 Pro) under other load. Building a
+country is what takes memory: about 15 GB for Norway; joining the two took
+10 GB.</sub>
+
 ## Install (Python / CLI)
 
 The quickest way to *start* is the `mpee` Python package — but it's a thin CLI
@@ -519,6 +553,7 @@ pip install mpee
 # 1. Get a map once (OpenStreetMap extract → routable cache):
 mpee download europe/great-britain/england/greater-london
 mpee build data/greater-london-latest.osm.pbf            # car (default)
+# mpee join nordic norway.osm.pbf sweden.osm.pbf         # several built maps as one
 # mpee build data/greater-london-latest.osm.pbf bicycle  # or: car | bicycle | foot
 
 # 2. Route from A to B (offline):
