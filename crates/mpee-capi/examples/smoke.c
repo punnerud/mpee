@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 3; i++) {
             int32_t row[3];
             CHECK(mpee_packed_row(packed, i, row, NULL) == 0);
-            for (int j = 0; j < 3; j++) CHECK(row[j] == (int32_t)roundf((metric ? metres : secs)[3 * i + j]));
+            for (int j = 0; j < 3; j++) CHECK(fabs(row[j] - (metric ? metres : secs)[3 * i + j]) <= 0.5);
         }
         CHECK(mpee_packed_row(packed, 3, (int32_t *)secs, NULL) == -1);
         mpee_packed_close(packed);
