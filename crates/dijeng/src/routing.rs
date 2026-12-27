@@ -5,61 +5,93 @@
 //! permutation needed to map internal CH IDs back to CSR IDs (and hence
 //! coords).
 //!
-//! Duration is currently a global `speed_kmh * distance` estimate; per-edge
-//! speeds (from OSM `highway=*` and `maxspeed=*`) are a follow-up.
+//! Durations come from per-edge travel times set at build time (`osm_profile`).
+//! Graphs with turn restrictions contain hidden node copies (`turns`): routes
+//! start at the original node and end at its sink, see `dst_internal`.
 
 use crate::buffer::Buffer;
 use crate::ch::{self, ContractionHierarchy};
 #[cfg(feature = "native")]
 use crate::ch::PathScratch;
 use crate::geo_index::LatLonGrid;
+use crate::turns::Copies;
 
 /// Panic message when a routing matrix is requested on a geocoding-only
 /// service (opened via `new_geocoding`, i.e. without a `.ch` cache).
 const CH_REQUIRED: &str =
     "matrix requires a CH cache — this service was opened for geocoding only (no .ch)";
 
-/// Membership mask (by INTERNAL id) of the largest weakly-connected component
-/// of the CH graph. Undirected BFS treating fwd+bwd edges as one edge set;
-/// shortcuts only mirror base-graph connectivity, so this equals the base
-/// graph's weak components.
-fn largest_component(ch: &ContractionHierarchy) -> Vec<bool> {
+/// Which nodes (by INTERNAL id) can both reach and be reached from the main
+/// road network. Weak connectivity is not enough: the end of a one-way stub or
+/// the far side of a bollard is attached to the network, yet no route starts
+/// (or ends) there.
+fn main_network(ch: &ContractionHierarchy, copies: &Copies, inv_perm: &[u32]) -> Vec<bool> {
     let n = ch.graph_fwd.n;
-    let mut comp_of: Vec<u32> = vec![u32::MAX; n];
-    let mut sizes: Vec<u32> = Vec::new();
-    let mut stack: Vec<u32> = Vec::with_capacity(1024);
+    let sweep = |g: &crate::graph::CsrGraph, start: u32| -> (Vec<bool>, usize) {
+        let mut seen = vec![false; n];
+        let mut stack = vec![start];
+        seen[start as usize] = true;
+        let mut count = 0;
+        while let Some(v) = stack.pop() {
+            count += 1;
+            for k in g.head[v as usize] as usize..g.head[v as usize + 1] as usize {
+                let w = g.edge_to[k];
+                if !seen[w as usize] {
+                    seen[w as usize] = true;
+                    stack.push(w);
+                }
+            }
+        }
+        (seen, count)
+    };
+    // Largest weakly connected component, then the strongly connected core of
+    // it: sweep both ways from an important node (internal ids are in
+    // importance order), trying another if that one turns out to be a trap.
+    let mut comp = vec![u32::MAX; n];
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
     for start in 0..n {
-        if comp_of[start] != u32::MAX {
+        if comp[start] != u32::MAX {
             continue;
         }
-        let cid = sizes.len() as u32;
-        let mut size = 0u32;
-        comp_of[start] = cid;
+        let id = sizes.len() as u32;
+        comp[start] = id;
         stack.push(start as u32);
+        let mut size = 0;
         while let Some(v) = stack.pop() {
             size += 1;
-            let vu = v as usize;
-            for (g_ref, _) in [(&ch.graph_fwd, ()), (&ch.graph_bwd, ())] {
-                let s = g_ref.head[vu] as usize;
-                let e = g_ref.head[vu + 1] as usize;
-                for k in s..e {
-                    let w = g_ref.edge_to[k] as usize;
-                    if comp_of[w] == u32::MAX {
-                        comp_of[w] = cid;
-                        stack.push(w as u32);
+            for g in [&ch.graph_fwd, &ch.graph_bwd] {
+                for k in g.head[v as usize] as usize..g.head[v as usize + 1] as usize {
+                    let w = g.edge_to[k];
+                    if comp[w as usize] == u32::MAX {
+                        comp[w as usize] = id;
+                        stack.push(w);
                     }
                 }
             }
         }
         sizes.push(size);
     }
-    let largest = sizes
-        .iter()
-        .enumerate()
-        .max_by_key(|&(_, &s)| s)
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0);
-    comp_of.into_iter().map(|c| c == largest).collect()
+    let largest = (0..sizes.len()).max_by_key(|&i| sizes[i]).unwrap_or(0);
+    let mut best: Option<(usize, Vec<bool>, Vec<bool>)> = None;
+    for hub in (0..n).filter(|&v| comp[v] as usize == largest).take(16) {
+        let (down, a) = sweep(&ch.graph_fwd, hub as u32);
+        let (up, b) = sweep(&ch.graph_bwd, hub as u32);
+        let size = a.min(b);
+        if best.as_ref().map_or(true, |x| size > x.0) {
+            best = Some((size, down, up));
+        }
+        if size > sizes[largest] / 4 {
+            break;
+        }
+    }
+    let Some((_, down, up)) = best else { return Vec::new() };
+    (0..n)
+        .map(|v| {
+            let sink = copies.sink_of.get(&inv_perm[v]).map_or(v, |&t| ch.perm[t as usize] as usize);
+            up[v] && down[sink]
+        })
+        .collect()
 }
 
 pub struct RoutingService {
@@ -71,6 +103,9 @@ pub struct RoutingService {
     /// `inv_perm[internal_id] = csr_id`. Built at construction time from
     /// `ch.perm` so we can map a CH-path back to coordinates (empty without ch).
     inv_perm: Buffer<u32>,
+    /// Road node → the node routes TO it must end at (see `turns`). Empty for
+    /// graphs without turn restrictions or access zones.
+    sink_of: std::collections::HashMap<u32, u32>,
     /// Spatial index for sub-100 µs nearest-vertex lookup. For a ROUTING
     /// service this indexes only nodes that are routable in the mounted
     /// profile (degree ≥ 1 in the CH graph) — central-city coordinates would
@@ -156,20 +191,16 @@ impl RoutingService {
         // 0.005° (~550 m at mid-latitudes) hits this sweet spot for London;
         // for a continent-scale graph use slightly larger (0.01°).
         let cell_size_deg = if n > 5_000_000 { 0.01 } else { 0.005 };
-        // Snap only to nodes the profile can actually route between: members
-        // of the LARGEST weakly-connected component of the profile graph.
-        // OSM car graphs are full of tiny disconnected fragments (service-road
-        // stubs, parking aisles, pedestrian-zone slivers) — in central London
-        // the nearest node to a landmark is frequently a 2-node stub, and
-        // every route from it is "no path" (long-standing bug surfaced by the
-        // trip service). One undirected BFS over the CH edges (originals +
-        // shortcuts share the base graph's connectivity) finds the giant
-        // component in ~100 ms at mount time.
-        let comp = largest_component(&ch);
+        // Snap only to nodes the profile can actually route between. OSM car
+        // graphs are full of disconnected fragments (service-road stubs,
+        // parking aisles, one-way slivers), and the nearest node to a landmark
+        // is frequently on one: every route from it would be "no path".
+        let copies = Copies::detect(&ch, &inv);
+        let routable = main_network(&ch, &copies, &inv);
         let mut snap_ids: Vec<u32> = Vec::with_capacity(n);
         let mut snap_coords: Vec<(f32, f32)> = Vec::with_capacity(n);
         for csr_id in 0..n {
-            if comp[ch.perm[csr_id] as usize] {
+            if routable[ch.perm[csr_id] as usize] && !copies.hidden[csr_id] {
                 snap_ids.push(csr_id as u32);
                 snap_coords.push(coords[csr_id]);
             }
@@ -179,6 +210,7 @@ impl RoutingService {
             ch: Some(ch),
             coords,
             inv_perm: inv.into(),
+            sink_of: copies.sink_of,
             snap_grid,
             snap_ids,
             snap_coords,
@@ -201,6 +233,7 @@ impl RoutingService {
             ch: None,
             coords,
             inv_perm: Buffer::from(Vec::new()),
+            sink_of: Default::default(),
             snap_grid,
             snap_ids: Vec::new(),   // identity: grid indexes all of `coords`
             snap_coords: Vec::new(),
@@ -208,6 +241,21 @@ impl RoutingService {
             addresses: None,
             road_graph: None,
         }
+    }
+
+    /// CH-internal id at which a route TO road node `csr` ends.
+    fn dst_internal(&self, ch: &ContractionHierarchy, csr: u32) -> u32 {
+        ch.perm[self.sink_of.get(&csr).copied().unwrap_or(csr) as usize]
+    }
+
+    /// CH path → road nodes, without the zero-length hop into the sink.
+    fn path_to_csr(&self, path_internal: &[u32], dst_csr: u32) -> Vec<u32> {
+        let mut path: Vec<u32> =
+            path_internal.iter().map(|&iid| self.inv_perm[iid as usize]).collect();
+        if path.len() > 1 && path.last() == self.sink_of.get(&dst_csr) {
+            path.pop();
+        }
+        path
     }
 
     /// Attach the plain road adjacency (`.pp` forward CSR) so `street_segments`
@@ -239,7 +287,10 @@ impl RoutingService {
         for &u in nodes {
             let (a, b) = (head[u as usize] as usize, head[u as usize + 1] as usize);
             for &v in &edge_to[a..b] {
-                if u < v && set.contains(&v) {
+                // Draw two-way roads once. One direction may be missing here:
+                // one-ways, and edges that lead into a turn-restriction copy.
+                let back = head[v as usize] as usize..head[v as usize + 1] as usize;
+                if set.contains(&v) && (u < v || !edge_to[back].contains(&u)) {
                     let (la, lo) = coords[u as usize];
                     let (lb, lob) = coords[v as usize];
                     out.push((la, lo, lb, lob));
@@ -459,10 +510,8 @@ impl RoutingService {
             .iter()
             .map(|&csr| ch.perm[csr as usize])
             .collect();
-        let int_dsts: Vec<u32> = snap_dsts
-            .iter()
-            .map(|&csr| ch.perm[csr as usize])
-            .collect();
+        let int_dsts: Vec<u32> =
+            snap_dsts.iter().map(|&csr| self.dst_internal(ch, csr)).collect();
         let durations = ch::matrix(ch, &int_srcs, &int_dsts);
         let snapped_src_coords = snap_srcs
             .iter()
@@ -520,12 +569,8 @@ impl RoutingService {
     pub fn route_nodes(&self, src_csr: u32, dst_csr: u32) -> Option<(f32, Vec<u32>)> {
         let ch = self.ch.as_ref()?;
         let (dur, path_internal) =
-            ch::query_with_path(ch, ch.perm[src_csr as usize], ch.perm[dst_csr as usize])?;
-        let path = path_internal
-            .iter()
-            .map(|&iid| self.inv_perm[iid as usize])
-            .collect();
-        Some((dur, path))
+            ch::query_with_path(ch, ch.perm[src_csr as usize], self.dst_internal(ch, dst_csr))?;
+        Some((dur, self.path_to_csr(&path_internal, dst_csr)))
     }
 
     /// Map matching (Newson-Krumm HMM): reconstruct the road path a noisy GPS
@@ -544,6 +589,7 @@ impl RoutingService {
             ch,
             |la, lo| self.nearest_nodes(la, lo, k),
             |csr| ch.perm[csr as usize],
+            |csr| self.dst_internal(ch, csr),
             trace,
             sigma_m,
         ))
@@ -591,10 +637,8 @@ impl RoutingService {
             .iter()
             .map(|&csr| ch.perm[csr as usize])
             .collect();
-        let int_dsts: Vec<u32> = snap_dsts
-            .iter()
-            .map(|&csr| ch.perm[csr as usize])
-            .collect();
+        let int_dsts: Vec<u32> =
+            snap_dsts.iter().map(|&csr| self.dst_internal(ch, csr)).collect();
         let (durations, distances) = ch::matrix_with_dist(ch, &int_srcs, &int_dsts);
         // matrix_with_dist returns INF where the CH didn't carry a distance
         // channel; clean those up to 0 for downstream consumers.
@@ -637,10 +681,8 @@ impl RoutingService {
             .iter()
             .map(|&csr| ch.perm[csr as usize])
             .collect();
-        let int_dsts: Vec<u32> = snap_dsts
-            .iter()
-            .map(|&csr| ch.perm[csr as usize])
-            .collect();
+        let int_dsts: Vec<u32> =
+            snap_dsts.iter().map(|&csr| self.dst_internal(ch, csr)).collect();
         let n_src = int_srcs.len();
         let n_dst = int_dsts.len();
         let snapped_src_coords: Vec<(f32, f32)> = snap_srcs
@@ -775,7 +817,7 @@ impl RoutingService {
                     distances[i * nd + j] = 0.0;
                     continue;
                 }
-                let d_int = ch.perm[d_csr as usize];
+                let d_int = self.dst_internal(ch, d_csr);
                 if let Some((dur, path)) = ch::query_with_path(ch, s_int, d_int) {
                     let mut dist = 0.0f32;
                     for w in path.windows(2) {
@@ -805,13 +847,10 @@ impl RoutingService {
         let src_csr = self.nearest_node(src_lat, src_lon);
         let dst_csr = self.nearest_node(dst_lat, dst_lon);
         let src_int = ch.perm[src_csr as usize];
-        let dst_int = ch.perm[dst_csr as usize];
+        let dst_int = self.dst_internal(ch, dst_csr);
         // CH weight is duration (seconds). Path is in CH-internal IDs.
         let (duration_s, path_internal) = ch::query_with_path(ch, src_int, dst_int)?;
-        let path_csr: Vec<u32> = path_internal
-            .iter()
-            .map(|&iid| self.inv_perm[iid as usize])
-            .collect();
+        let path_csr = self.path_to_csr(&path_internal, dst_csr);
         let geometry: Vec<(f32, f32)> =
             path_csr.iter().map(|&csr| self.coords[csr as usize]).collect();
         // Sum haversine over consecutive points to get the actual road distance.
@@ -905,7 +944,7 @@ impl RoutingService {
         let src_csr = self.nearest_node(src_lat, src_lon);
         let dst_csr = self.nearest_node(dst_lat, dst_lon);
         let src_int = ch.perm[src_csr as usize];
-        let dst_int = ch.perm[dst_csr as usize];
+        let dst_int = self.dst_internal(ch, dst_csr);
         let mut scratch = ch::PathScratch::new(ch.graph_fwd.n);
         let routes = ch::query_alternatives(
             ch, src_int, dst_int, &mut scratch, alts, max_stretch, max_share,
@@ -919,10 +958,7 @@ impl RoutingService {
             routes
                 .into_iter()
                 .map(|(duration_s, path_internal)| {
-                    let path_csr: Vec<u32> = path_internal
-                        .iter()
-                        .map(|&iid| self.inv_perm[iid as usize])
-                        .collect();
+                    let path_csr = self.path_to_csr(&path_internal, dst_csr);
                     let geometry: Vec<(f32, f32)> =
                         path_csr.iter().map(|&csr| self.coords[csr as usize]).collect();
                     let mut distance_m = 0.0_f32;
@@ -973,7 +1009,27 @@ pub fn split_house_number(query: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::split_house_number;
+    use super::{split_house_number, RoutingService};
+
+    #[test]
+    fn snaps_to_the_main_network_not_to_fragments_or_one_way_traps() {
+        // 0..=9: a two-way road. 10: end of a one-way stub off it. 11+: many
+        // two-node fragments.
+        let mut e: Vec<(u32, u32, f32, f32)> = Vec::new();
+        for i in 0..9 {
+            e.extend([(i, i + 1, 1.0, 1.0), (i + 1, i, 1.0, 1.0)]);
+        }
+        e.push((5, 10, 1.0, 1.0));
+        for i in (11..411).step_by(2) {
+            e.extend([(i, i + 1, 1.0, 1.0), (i + 1, i, 1.0, 1.0)]);
+        }
+        let (g, d) = crate::graph::CsrGraph::from_edges_with_dist(411, &e);
+        let coords: Vec<(f32, f32)> = (0..411).map(|i| (0.0, i as f32 / 1000.0)).collect();
+        let svc = RoutingService::new(crate::ch::build_with_dist(&g, &d), coords.into());
+        assert_eq!(svc.nearest_node(0.0, 0.003), 3);
+        assert_eq!(svc.nearest_node(0.0, 0.010), 9);
+        assert_eq!(svc.nearest_node(0.0, 0.300), 9);
+    }
 
     #[test]
     fn splits_trailing_house_number() {

@@ -56,4 +56,5 @@ pub mod isochrone;
 #[cfg(feature = "native")]
 pub mod matching;
 pub mod trip;
+pub mod turns;
 pub mod wordladder;

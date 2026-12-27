@@ -283,6 +283,9 @@ def cmd_build(args) -> int:
               f"({info['nodes']:,} nodes, {info['edges']:,} edges)")
     print(f"  pp: {info['pp_path']}")
     print(f"  ch: {info['ch_path']}")
+    addr = info["addr_path"]
+    if Path(addr).is_file():
+        print(f"  addr: {addr}  (house numbers for `mpee geocode`/`reverse`)")
     print(f"route with:  mpee route LAT,LON LAT,LON --cache {info['ch_path'][:-3]}")
     return 0
 

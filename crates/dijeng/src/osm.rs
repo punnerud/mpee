@@ -9,10 +9,10 @@
 use crate::addresses::AddrRec;
 use crate::cache;
 use crate::graph::CsrGraph;
-use crate::osm_profile::{kmh_to_mps, parse_maxspeed, ProfileSpec};
+use crate::osm_profile::{kmh_to_mps, parse_maxspeed, surface_cap_kmh, Profile, ProfileSpec};
 use osmpbf::{BlobDecode, BlobReader, Element, ElementReader};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Address tags collected from one OSM element (`addr:*`).
@@ -56,6 +56,8 @@ struct ParseAcc {
     way_addrs: Vec<(Vec<i64>, NodeAddr)>,
     /// `addr:interpolation` ways (refs + rule); endpoints looked up in addr_nodes.
     interp_ways: Vec<(Vec<i64>, Box<str>)>,
+    obstacles: Vec<(i64, Obstacle)>,
+    restrictions: Vec<Restriction>,
 }
 
 impl ParseAcc {
@@ -65,6 +67,8 @@ impl ParseAcc {
         self.addr_nodes.append(&mut o.addr_nodes);
         self.way_addrs.append(&mut o.way_addrs);
         self.interp_ways.append(&mut o.interp_ways);
+        self.obstacles.append(&mut o.obstacles);
+        self.restrictions.append(&mut o.restrictions);
     }
 }
 
@@ -299,6 +303,9 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
                         for (k, v) in n.tags() {
                             NodeAddr::read(k, v, &mut a);
                         }
+                        if let Some(o) = read_obstacle(n.tags(), profile.mode()) {
+                            acc.obstacles.push((n.id(), o));
+                        }
                         if a.has_any() {
                             acc.addr_nodes.push((n.id(), a));
                         }
@@ -309,49 +316,20 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
                         for (k, v) in n.tags() {
                             NodeAddr::read(k, v, &mut a);
                         }
+                        if let Some(o) = read_obstacle(n.tags(), profile.mode()) {
+                            acc.obstacles.push((n.id(), o));
+                        }
                         if a.has_any() {
                             acc.addr_nodes.push((n.id(), a));
                         }
                     }
                     Element::Way(w) => {
-                        let mut hw: Option<&str> = None;
-                        let mut maxspeed: Option<f32> = None;
-                        let mut oneway: OneWay = OneWay::No;
-                        let mut roundabout = false;
-                        let mut name: Option<&str> = None;
                         let mut addr = NodeAddr::default();
                         for (k, v) in w.tags() {
-                            match k {
-                                "highway" => hw = Some(v),
-                                "maxspeed" => maxspeed = parse_maxspeed(v),
-                                "name" => name = Some(v),
-                                "oneway" => match v {
-                                    "yes" | "true" | "1" => oneway = OneWay::Forward,
-                                    "-1" | "reverse" => oneway = OneWay::Backward,
-                                    _ => {}
-                                },
-                                "junction" => {
-                                    if v == "roundabout" {
-                                        roundabout = true;
-                                    }
-                                }
-                                _ => NodeAddr::read(k, v, &mut addr),
-                            }
+                            NodeAddr::read(k, v, &mut addr);
                         }
-                        if let Some(h) = hw {
-                            if profile.accepts(h) {
-                                if matches!(oneway, OneWay::No)
-                                    && (h == "motorway" || h == "motorway_link" || roundabout)
-                                {
-                                    oneway = OneWay::Forward;
-                                }
-                                let refs: Vec<i64> = w.refs().collect();
-                                if refs.len() >= 2 {
-                                    let speed_kmh = profile.speed_kmh(h, maxspeed);
-                                    let speed_mps = kmh_to_mps(speed_kmh).max(0.5);
-                                    acc.ways.push((refs, oneway, speed_mps, name.map(|s| s.into())));
-                                }
-                            }
+                        if let Some(way) = read_way(w.id(), w.tags(), || w.refs().collect(), profile) {
+                            acc.ways.push(way);
                         }
                         // Address-bearing way (independent of being drivable).
                         if let Some(rule) = addr.interpolation.clone() {
@@ -361,7 +339,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
                             acc.way_addrs.push((w.refs().collect(), addr));
                         }
                     }
-                    Element::Relation(_) => {}
+                    Element::Relation(r) => acc.restrictions.extend(read_restriction(&r, profile.mode())),
                 }
             }
             acc
@@ -371,7 +349,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
             a
         });
 
-    let ParseAcc { ways, nodes, addr_nodes, way_addrs, interp_ways } = acc;
+    let ParseAcc { ways, nodes, addr_nodes, way_addrs, interp_ways, obstacles, restrictions } = acc;
     println!(
         "[osm] parallel parse: {:.2} s — {} nodes, {} drivable ways, {} addr-nodes",
         t.elapsed().as_secs_f64(),
@@ -394,7 +372,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
 
     let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &node_coords);
     println!("[osm] addresses: {} points (nodes + way centroids + interpolation)", addresses.len());
-    finalize_csr(ways, node_coords, addresses)
+    finalize_csr(ways, node_coords, addresses, obstacles, restrictions)
 }
 
 /// Single-pass parse: collect all node coordinates + drivable ways.
@@ -415,6 +393,8 @@ pub fn load_osm_routing<P: AsRef<Path>>(
     let mut addr_nodes: Vec<(i64, NodeAddr)> = Vec::new();
     let mut way_addrs: Vec<(Vec<i64>, NodeAddr)> = Vec::new();
     let mut interp_ways: Vec<(Vec<i64>, Box<str>)> = Vec::new();
+    let mut obstacles: Vec<(i64, Obstacle)> = Vec::new();
+    let mut restrictions: Vec<Restriction> = Vec::new();
     let mut total_nodes = 0usize;
     let mut total_ways = 0usize;
     let mut kept_ways = 0usize;
@@ -430,6 +410,9 @@ pub fn load_osm_routing<P: AsRef<Path>>(
                 for (k, v) in n.tags() {
                     NodeAddr::read(k, v, &mut a);
                 }
+                if let Some(o) = read_obstacle(n.tags(), profile.mode()) {
+                    obstacles.push((n.id(), o));
+                }
                 if a.has_any() {
                     addr_nodes.push((n.id(), a));
                 }
@@ -441,51 +424,22 @@ pub fn load_osm_routing<P: AsRef<Path>>(
                 for (k, v) in n.tags() {
                     NodeAddr::read(k, v, &mut a);
                 }
+                if let Some(o) = read_obstacle(n.tags(), profile.mode()) {
+                    obstacles.push((n.id(), o));
+                }
                 if a.has_any() {
                     addr_nodes.push((n.id(), a));
                 }
             }
             Element::Way(w) => {
                 total_ways += 1;
-                let mut hw: Option<&str> = None;
-                let mut maxspeed: Option<f32> = None;
-                let mut oneway: OneWay = OneWay::No;
-                let mut roundabout = false;
-                let mut name: Option<&str> = None;
                 let mut addr = NodeAddr::default();
                 for (k, v) in w.tags() {
-                    match k {
-                        "highway" => hw = Some(v),
-                        "maxspeed" => maxspeed = parse_maxspeed(v),
-                        "name" => name = Some(v),
-                        "oneway" => match v {
-                            "yes" | "true" | "1" => oneway = OneWay::Forward,
-                            "-1" | "reverse" => oneway = OneWay::Backward,
-                            _ => {}
-                        },
-                        "junction" => {
-                            if v == "roundabout" {
-                                roundabout = true;
-                            }
-                        }
-                        _ => NodeAddr::read(k, v, &mut addr),
-                    }
+                    NodeAddr::read(k, v, &mut addr);
                 }
-                if let Some(h) = hw {
-                    if profile.accepts(h) {
-                        if matches!(oneway, OneWay::No)
-                            && (h == "motorway" || h == "motorway_link" || roundabout)
-                        {
-                            oneway = OneWay::Forward;
-                        }
-                        let refs: Vec<i64> = w.refs().collect();
-                        if refs.len() >= 2 {
-                            let speed_kmh = profile.speed_kmh(h, maxspeed);
-                            let speed_mps = kmh_to_mps(speed_kmh).max(0.5);
-                            ways.push((refs, oneway, speed_mps, name.map(|s| s.into())));
-                            kept_ways += 1;
-                        }
-                    }
+                if let Some(way) = read_way(w.id(), w.tags(), || w.refs().collect(), profile) {
+                    ways.push(way);
+                    kept_ways += 1;
                 }
                 if let Some(rule) = addr.interpolation.clone() {
                     interp_ways.push((w.refs().collect(), rule));
@@ -494,7 +448,7 @@ pub fn load_osm_routing<P: AsRef<Path>>(
                     way_addrs.push((w.refs().collect(), addr));
                 }
             }
-            Element::Relation(_) => {}
+            Element::Relation(r) => restrictions.extend(read_restriction(&r, profile.mode())),
         })
         .map_err(io_err)?;
     println!(
@@ -508,7 +462,7 @@ pub fn load_osm_routing<P: AsRef<Path>>(
 
     let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &node_coords);
     println!("[osm] addresses: {} points (nodes + way centroids + interpolation)", addresses.len());
-    finalize_csr(ways, node_coords, addresses)
+    finalize_csr(ways, node_coords, addresses, obstacles, restrictions)
 }
 
 /// Everything one OSM parse produces: the routing graph + per-edge distances,
@@ -528,6 +482,8 @@ fn finalize_csr(
     ways: Vec<WayRec>,
     node_coords: HashMap<i64, (f32, f32)>,
     addresses: Vec<AddrRec>,
+    obstacles: Vec<(i64, Obstacle)>,
+    restrictions: Vec<Restriction>,
 ) -> std::io::Result<OsmParse> {
     use crate::names::NO_NAME;
     let t = std::time::Instant::now();
@@ -547,8 +503,11 @@ fn finalize_csr(
     // (u, v, duration_s, distance_m). The graph's `edge_w` will be duration;
     // the parallel `edge_dist` array is the metres returned alongside.
     let mut edges: Vec<(u32, u32, f32, f32)> = Vec::with_capacity(2 * ways.len() * 4);
+    let mut local_only: Vec<bool> = Vec::with_capacity(edges.capacity());
+    let signals: HashSet<i64> =
+        obstacles.iter().filter(|(_, o)| *o == Obstacle::Signals).map(|(id, _)| *id).collect();
     let mut dropped = 0usize;
-    for (refs, oneway, speed_mps, wname) in &ways {
+    for WayRec { refs, oneway, speed_mps, name: wname, local_only: local, .. } in &ways {
         // Intern this way's street name once.
         let wname_id: u32 = match wname {
             Some(s) => {
@@ -618,14 +577,17 @@ fn finalize_csr(
             let (a_lat, a_lon) = coords[a_idx as usize];
             let (b_lat, b_lon) = coords[b_idx as usize];
             let dist_m = haversine_m(a_lat, a_lon, b_lat, b_lon).max(1e-3);
-            let dur_s = (dist_m / *speed_mps).max(1e-4);
-            match oneway {
-                OneWay::No => {
-                    edges.push((a_idx, b_idx, dur_s, dist_m));
-                    edges.push((b_idx, a_idx, dur_s, dist_m));
-                }
-                OneWay::Forward => edges.push((a_idx, b_idx, dur_s, dist_m)),
-                OneWay::Backward => edges.push((b_idx, a_idx, dur_s, dist_m)),
+            // Time to reach `to`, including the average wait if it is a signal.
+            let dur_s = |mps: f32, to: i64| {
+                (dist_m / mps).max(1e-4) + if signals.contains(&to) { SIGNAL_WAIT_S } else { 0.0 }
+            };
+            if !matches!(oneway, OneWay::Backward) {
+                edges.push((a_idx, b_idx, dur_s(speed_mps.0, win[1]), dist_m));
+                local_only.push(*local);
+            }
+            if !matches!(oneway, OneWay::Forward) {
+                edges.push((b_idx, a_idx, dur_s(speed_mps.1, win[0]), dist_m));
+                local_only.push(*local);
             }
         }
     }
@@ -637,6 +599,30 @@ fn finalize_csr(
     );
 
     drop(node_coords);
+
+    // Compile access rules and turn restrictions into the graph (see `turns`).
+    let t = std::time::Instant::now();
+    let barriers: HashSet<u32> = obstacles
+        .iter()
+        .filter(|(_, o)| *o == Obstacle::Barrier)
+        .filter_map(|(id, _)| id_map.get(id).copied())
+        .collect();
+    let banned = banned_paths(&restrictions, &ways, &id_map);
+    let n_roads = coords.len();
+    let expanded = crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned);
+    let edges = expanded.edges;
+    for &b in &expanded.base[n_roads..] {
+        coords.push(coords[b as usize]);
+        node_name.push(node_name[b as usize]);
+    }
+    println!(
+        "[osm] rules: {:.2} s — {} turn restrictions, {} barriers, {} access-restricted edges (+{} nodes)",
+        t.elapsed().as_secs_f64(),
+        restrictions.len(),
+        barriers.len(),
+        local_only.iter().filter(|&&l| l).count(),
+        coords.len() - n_roads,
+    );
 
     let (g, edge_dist) = CsrGraph::from_edges_with_dist(coords.len(), &edges);
     debug_assert_eq!(node_name.len(), coords.len());
@@ -668,9 +654,349 @@ enum OneWay {
     Backward,
 }
 
-/// A drivable way as collected during parsing: node refs, direction, speed
-/// (m/s) and the OSM `name=*` tag (the street name), used for geocoding.
-type WayRec = (Vec<i64>, OneWay, f32, Option<Box<str>>);
+/// A drivable way as collected during parsing.
+struct WayRec {
+    id: i64,
+    refs: Vec<i64>,
+    oneway: OneWay,
+    /// Travel speed along / against the way's direction, m/s.
+    speed_mps: (f32, f32),
+    /// OSM `name=*` (the street name), used for geocoding.
+    name: Option<Box<str>>,
+    /// Only for reaching places on it (`access=private|destination|…`).
+    local_only: bool,
+}
+
+/// Average delay at a traffic signal (OSRM's car profile uses the same).
+const SIGNAL_WAIT_S: f32 = 2.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Obstacle {
+    Barrier,
+    Signals,
+}
+
+/// A `type=restriction` relation that applies to the profile.
+struct Restriction {
+    /// `only_*` (everything but `to` is banned) rather than `no_*`.
+    only: bool,
+    from: Vec<i64>,
+    via_node: Option<i64>,
+    via_ways: Vec<i64>,
+    to: Vec<i64>,
+}
+
+/// Access tag keys for a mode, most specific first.
+fn access_keys(mode: Profile) -> &'static [&'static str] {
+    match mode {
+        Profile::Car => &["motorcar", "motor_vehicle", "vehicle", "access"],
+        Profile::Motorcycle => &["motorcycle", "motor_vehicle", "vehicle", "access"],
+        Profile::Bicycle => &["bicycle", "vehicle", "access"],
+        Profile::Foot => &["foot", "access"],
+    }
+}
+
+fn is_motor(mode: Profile) -> bool {
+    matches!(mode, Profile::Car | Profile::Motorcycle)
+}
+
+fn parse_oneway(v: &str) -> Option<OneWay> {
+    match v {
+        "yes" | "true" | "1" => Some(OneWay::Forward),
+        "-1" | "reverse" => Some(OneWay::Backward),
+        "no" | "false" | "0" => Some(OneWay::No),
+        _ => None,
+    }
+}
+
+/// Turn a way's tags into a routable record, or `None` if the profile may not
+/// use it at all.
+fn read_way<'a>(
+    id: i64,
+    tags: impl Iterator<Item = (&'a str, &'a str)>,
+    refs: impl FnOnce() -> Vec<i64>,
+    profile: &ProfileSpec,
+) -> Option<WayRec> {
+    let mode = profile.mode();
+    let keys = access_keys(mode);
+    let mut highway = None;
+    let (mut limit, mut limit_fwd, mut limit_bwd) = (None, None, None);
+    let (mut oneway, mut oneway_mode) = (None, None);
+    let mut roundabout = false;
+    let mut name = None;
+    let mut surface = None;
+    let mut access: Option<(usize, &str)> = None;
+    for (k, v) in tags {
+        match k {
+            "highway" => highway = Some(v),
+            "maxspeed" => limit = parse_maxspeed(v),
+            "maxspeed:forward" => limit_fwd = parse_maxspeed(v),
+            "maxspeed:backward" => limit_bwd = parse_maxspeed(v),
+            "name" => name = Some(v),
+            "surface" => surface = surface_cap_kmh(v),
+            // Changes direction by schedule: neither direction can be promised.
+            "oneway" if v == "reversible" && is_motor(mode) => return None,
+            "oneway" => oneway = parse_oneway(v),
+            "oneway:motor_vehicle" | "oneway:motorcar" if is_motor(mode) => {
+                oneway_mode = parse_oneway(v)
+            }
+            "oneway:bicycle" if mode == Profile::Bicycle => oneway_mode = parse_oneway(v),
+            "oneway:foot" if mode == Profile::Foot => oneway_mode = parse_oneway(v),
+            "junction" => roundabout = v == "roundabout",
+            // A square, not a road along its outline.
+            "area" if v == "yes" && is_motor(mode) => return None,
+            _ => {
+                if let Some(rank) = keys.iter().position(|key| *key == k) {
+                    if access.map_or(true, |(r, _)| rank < r) {
+                        access = Some((rank, v));
+                    }
+                }
+            }
+        }
+    }
+    let highway = highway?;
+    if !profile.accepts(highway) {
+        return None;
+    }
+    let local_only = match access.map(|(_, v)| v) {
+        Some("private" | "destination" | "customers" | "delivery" | "residents" | "permit") => true,
+        Some(
+            "no" | "agricultural" | "forestry" | "emergency" | "psv" | "bus" | "military"
+            | "use_sidepath",
+        ) => return None,
+        _ => false,
+    };
+    let implied = if highway == "motorway" || highway == "motorway_link" || roundabout {
+        OneWay::Forward
+    } else {
+        OneWay::No
+    };
+    let oneway = match mode {
+        // One-way streets bind vehicles, not pedestrians.
+        Profile::Foot => oneway_mode.unwrap_or(OneWay::No),
+        _ => oneway_mode.or(oneway).unwrap_or(implied),
+    };
+    let speed = |dir: Option<f32>| {
+        let mut kmh = profile.speed_kmh(highway, dir.or(limit));
+        if let (true, Some(cap)) = (is_motor(mode), surface) {
+            kmh = kmh.min(cap);
+        }
+        kmh_to_mps(kmh).max(0.5)
+    };
+    let speed_mps = (speed(limit_fwd), speed(limit_bwd));
+    let refs = refs();
+    (refs.len() >= 2).then(|| WayRec {
+        id,
+        refs,
+        oneway,
+        speed_mps,
+        name: name.map(Into::into),
+        local_only,
+    })
+}
+
+/// Barriers and signals matter to motor traffic only.
+fn read_obstacle<'a>(
+    tags: impl Iterator<Item = (&'a str, &'a str)>,
+    mode: Profile,
+) -> Option<Obstacle> {
+    if !is_motor(mode) {
+        return None;
+    }
+    let keys = access_keys(mode);
+    let mut access: Option<(usize, &str)> = None;
+    let (mut barrier, mut signals, mut rising, mut flat_kerb) = (None, false, false, false);
+    for (k, v) in tags {
+        match k {
+            "barrier" => barrier = Some(v),
+            "highway" => signals = v == "traffic_signals",
+            "bollard" => rising = v == "rising",
+            "kerb" => flat_kerb = v == "lowered" || v == "flush",
+            _ => {
+                if let Some(rank) = keys.iter().position(|key| *key == k) {
+                    if access.map_or(true, |(r, _)| rank < r) {
+                        access = Some((rank, v));
+                    }
+                }
+            }
+        }
+    }
+    let blocked = match (access.map(|(_, v)| v), barrier) {
+        (Some("no" | "agricultural" | "forestry" | "emergency" | "psv" | "bus"), _) => true,
+        (Some(_), _) | (None, None) => false,
+        (
+            None,
+            Some(
+                "cattle_grid" | "border_control" | "toll_booth" | "sally_port" | "gate"
+                | "lift_gate" | "swing_gate" | "no" | "entrance" | "height_restrictor" | "arch",
+            ),
+        ) => false,
+        (None, Some(_)) => !rising && !flat_kerb,
+    };
+    if blocked {
+        Some(Obstacle::Barrier)
+    } else {
+        signals.then_some(Obstacle::Signals)
+    }
+}
+
+fn read_restriction(rel: &osmpbf::Relation, mode: Profile) -> Option<Restriction> {
+    let own_keys: &[&str] = match mode {
+        Profile::Car => &["motorcar", "motor_vehicle", "vehicle"],
+        Profile::Motorcycle => &["motorcycle", "motor_vehicle", "vehicle"],
+        Profile::Bicycle => &["bicycle", "vehicle"],
+        Profile::Foot => return None,
+    };
+    let mut kind = None;
+    let mut is_restriction = false;
+    for (k, v) in rel.tags() {
+        match k {
+            "type" => is_restriction = v == "restriction",
+            "except" if v.split(';').any(|m| own_keys.contains(&m.trim())) => return None,
+            "restriction" => kind = kind.or(Some(v)),
+            _ => {
+                if let Some(m) = k.strip_prefix("restriction:") {
+                    if own_keys.contains(&m) {
+                        kind = Some(v);
+                    }
+                }
+            }
+        }
+    }
+    let kind = kind.filter(|_| is_restriction)?;
+    let only = kind.starts_with("only_");
+    if !only && !kind.starts_with("no_") {
+        return None;
+    }
+    let mut r = Restriction { only, from: vec![], via_node: None, via_ways: vec![], to: vec![] };
+    for m in rel.members() {
+        use osmpbf::RelMemberType::{Node, Way};
+        match (m.role().unwrap_or(""), m.member_type) {
+            ("from", Way) => r.from.push(m.member_id),
+            ("to", Way) => r.to.push(m.member_id),
+            ("via", Node) => r.via_node = Some(m.member_id),
+            ("via", Way) => r.via_ways.push(m.member_id),
+            _ => {}
+        }
+    }
+    Some(r)
+}
+
+/// Translate restriction relations into node paths that must not be driven.
+/// Relations that don't fit together (gaps, members outside the extract) are
+/// skipped.
+fn banned_paths(
+    restrictions: &[Restriction],
+    ways: &[WayRec],
+    id_map: &HashMap<i64, u32>,
+) -> Vec<Vec<u32>> {
+    let wanted: HashSet<i64> = restrictions
+        .iter()
+        .flat_map(|r| r.from.iter().chain(&r.via_ways).chain(&r.to).copied())
+        .collect();
+    let mut way_refs: HashMap<i64, &[i64]> = HashMap::new();
+    // Neighbours at the nodes where an `only_*` bans everything else.
+    let mut around: HashMap<i64, Vec<i64>> = HashMap::new();
+    for r in restrictions.iter().filter(|r| r.only) {
+        around.extend(r.via_node.map(|v| (v, Vec::new())));
+    }
+    for w in ways {
+        if wanted.contains(&w.id) {
+            way_refs.insert(w.id, &w.refs);
+        }
+    }
+    for w in restrictions.iter().filter(|r| r.only).flat_map(|r| &r.via_ways) {
+        around.extend(way_refs.get(w).into_iter().flat_map(|r| r.iter()).map(|&v| (v, Vec::new())));
+    }
+    for w in ways {
+        for p in w.refs.windows(2) {
+            if let Some(a) = around.get_mut(&p[0]) {
+                a.push(p[1]);
+            }
+            if let Some(a) = around.get_mut(&p[1]) {
+                a.push(p[0]);
+            }
+        }
+    }
+    let neighbours = |way: i64, node: i64| -> Vec<i64> {
+        let refs = way_refs.get(&way).copied().unwrap_or(&[]);
+        let mut v = Vec::new();
+        for i in (0..refs.len()).filter(|&i| refs[i] == node) {
+            v.extend(i.checked_sub(1).map(|j| refs[j]));
+            v.extend(refs.get(i + 1));
+        }
+        v
+    };
+
+    let mut out: Vec<Vec<i64>> = Vec::new();
+    for r in restrictions {
+        for &from in &r.from {
+            // Node chains from the end of `from` to the start of `to`.
+            let mut chains: Vec<Vec<i64>> = match r.via_node {
+                Some(v) => vec![vec![v]],
+                None => {
+                    let ends = way_refs.get(&from).map_or(vec![], |w| vec![w[0], w[w.len() - 1]]);
+                    ends.into_iter().map(|e| vec![e]).collect()
+                }
+            };
+            for via in &r.via_ways {
+                let Some(refs) = way_refs.get(via) else {
+                    chains.clear();
+                    break;
+                };
+                chains = chains
+                    .into_iter()
+                    .filter_map(|mut c| {
+                        let end = *c.last().unwrap();
+                        if refs[0] == end {
+                            c.extend(&refs[1..]);
+                        } else if refs[refs.len() - 1] == end {
+                            c.extend(refs.iter().rev().skip(1));
+                        } else {
+                            return None;
+                        }
+                        Some(c)
+                    })
+                    .collect();
+            }
+            for chain in chains {
+                let last = *chain.last().unwrap();
+                let exits: Vec<i64> = r.to.iter().flat_map(|&t| neighbours(t, last)).collect();
+                if exits.is_empty() {
+                    continue;
+                }
+                for a in neighbours(from, chain[0]) {
+                    let mut path = vec![a];
+                    if !r.only {
+                        path.extend(&chain);
+                        out.extend(exits.iter().map(|&w| [&path[..], &[w]].concat()));
+                        continue;
+                    }
+                    for (i, &v) in chain.iter().enumerate() {
+                        let prev = path[path.len() - 1];
+                        path.push(v);
+                        for &w in around.get(&v).into_iter().flatten() {
+                            let allowed = match chain.get(i + 1) {
+                                Some(&next) => w == next,
+                                None => exits.contains(&w),
+                            };
+                            if !allowed && w != prev {
+                                out.push([&path[..], &[w]].concat());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<Vec<u32>> = out
+        .iter()
+        .filter_map(|p| p.iter().map(|id| id_map.get(id).copied()).collect())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
 
 #[inline]
 fn haversine_m(lat1: f32, lon1: f32, lat2: f32, lon2: f32) -> f32 {
@@ -690,7 +1016,70 @@ fn io_err(e: osmpbf::Error) -> std::io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_housenumber;
+    use super::*;
+
+    fn way(tags: &[(&'static str, &'static str)], mode: Profile) -> Option<WayRec> {
+        read_way(1, tags.iter().copied(), || vec![1, 2], &mode.into())
+    }
+
+    #[test]
+    fn access_tags_follow_the_most_specific_key() {
+        let car = |t: &[(&'static str, &'static str)]| way(t, Profile::Car).map(|w| w.local_only);
+        assert_eq!(car(&[("highway", "service")]), Some(false));
+        assert_eq!(car(&[("highway", "service"), ("access", "private")]), Some(true));
+        assert_eq!(car(&[("highway", "service"), ("motor_vehicle", "no")]), None);
+        assert_eq!(
+            car(&[("highway", "service"), ("motor_vehicle", "yes"), ("access", "no")]),
+            Some(false)
+        );
+        assert!(way(&[("highway", "service"), ("motor_vehicle", "no")], Profile::Foot).is_some());
+    }
+
+    #[test]
+    fn oneway_and_directional_limits() {
+        let w = way(&[("highway", "motorway"), ("oneway", "no")], Profile::Car).unwrap();
+        assert!(matches!(w.oneway, OneWay::No));
+        let t = [("highway", "residential"), ("oneway", "yes"), ("oneway:bicycle", "no")];
+        assert!(matches!(way(&t, Profile::Car).unwrap().oneway, OneWay::Forward));
+        assert!(matches!(way(&t, Profile::Bicycle).unwrap().oneway, OneWay::No));
+        assert!(matches!(way(&t, Profile::Foot).unwrap().oneway, OneWay::No));
+        let w = way(
+            &[("highway", "primary"), ("maxspeed", "80"), ("maxspeed:backward", "60")],
+            Profile::Car,
+        )
+        .unwrap();
+        assert!((w.speed_mps.0 * 3.6 - 64.0).abs() < 0.01 && (w.speed_mps.1 * 3.6 - 48.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn restrictions_become_node_paths() {
+        // 1─2─3 crossed at 2 by 4─2─5; via way 2─6, then 6─7.
+        let mk = |id, refs: &[i64]| WayRec {
+            id,
+            refs: refs.to_vec(),
+            oneway: OneWay::No,
+            speed_mps: (1.0, 1.0),
+            name: None,
+            local_only: false,
+        };
+        let ways = [mk(10, &[1, 2]), mk(11, &[2, 3]), mk(12, &[4, 2]), mk(13, &[2, 5]), mk(14, &[2, 6]), mk(15, &[7, 6])];
+        let ids: HashMap<i64, u32> = (1..8).map(|i| (i, i as u32)).collect();
+        let r = |only, via_node, via_ways: &[i64], to| Restriction {
+            only,
+            from: vec![10],
+            via_node,
+            via_ways: via_ways.to_vec(),
+            to: vec![to],
+        };
+        assert_eq!(banned_paths(&[r(false, Some(2), &[], 13)], &ways, &ids), [[1, 2, 5]]);
+        assert_eq!(
+            banned_paths(&[r(true, Some(2), &[], 11)], &ways, &ids),
+            [[1, 2, 4], [1, 2, 5], [1, 2, 6]]
+        );
+        assert_eq!(banned_paths(&[r(false, None, &[14], 15)], &ways, &ids), [[1, 2, 6, 7]]);
+        // A member missing from the extract: ignored, not misapplied.
+        assert!(banned_paths(&[r(false, Some(2), &[], 99)], &ways, &ids).is_empty());
+    }
 
     #[test]
     fn semicolon_lists_become_ranges() {

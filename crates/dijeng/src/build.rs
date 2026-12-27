@@ -16,6 +16,11 @@ use std::path::{Path, PathBuf};
 
 use crate::osm_profile::{Profile, ProfileSpec};
 
+/// Bump when the same `.pbf` + profile yields different routes or sidecars, so
+/// caches from older versions are rebuilt instead of silently reused.
+/// 2: turn restrictions, access rules, realistic car speeds, `.addr`.
+const BUILD_VERSION: &str = "2";
+
 /// Paths written (or reused) and graph size, returned by [`build_cache`].
 pub struct BuildResult {
     pub csr_path: PathBuf,
@@ -123,10 +128,14 @@ pub fn build_cache_dem(
     let ch_path = PathBuf::from(format!("{base}.ch"));
     let names_path = PathBuf::from(format!("{base}.names"));
     let addr_path = PathBuf::from(format!("{base}.addr"));
+    let version_path = PathBuf::from(format!("{base}.version"));
 
     // Reuse an existing cache unless asked to rebuild — repeated library calls
     // (e.g. from an agent) then return instantly instead of re-contracting.
-    if !force && pp_path.is_file() && ch_path.is_file() {
+    // A cache from an older version is rebuilt, unless its source is gone.
+    let current = std::fs::read_to_string(&version_path)
+        .map_or(false, |v| v.trim() == BUILD_VERSION);
+    if !force && pp_path.is_file() && ch_path.is_file() && (current || !pbf.is_file()) {
         let nodes = cache_pp::load_mmap(&pp_path)
             .map(|p| p.coords.as_slice().len())
             .unwrap_or(0);
@@ -194,6 +203,9 @@ pub fn build_cache_dem(
                 let s = graph.head[u] as usize;
                 let e = graph.head[u + 1] as usize;
                 for k in s..e {
+                    if edge_dist[k] == 0.0 {
+                        continue; // sink edge (see `turns`), not a road
+                    }
                     let v = graph.edge_to[k] as usize;
                     let delta = elev[v] - elev[u];
                     w[k] *= crate::elevation::grade_time_factor(delta, edge_dist[k]);
@@ -296,6 +308,10 @@ pub fn build_cache_dem(
         Ok(n) if progress => println!("[build] address sidecar: {n} points → {}", addr_path.display()),
         Ok(_) => {}
         Err(e) => eprintln!("[build] failed to write address sidecar: {e}"),
+    }
+
+    if let Err(e) = std::fs::write(&version_path, BUILD_VERSION) {
+        eprintln!("[build] failed to write {}: {e}", version_path.display());
     }
 
     // The .csr is only a PBF-parse accelerator for rebuilds; routing/solve use

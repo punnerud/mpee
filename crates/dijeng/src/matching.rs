@@ -45,11 +45,13 @@ pub struct MatchResult {
 ///
 /// * `candidates_of(lat, lon)` — K nearest road nodes (csr id, lat, lon).
 /// * `to_internal(csr)` — CH-internal id (the `perm` mapping).
+/// * `dst_internal(csr)` — same, for a node used as a destination.
 /// * `sigma_m` — GPS noise σ in metres (15 is a good urban default).
 pub fn match_trace(
     ch: &ContractionHierarchy,
     candidates_of: impl Fn(f32, f32) -> Vec<(u32, f32, f32)>,
     to_internal: impl Fn(u32) -> u32,
+    dst_internal: impl Fn(u32) -> u32,
     trace: &[(f32, f32)],
     sigma_m: f32,
 ) -> MatchResult {
@@ -146,7 +148,8 @@ pub fn match_trace(
             }
             Some(prev) => {
                 // Route metric between every (prev, cur) candidate pair.
-                let (dur, dist) = ch::matrix_with_dist(ch, &prev.internals, &internals);
+                let dst: Vec<u32> = cands.iter().map(|&(c, _, _)| dst_internal(c)).collect();
+                let (dur, dist) = ch::matrix_with_dist(ch, &prev.internals, &dst);
                 let gc = {
                     let (a, b) = trace[t - 1];
                     haversine_m(a, b, pla, plo)
@@ -313,7 +316,7 @@ mod tests {
             .map(|i| (lat_a + 0.00003, lon0 + i as f32 * dlon))
             .collect();
         trace[3].0 = lat_a + 0.000315; // ≈35 m north of A, ≈25 m south of B
-        let res = match_trace(&h, cand, |c| h.perm[c as usize], &trace, 15.0);
+        let res = match_trace(&h, cand, |c| h.perm[c as usize], |c| h.perm[c as usize], &trace, 15.0);
         assert_eq!(res.points.len(), trace.len());
         // Every matched node must lie on road A (ids 0..=10) — the HMM should
         // override the outlier's nearest-road-B emission via transitions.
@@ -341,9 +344,9 @@ mod tests {
             v.truncate(2);
             v.into_iter().map(|(_, i)| (i, coords[i as usize].0, coords[i as usize].1)).collect()
         };
-        let res = match_trace(&h, &cand, |c| h.perm[c as usize], &[], 15.0);
+        let res = match_trace(&h, &cand, |c| h.perm[c as usize], |c| h.perm[c as usize], &[], 15.0);
         assert!(res.points.is_empty());
-        let res = match_trace(&h, &cand, |c| h.perm[c as usize], &[(51.50001, -0.1300)], 15.0);
+        let res = match_trace(&h, &cand, |c| h.perm[c as usize], |c| h.perm[c as usize], &[(51.50001, -0.1300)], 15.0);
         assert_eq!(res.points.len(), 1);
         assert_eq!(res.points[0].node, 0);
     }
