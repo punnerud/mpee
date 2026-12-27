@@ -1178,11 +1178,244 @@ pub fn compress_stream_hub_ext<S: RowSource, W: Write>(
     Ok(rep)
 }
 
-/// Stream-compress through the **path-label model** into the `MTZU`
-/// container. Fetches `candidates` rows up front (RowSource random access),
-/// picks H hubs by greedy facility location over pairs sampled from those
-/// rows, mines in-labels from them, then streams every row once: out-labels
-/// from the row itself, residual vs the hub base, varint-coded frame.
+/// The rows [`HubEncoder`] wants to see first, to choose hubs from.
+pub fn hub_candidates(n: usize, opts: &HubOpts) -> Vec<usize> {
+    let auto = (n / 4).clamp(256, 1024);
+    let count = if opts.candidates == 0 { auto } else { opts.candidates }.min(n);
+    let mut rng = Rng(SEED);
+    let mut seen = vec![false; n];
+    let mut out = Vec::with_capacity(count);
+    while out.len() < count {
+        let i = rng.below(n);
+        if !std::mem::replace(&mut seen[i], true) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+const SEED: u64 = 0xDA7A_BA5E_0F1C_E5;
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize % n
+    }
+}
+
+/// `f(0..n)` in order, on all cores with the `parallel` feature.
+#[cfg(feature = "parallel")]
+fn map_all<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    use rayon::prelude::*;
+    (0..n).into_par_iter().map(f).collect()
+}
+#[cfg(not(feature = "parallel"))]
+fn map_all<T>(n: usize, f: impl Fn(usize) -> T) -> Vec<T> {
+    (0..n).map(f).collect()
+}
+
+/// Writes the `MTZU` container (**path-label model**) from blocks of rows, as
+/// a many-to-many engine hands them out. Holds the labels, H hub rows and the
+/// block at hand — never n².
+///
+/// Give it the rows of [`hub_candidates`], then all rows in order with
+/// [`rows`](Self::rows), then [`finish`](Self::finish).
+pub struct HubEncoder<W: Write> {
+    out: W,
+    hubs: Hubs,
+    blockmax: Vec<u8>,
+    frame_mode: Option<u8>,
+    done: usize,
+}
+
+/// What a row is encoded against.
+struct Hubs {
+    n: usize,
+    samples: usize,
+    hub_ids: Vec<usize>,
+    /// d(hub → column), H×n.
+    hub_rows: Vec<i32>,
+    cell_of: Vec<u8>,
+    order: Vec<u32>,
+    model: HubModel,
+}
+
+impl<W: Write> HubEncoder<W> {
+    /// `cand_rows`: the rows `cand` of the matrix, one after the other.
+    pub fn new(n: usize, opts: &HubOpts, cand: &[usize], cand_rows: &[i32], mut out: W) -> io::Result<Self> {
+        let c = cand.len();
+        assert!(c > 0 && cand_rows.len() == c * n, "one row per candidate");
+        let h_count = opts.hubs.clamp(1, c.min(255));
+        let k = opts.k.clamp(1, h_count);
+
+        // Hub selection: greedy facility location over sampled (candidate, j)
+        // pairs; a hub's cost for a pair is d(i, hub) + d(hub, j).
+        let mut rng = Rng(SEED ^ 1);
+        let pairs: Vec<(usize, usize)> =
+            (0..(c * 24).min(16384)).map(|_| (rng.below(c), rng.below(n))).filter(|&(ci, j)| cand[ci] != j).collect();
+        let via = |a: usize, (ci, j): (usize, usize)| {
+            cand_rows[ci * n + cand[a]] as i64 + cand_rows[a * n + j] as i64
+        };
+        let mut best = vec![i64::MAX / (1 << 20); pairs.len()];
+        let mut hubs: Vec<usize> = Vec::with_capacity(h_count);
+        while hubs.len() < h_count {
+            let cost = map_all(c, |a| {
+                if hubs.contains(&a) {
+                    return i64::MAX;
+                }
+                pairs.iter().zip(&best).map(|(&p, &b)| b.min(via(a, p))).sum()
+            });
+            let Some(a) = (0..c).filter(|a| !hubs.contains(a)).min_by_key(|&a| cost[a]) else { break };
+            hubs.push(a);
+            for (b, &p) in best.iter_mut().zip(&pairs) {
+                *b = (*b).min(via(a, p));
+            }
+        }
+        let h = hubs.len();
+        let hub_ids: Vec<usize> = hubs.iter().map(|&a| cand[a]).collect();
+        let mut hub_rows = Vec::with_capacity(h * n);
+        for &a in &hubs {
+            hub_rows.extend_from_slice(&cand_rows[a * n..a * n + n]);
+        }
+        let mut dhh = Vec::with_capacity(h * h);
+        for a in 0..h {
+            dhh.extend(hub_ids.iter().map(|&b| hub_rows[a * n + b]));
+        }
+        let cell_of = assign_cells(&hub_rows, n, h);
+        let order = group_order(&cell_of);
+
+        // In-labels: the hubs that are most often the best way to j, then the
+        // nearest ones.
+        let labels = map_all(n, |j| {
+            let to_j: Vec<i64> = (0..h).map(|a| hub_rows[a * n + j] as i64).collect();
+            let mut credit = vec![0u32; h];
+            for ci in 0..c {
+                let row = &cand_rows[ci * n..ci * n + n];
+                let best = (0..h).min_by_key(|&a| row[hub_ids[a]] as i64 + to_j[a]).unwrap();
+                credit[best] += 1;
+            }
+            let mut idx: Vec<usize> = (0..h).collect();
+            idx.sort_by_key(|&a| (std::cmp::Reverse(credit[a]), to_j[a]));
+            idx.truncate(k);
+            idx
+        });
+        let in_h: Vec<u8> = labels.iter().flatten().map(|&a| a as u8).collect();
+        let in_d: Vec<i32> =
+            labels.iter().enumerate().flat_map(|(j, l)| l.iter().map(move |&a| (a, j))).map(|(a, j)| hub_rows[a * n + j]).collect();
+
+        let mut head = Vec::new();
+        head.extend_from_slice(MAGIC_STREAM3);
+        for v in [n, h, k].iter().chain(&hub_ids) {
+            head.extend_from_slice(&(*v as u32).to_le_bytes());
+        }
+        put_blob_vz(&mut head, &dhh);
+        put_blob(&mut head, &cell_of);
+        put_blob(&mut head, &in_h);
+        put_blob_vz(&mut head, &in_d);
+        out.write_all(&head)?;
+        let model = HubModel { h, k, dhh, out_h: Vec::new(), out_d: Vec::new(), in_h, in_d };
+        Ok(Self {
+            out,
+            hubs: Hubs { n, samples: opts.samples_per_row, hub_ids, hub_rows, cell_of, order, model },
+            blockmax: Vec::new(),
+            frame_mode: None,
+            done: 0,
+        })
+    }
+
+    /// The next rows, any number of them.
+    pub fn rows(&mut self, rows: &[i32]) -> io::Result<()> {
+        let n = self.hubs.n;
+        let done = self.done;
+        assert!(rows.len() % n == 0 && done + rows.len() / n <= n, "whole rows, n in all");
+        let count = rows.len() / n;
+        // Out-labels, mined from the rows themselves.
+        let hubs = &self.hubs;
+        let labels = map_all(count, |r| hubs.out_labels(done + r, &rows[r * n..r * n + n]));
+        for (h, d) in labels {
+            self.hubs.model.out_h.extend(h);
+            self.hubs.model.out_d.extend(d);
+        }
+        let hubs = &self.hubs;
+        if self.frame_mode.is_none() && count > 0 {
+            // The coding that wins on the first row is used for all.
+            let (resid, _) = hubs.residual(0, &rows[..n]);
+            let size = |grouped| frame_encode(&resid, &hubs.order, grouped).len();
+            let mode = if size(true) < size(false) { FRAME_GROUPED } else { FRAME_PLAIN };
+            self.out.write_all(&[mode])?;
+            self.frame_mode = Some(mode);
+        }
+        let grouped = self.frame_mode == Some(FRAME_GROUPED);
+        let frames = map_all(count, |r| {
+            let (resid, most) = hubs.residual(done + r, &rows[r * n..r * n + n]);
+            (frame_encode(&resid, &hubs.order, grouped), most)
+        });
+        for (frame, most) in frames {
+            self.out.write_all(&(frame.len() as u32).to_le_bytes())?;
+            self.out.write_all(&frame)?;
+            self.blockmax.extend(most);
+        }
+        self.done += count;
+        Ok(())
+    }
+
+    /// Write what comes after the rows, and hand back the writer.
+    pub fn finish(mut self) -> io::Result<W> {
+        if self.done != self.hubs.n {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "rows are missing"));
+        }
+        let mut foot = Vec::new();
+        put_blob(&mut foot, &self.hubs.model.out_h);
+        put_blob_vz(&mut foot, &self.hubs.model.out_d);
+        put_blob(&mut foot, &self.blockmax);
+        self.out.write_all(&foot)?;
+        Ok(self.out)
+    }
+}
+
+impl Hubs {
+    fn out_labels(&self, i: usize, row: &[i32]) -> (Vec<u8>, Vec<i32>) {
+        let h = self.model.h;
+        let to_hub: Vec<i32> = self.hub_ids.iter().map(|&a| row[a]).collect();
+        let mut rng = Rng(SEED ^ ((i as u64 + 1) << 20));
+        let mut credit = vec![0u32; h];
+        for _ in 0..self.samples {
+            let j = rng.below(self.n);
+            if j != i {
+                let via = |a: usize| to_hub[a] as i64 + self.hub_rows[a * self.n + j] as i64;
+                credit[(0..h).min_by_key(|&a| via(a)).unwrap()] += 1;
+            }
+        }
+        let mut idx: Vec<usize> = (0..h).collect();
+        idx.sort_by_key(|&a| (std::cmp::Reverse(credit[a]), to_hub[a]));
+        idx.truncate(self.model.k);
+        (idx.iter().map(|&a| a as u8).collect(), idx.iter().map(|&a| to_hub[a]).collect())
+    }
+
+    /// Row minus hub base, and its largest size per cell of columns.
+    fn residual(&self, i: usize, row: &[i32]) -> (Vec<i32>, Vec<u8>) {
+        let reach = self.model.row_reach(i);
+        let mut most = vec![0u8; self.model.h];
+        let resid = row.iter().enumerate().map(|(j, &v)| {
+            let base = self.model.base_from_reach(&reach, j);
+            let r = (v as i64 - base) as i32;
+            let size = if v < UNREACHABLE {
+                r.unsigned_abs().min(255) as u8
+            } else if v == UNREACHABLE && base >= UNREACHABLE as i64 {
+                0
+            } else {
+                255
+            };
+            let m = &mut most[self.cell_of[j] as usize];
+            *m = size.max(*m);
+            r
+        });
+        (resid.collect(), most)
+    }
+}
+
+/// [`HubEncoder`] over a [`RowSource`], validating every row as it passes.
 /// Peak memory: the candidate rows (C×n) + the labels — never n².
 pub fn compress_stream_hub<S: RowSource, W: Write>(
     src: &mut S,
@@ -1190,235 +1423,25 @@ pub fn compress_stream_hub<S: RowSource, W: Write>(
     out: &mut W,
 ) -> io::Result<ValidationReport> {
     let n = src.n();
-    let c_auto = (n / 4).clamp(256, 1024);
-    let c_count = if opts.candidates == 0 { c_auto } else { opts.candidates }.min(n).max(2);
-    let h_count = opts.hubs.min(c_count).min(255).max(1);
-    let k = opts.k.min(h_count).max(1);
-
-    // deterministic candidate rows (distinct)
-    let mut state: u64 = 0xDA7A_BA5E_0F1C_E5;
-    let mut next = move || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (state >> 33) as usize
-    };
-    let mut cand: Vec<usize> = Vec::with_capacity(c_count);
-    let mut seen = vec![false; n];
-    while cand.len() < c_count {
-        let i = next() % n;
-        if !seen[i] {
-            seen[i] = true;
-            cand.push(i);
-        }
+    let cand = hub_candidates(n, opts);
+    let mut cand_rows = Vec::with_capacity(cand.len() * n);
+    for &i in &cand {
+        cand_rows.extend(src.row(i));
     }
-    let mut cand_rows = vec![0i32; c_count * n];
-    for (ci, &i) in cand.iter().enumerate() {
-        let r = src.row(i);
-        cand_rows[ci * n..ci * n + n].copy_from_slice(&r);
-    }
-
-    // hub selection: greedy facility location over sampled (cand_i, j) pairs;
-    // via-cost of candidate a for pair (i,j) = d(i,a) + d(a,j) where
-    // d(i,a) = cand_rows[i][cand[a]] and d(a,j) = cand_rows[a][j].
-    let s_count = (c_count * 24).min(16384);
-    let mut pairs = Vec::with_capacity(s_count);
-    while pairs.len() < s_count {
-        let ci = next() % c_count;
-        let j = next() % n;
-        if cand[ci] != j {
-            pairs.push((ci, j));
-        }
-    }
-    let mut cur = vec![i64::MAX; s_count];
-    let mut used = vec![false; c_count];
-    let mut hubs: Vec<usize> = Vec::with_capacity(h_count); // candidate indices
-    for _ in 0..h_count {
-        let mut best_a = usize::MAX;
-        let mut best_cost = i64::MAX;
-        for a in 0..c_count {
-            if used[a] {
-                continue;
-            }
-            let mut cost = 0i64;
-            for (s, &(ci, j)) in pairs.iter().enumerate() {
-                let via = cand_rows[ci * n + cand[a]] as i64 + cand_rows[a * n + j] as i64;
-                cost += cur[s].min(via);
-            }
-            if cost < best_cost {
-                best_cost = cost;
-                best_a = a;
-            }
-        }
-        if best_a == usize::MAX {
-            break;
-        }
-        used[best_a] = true;
-        hubs.push(best_a);
-        for (s, &(ci, j)) in pairs.iter().enumerate() {
-            let via = cand_rows[ci * n + cand[best_a]] as i64 + cand_rows[best_a * n + j] as i64;
-            cur[s] = cur[s].min(via);
-        }
-    }
-    let h = hubs.len();
-    let hub_ids: Vec<usize> = hubs.iter().map(|&a| cand[a]).collect();
-    // hub rows (d(hub, j) for all j) — a view into cand_rows
-    let hub_row = |a: usize| -> &[i32] { &cand_rows[hubs[a] * n..hubs[a] * n + n] };
-
-    let mut dhh = vec![0i32; h * h];
-    for a in 0..h {
-        for b in 0..h {
-            dhh[a * h + b] = hub_row(a)[hub_ids[b]];
-        }
-    }
-    // cell of column j = nearest hub by hub→j distance
-    let mut cell_of = vec![0u8; n];
-    for j in 0..n {
-        let mut best = i64::MAX;
-        for a in 0..h {
-            if (hub_row(a)[j] as i64) < best {
-                best = hub_row(a)[j] as i64;
-                cell_of[j] = a as u8;
-            }
-        }
-    }
-    let order = group_order(&cell_of);
-
-    // in-labels: credit the best via hub of (cand_i, j) to in(j); fill with
-    // nearest-by-in-distance
-    let mut credit_in = vec![0u32; n * h];
-    for ci in 0..c_count {
-        let crow = &cand_rows[ci * n..ci * n + n];
-        for j in 0..n {
-            let mut best = i64::MAX;
-            let mut ba = 0usize;
-            for a in 0..h {
-                let v = crow[hub_ids[a]] as i64 + hub_row(a)[j] as i64;
-                if v < best {
-                    best = v;
-                    ba = a;
-                }
-            }
-            credit_in[j * h + ba] += 1;
-        }
-    }
-    let mut in_h = vec![0u8; n * k];
-    let mut in_d = vec![0i32; n * k];
-    {
-        let mut idx: Vec<usize> = Vec::with_capacity(h);
-        for j in 0..n {
-            idx.clear();
-            idx.extend(0..h);
-            idx.sort_by_key(|&a| {
-                (std::cmp::Reverse(credit_in[j * h + a]), hub_row(a)[j])
-            });
-            for q in 0..k {
-                in_h[j * k + q] = idx[q] as u8;
-                in_d[j * k + q] = hub_row(idx[q])[j];
-            }
-        }
-    }
-
-    // header
-    out.write_all(MAGIC_STREAM3)?;
-    out.write_all(&(n as u32).to_le_bytes())?;
-    out.write_all(&(h as u32).to_le_bytes())?;
-    out.write_all(&(k as u32).to_le_bytes())?;
-    for &id in &hub_ids {
-        out.write_all(&(id as u32).to_le_bytes())?;
-    }
-    let mut head = Vec::new();
-    put_blob_vz(&mut head, &dhh);
-    put_blob(&mut head, &cell_of);
-    put_blob(&mut head, &in_h);
-    put_blob_vz(&mut head, &in_d);
-    out.write_all(&head)?;
-
-    // landmark-style rows for the validation checks: reuse the hub rows
-    let lm_val: Vec<usize> = hub_ids.clone();
-    let mut dlj_val = vec![0i32; h * n];
-    for a in 0..h {
-        dlj_val[a * n..a * n + n].copy_from_slice(hub_row(a));
-    }
-
-    // main pass
+    let mut enc = HubEncoder::new(n, opts, &cand, &cand_rows, out)?;
+    drop(cand_rows);
     let mut rep = ValidationReport::default();
-    let mut out_h = vec![0u8; n * k];
-    let mut out_d = vec![0i32; n * k];
-    let mut blockmax = vec![0u8; n * h];
-    let mut frame_mode = u8::MAX; // decided on the first row (try both)
-    let mut model = HubModel { h, k, dhh, out_h: Vec::new(), out_d: Vec::new(), in_h, in_d };
-    let mut credit_out = vec![0u32; h];
-    let mut idx: Vec<usize> = Vec::with_capacity(h);
+    let mut block = Vec::new();
     for i in 0..n {
         let row = src.row(i);
-        validate_row(&mut rep, i, &row, n, &lm_val, &dlj_val);
-        // out-label mining for this row
-        for c in credit_out.iter_mut() {
-            *c = 0;
+        validate_row(&mut rep, i, &row, n, &enc.hubs.hub_ids, &enc.hubs.hub_rows);
+        block.extend(row);
+        if block.len() >= 64 * n || i + 1 == n {
+            enc.rows(&block)?;
+            block.clear();
         }
-        for _ in 0..opts.samples_per_row {
-            let j = next() % n;
-            if j == i {
-                continue;
-            }
-            let mut best = i64::MAX;
-            let mut ba = 0usize;
-            for a in 0..h {
-                let v = row[hub_ids[a]] as i64 + dlj_val[a * n + j] as i64;
-                if v < best {
-                    best = v;
-                    ba = a;
-                }
-            }
-            credit_out[ba] += 1;
-        }
-        idx.clear();
-        idx.extend(0..h);
-        idx.sort_by_key(|&a| (std::cmp::Reverse(credit_out[a]), row[hub_ids[a]]));
-        for q in 0..k {
-            out_h[i * k + q] = idx[q] as u8;
-            out_d[i * k + q] = row[hub_ids[idx[q]]];
-        }
-        // residual vs the hub base (row trick)
-        model.out_h = std::mem::take(&mut out_h);
-        model.out_d = std::mem::take(&mut out_d);
-        let m = model.row_reach(i);
-        out_h = std::mem::take(&mut model.out_h);
-        out_d = std::mem::take(&mut model.out_d);
-        let mut resid = vec![0i32; n];
-        for j in 0..n {
-            let base = model.base_from_reach(&m, j);
-            resid[j] = (row[j] as i64 - base) as i32;
-            let bm = &mut blockmax[i * h + cell_of[j] as usize];
-            if row[j] >= UNREACHABLE {
-                if !(row[j] == UNREACHABLE && base >= UNREACHABLE as i64) {
-                    *bm = 255;
-                }
-                continue;
-            }
-            let mag = (resid[j] as i64).unsigned_abs().min(255) as u8;
-            if mag > *bm {
-                *bm = mag;
-            }
-        }
-        if frame_mode == u8::MAX {
-            // pick the coding that wins on this first row
-            let plain = frame_encode(&resid, &order, false).len();
-            let grouped = frame_encode(&resid, &order, true).len();
-            frame_mode = if grouped < plain { FRAME_GROUPED } else { FRAME_PLAIN };
-            out.write_all(&[frame_mode])?;
-        }
-        let fc = frame_encode(&resid, &order, frame_mode == FRAME_GROUPED);
-        out.write_all(&(fc.len() as u32).to_le_bytes())?;
-        out.write_all(&fc)?;
     }
-    // footer
-    let mut foot = Vec::new();
-    put_blob(&mut foot, &out_h);
-    put_blob_vz(&mut foot, &out_d);
-    put_blob(&mut foot, &blockmax);
-    out.write_all(&foot)?;
+    enc.finish()?;
     Ok(rep)
 }
 
@@ -1731,6 +1754,10 @@ impl MtzReader {
 
     pub fn n(&self) -> usize {
         self.n
+    }
+    /// The blob it was opened from.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
     /// The global anchor points: landmarks (MTZT) or hubs (MTZU).
     pub fn landmarks(&self) -> &[usize] {
@@ -2555,5 +2582,44 @@ mod tests {
         let rep = validate(&d, n);
         assert!(rep.asymmetric >= 1, "asymmetry not caught");
         assert!(!rep.metric_ok());
+    }
+
+    #[test]
+    fn blocks_of_any_size_come_back_exactly() {
+        // Two islands of points on a line, one-way slower, no way across.
+        let n = 300;
+        let d: Vec<i32> = (0..n * n)
+            .map(|k| {
+                let (i, j) = ((k / n) as i32, (k % n) as i32);
+                if (i < 40) != (j < 40) {
+                    UNREACHABLE
+                } else if j >= i {
+                    (j - i) * 7
+                } else {
+                    (i - j) * 9 + (i * j) % 3
+                }
+            })
+            .collect();
+        let opts = HubOpts { hubs: 20, k: 4, ..Default::default() };
+        let cand = hub_candidates(n, &opts);
+        let rows: Vec<i32> = cand.iter().flat_map(|&i| d[i * n..i * n + n].to_vec()).collect();
+        let pack = |block: usize| {
+            let mut enc = HubEncoder::new(n, &opts, &cand, &rows, Vec::new()).unwrap();
+            d.chunks(block * n).for_each(|b| enc.rows(b).unwrap());
+            enc.finish().unwrap()
+        };
+        let blob = pack(1);
+        assert_eq!(blob, pack(77));
+        assert_eq!(decompress(&blob).unwrap(), (d.clone(), n));
+        let mut r = MtzReader::open(blob, 8).unwrap();
+        for i in [0, 39, 40, 299] {
+            assert_eq!(r.row(i).unwrap(), d[i * n..i * n + n]);
+            assert_eq!(r.cell(i, 41).unwrap(), d[i * n + 41]);
+        }
+        for n in [1, 2] {
+            let mut enc = HubEncoder::new(n, &opts, &[0], &vec![0; n], Vec::new()).unwrap();
+            enc.rows(&vec![0; n * n]).unwrap();
+            assert_eq!(decompress(&enc.finish().unwrap()).unwrap().0, vec![0; n * n]);
+        }
     }
 }

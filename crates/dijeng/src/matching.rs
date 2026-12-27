@@ -81,12 +81,21 @@ impl RoutingService {
             if candidates[s].is_empty() || candidates[t].is_empty() {
                 return Vec::new();
             }
-            self.metres_nearby(&candidates[s], &candidates[t]).unwrap_or_default()
+            let pair = [candidates[s].clone(), candidates[t].clone()];
+            self.metres_along(&pair).pop().unwrap_or_default()
         };
+        const STRETCH: usize = 32;
+        // Candidates along a stretch of the trace share nearly all of the
+        // hierarchy above them, so one table for all is hardly more work than
+        // one for a single step.
+        let starts: Vec<usize> = (0..n - 1).step_by(STRETCH).collect();
+        let part = |&a: &usize| self.metres_along(&candidates[a..(a + STRETCH + 1).min(n)]);
         #[cfg(feature = "native")]
-        let next: Vec<Vec<f32>> = (1..n).into_par_iter().map(|t| roads(t - 1, t)).collect();
+        let parts: Vec<_> =
+            if starts.len() > 1 { starts.par_iter().map(part).collect() } else { starts.iter().map(part).collect() };
         #[cfg(not(feature = "native"))]
-        let next: Vec<Vec<f32>> = (1..n).map(|t| roads(t - 1, t)).collect();
+        let parts: Vec<_> = starts.iter().map(part).collect();
+        let next: Vec<Vec<f32>> = parts.into_iter().flatten().collect();
 
         let blank = |t: usize| {
             let k = candidates[t].len();

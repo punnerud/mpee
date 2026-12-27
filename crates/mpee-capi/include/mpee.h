@@ -70,6 +70,21 @@ typedef void (*mpee_rows_t)(void *data, size_t first, size_t last, const float *
 int mpee_matrix_stream(const mpee_t *m, const double *from, size_t n_from, const double *to, size_t n_to,
                        size_t max_bytes, mpee_rows_t on_rows, void *data, char **error);
 
+/* All `n` places against each other, compressed without loss as it is computed:
+ * whole seconds, or metres if `metres` is not 0. The body is an .mtz file, as
+ * `brooom --matrix-mtz` reads. 0, or -1 on error. */
+int mpee_matrix_pack(const mpee_t *m, const double *places, size_t n, int metres,
+                     char **body, size_t *length, char **error);
+
+/* Read such a file (it is copied) row by row; it stays compressed in memory.
+ * MPEE_UNREACHABLE where there is no way. */
+#define MPEE_UNREACHABLE 1000000000
+typedef struct mpee_packed mpee_packed_t;
+mpee_packed_t *mpee_packed_open(const void *data, size_t length, char **error);
+void mpee_packed_close(mpee_packed_t *p);
+size_t mpee_packed_size(const mpee_packed_t *p);
+int mpee_packed_row(const mpee_packed_t *p, size_t row, int32_t *out, char **error);
+
 /* Time and length of the way through `n` places. 0, or -1 on error. */
 int mpee_route(const mpee_t *m, const double *places, size_t n, double *seconds, double *metres, char **error);
 

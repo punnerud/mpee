@@ -1271,6 +1271,7 @@ name = "matcodec"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "rayon",
  "serde_json",
 ]
 
@@ -1348,6 +1349,7 @@ version = "0.1.0"
 dependencies = [
  "dijeng",
  "libc",
+ "matcodec",
  "mpee-osrm",
  "serde_json",
 ]
@@ -1375,6 +1377,7 @@ dependencies = [
  "dijeng",
  "flatbuffers",
  "flate2",
+ "matcodec",
  "rayon",
  "serde_json",
 ]
@@ -1386,6 +1389,7 @@ dependencies = [
  "anyhow",
  "brooom",
  "dijeng",
+ "matcodec",
  "mpee-osrm",
  "pyo3",
  "rand",

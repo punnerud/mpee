@@ -15,6 +15,11 @@ def main(path):
     table = engine.Table(osrm.TableParameters(coordinates=[A, B, C]))
     assert len(table["durations"]) == 3 and table["durations"][0][1] > 0
     assert engine.Nearest(osrm.NearestParameters(coordinates=[C]))["waypoints"][0]["name"]
+    table = engine.Table(osrm.TableParameters(coordinates=[A, B, C]))["durations"]
+    packed = engine.Matrix([A, B, C])
+    assert len(packed) == 3 and all(
+        abs(packed[i, j] - table[i][j]) < 0.6 and packed[i][j] == packed[i, j] for i in range(3) for j in range(3))
+    assert osrm.CompressedMatrix(packed._matrix.data)[0].tolist() == packed[0].tolist()
     line = engine.Route(osrm.RouteParameters(coordinates=[A, C], geometries="geojson", overview="full"))
     trace = line["routes"][0]["geometry"]["coordinates"][::5]
     assert engine.Match(osrm.MatchParameters(coordinates=trace))["matchings"]

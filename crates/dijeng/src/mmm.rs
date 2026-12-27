@@ -195,8 +195,9 @@ impl Plan {
             .zip(durs.chunks_mut(LANES))
             .map(|(which, d)| (which, d, dists.next().unwrap_or_default()))
             .collect();
+        // Small ones are done before other threads have woken up.
         #[cfg(feature = "native")]
-        if jobs.len() > 1 {
+        if jobs.len() > 1 && jobs.len() * self.dst.nodes.len() > 20_000 {
             jobs.into_par_iter()
                 .for_each_init(Worker::default, |w, (which, d, m)| rows(self, which, w, d, m));
             return;

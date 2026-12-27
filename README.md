@@ -503,8 +503,9 @@ engine.Table(osrm.TableParameters(coordinates=[(-0.1278, 51.5074), (-0.0877, 51.
 
 The same server also plans routes for vehicles (`POST /optimize/v1/driving`, a
 VROOM problem), draws isochrones, geocodes, and learns travel times from the
-vehicles' own positions. Tables, routes, matching and planning share one
-streaming N×N engine. **[Guide, measurements against OSRM 6.0 and
+vehicles' own positions. Tables, matching and planning share one streaming N×N
+engine, which can also hand a table over compressed (`osrm-matrix`, or `Matrix`
+in Python): it never exists unpacked. **[Guide, measurements against OSRM 6.0 and
 differences →](docs/osrm.md)**
 
 ## Install (Python / CLI)

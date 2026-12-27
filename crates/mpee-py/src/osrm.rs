@@ -48,6 +48,48 @@ impl OsrmEngine {
     }
 }
 
+/// An `.mtz` file in memory: any row, without unpacking the rest.
+#[pyclass]
+struct PackedMatrix(std::sync::Mutex<matcodec::MtzReader>);
+
+#[pymethods]
+impl PackedMatrix {
+    #[new]
+    fn new(data: Vec<u8>) -> PyResult<Self> {
+        let open = std::panic::catch_unwind(|| matcodec::MtzReader::open(data, 64));
+        let reader = open.map_err(|_| PyRuntimeError::new_err("not a valid .mtz file"))?;
+        Ok(PackedMatrix(std::sync::Mutex::new(reader.map_err(|e| PyRuntimeError::new_err(e.to_string()))?)))
+    }
+
+    #[getter]
+    fn n(&self) -> usize {
+        self.0.lock().unwrap().n()
+    }
+
+    #[getter]
+    fn data<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new_bound(py, self.0.lock().unwrap().bytes())
+    }
+
+    /// Row `i` as native 32-bit integers.
+    fn row<'py>(&self, py: Python<'py>, i: usize) -> PyResult<Bound<'py, PyBytes>> {
+        let mut m = self.0.lock().unwrap();
+        if i >= m.n() {
+            return Err(pyo3::exceptions::PyIndexError::new_err("row out of range"));
+        }
+        let row = m.row(i).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new_bound(py, &row.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>()))
+    }
+
+    fn cell(&self, i: usize, j: usize) -> PyResult<i32> {
+        let mut m = self.0.lock().unwrap();
+        if i >= m.n() || j >= m.n() {
+            return Err(pyo3::exceptions::PyIndexError::new_err("cell out of range"));
+        }
+        m.cell(i, j).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
 #[pyfunction]
 fn osrm_dataset(name: &str) -> PyResult<String> {
     tools::current_dataset(name).map_err(|_| {
@@ -62,6 +104,7 @@ fn osrm_tool(py: Python<'_>, name: &str, args: Vec<String>) -> i32 {
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<OsrmEngine>()?;
+    m.add_class::<PackedMatrix>()?;
     m.add_function(wrap_pyfunction!(osrm_dataset, m)?)?;
     m.add_function(wrap_pyfunction!(osrm_tool, m)?)
 }

@@ -12,5 +12,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 dijeng = { path = "../dijeng" }
 mpee-osrm = { path = "../mpee-osrm" }
+matcodec = { path = "../matcodec" }
 serde_json = "1"
 libc = "0.2"

@@ -94,6 +94,8 @@ def check(base):
 
     status, headers, answer = ask(f"/route/v1/driving/{A};{B}.flatbuffers")
     assert status == 200 and headers["Content-Type"].startswith("application/x-flatbuffers") and len(answer) > 100
+    status, _, answer = ask(f"/matrix/v1/driving/{A};{B};{C}?annotations=distance")
+    assert status == 200 and answer[:4] == b"MTZU"
     status, headers, _ = ask("/tile/v1/car/tile(8528,5975,14).mvt")
     assert status == 200 and headers["Content-Type"] == "application/x-protobuf"
     path = f"/route/v1/driving/{A};{C}?steps=true"

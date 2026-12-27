@@ -19,6 +19,7 @@ Maps are made as with OSRM: ``python -m mpee.osrm extract map.osm.pbf``, then
 
 import json as _json
 import sys as _sys
+from array import array as _array
 from urllib.parse import quote as _quote
 
 from . import _mpee
@@ -496,6 +497,15 @@ class OSRM:
         text = problem if isinstance(problem, str) else _json.dumps(problem)
         return self._result(*self._engine.optimize(text, time_limit))
 
+    def Matrix(self, coordinates, metric="duration"):
+        """All places against all, as a :class:`CompressedMatrix`: whole seconds,
+        or metres with ``metric="distance"``. It never exists uncompressed."""
+        if metric not in ("duration", "distance"):
+            raise ValueError("metric: duration or distance")
+        at = ";".join("%.6f,%.6f" % (c.lon, c.lat) for c in map(Coordinate, coordinates))
+        status, body = self._engine.query("/matrix/v1/driving/%s?annotations=%s" % (at, metric))
+        return CompressedMatrix(body) if status == 200 else self._result(status, body)
+
     def Isochrone(self, coordinate, contours=(300, 600, 900), metric="duration"):
         """GeoJSON of what can be reached within some seconds, or metres with
         ``metric="distance"``."""
@@ -522,7 +532,49 @@ class OSRM:
         return result
 
 
-TOOLS = ("extract", "partition", "customize", "contract", "datastore", "routed")
+class CompressedMatrix:
+    """A square table that stays compressed, without loss, in memory and in its
+    ``.mtz`` file; rows are unpacked as they are read. ``matrix[i]`` is a row
+    (``array`` of 32-bit integers, also for ``numpy.frombuffer``), ``matrix[i, j]``
+    one cell. ``UNREACHABLE`` where there is no way."""
+
+    UNREACHABLE = 1000000000
+
+    def __init__(self, data):
+        self._matrix = _mpee.PackedMatrix(data)
+
+    @classmethod
+    def open(cls, path):
+        with open(path, "rb") as f:
+            return cls(f.read())
+
+    def save(self, path):
+        """Write the file, as for ``brooom --matrix-mtz``."""
+        with open(path, "wb") as f:
+            f.write(self._matrix.data)
+
+    @property
+    def nbytes(self):
+        """Its size compressed."""
+        return len(self._matrix.data)
+
+    def __len__(self):
+        return self._matrix.n
+
+    def __getitem__(self, at):
+        n = len(self)
+        if isinstance(at, tuple):
+            i, j = (k + n if k < 0 else k for k in at)
+            if not (0 <= i < n and 0 <= j < n):
+                raise IndexError("cell out of range")
+            return self._matrix.cell(i, j)
+        i = at + n if at < 0 else at
+        if not 0 <= i < n:
+            raise IndexError("row out of range")
+        return _array("i", self._matrix.row(i))
+
+
+TOOLS = ("extract", "partition", "customize", "contract", "datastore", "routed", "matrix")
 
 
 def tool(name, args):
