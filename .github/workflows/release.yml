@@ -54,7 +54,8 @@ jobs:
         shell: bash
         run: |
           pip install --no-index --find-links dist mpee
-          mpee download europe/monaco
+          # The map server is out of reach from here now and then.
+          mpee download europe/monaco || { mkdir -p data; curl -fsSL --retry 5 --retry-all-errors -o data/monaco-latest.osm.pbf https://raw.githubusercontent.com/Project-OSRM/osrm-backend/v6.0.0/test/data/monaco.osm.pbf; }
           mpee build --quiet data/monaco-latest.osm.pbf
           mpee route 43.7311,7.4197 43.7402,7.4270 --cache data/monaco-latest.osm.pbf
       - uses: actions/upload-artifact@v4
@@ -86,7 +87,8 @@ jobs:
         shell: bash
         run: |
           pip install --no-index --find-links dist mpee
-          mpee download europe/monaco
+          # The map server is out of reach from here now and then.
+          mpee download europe/monaco || { mkdir -p data; curl -fsSL --retry 5 --retry-all-errors -o data/monaco-latest.osm.pbf https://raw.githubusercontent.com/Project-OSRM/osrm-backend/v6.0.0/test/data/monaco.osm.pbf; }
           mpee build --quiet data/monaco-latest.osm.pbf
           mpee route 43.7311,7.4197 43.7402,7.4270 --cache data/monaco-latest.osm.pbf
       - uses: actions/upload-artifact@v4
@@ -116,7 +118,8 @@ jobs:
         shell: bash
         run: |
           pip install --no-index --find-links dist mpee
-          mpee download europe/monaco
+          # The map server is out of reach from here now and then.
+          mpee download europe/monaco || { mkdir -p data; curl -fsSL --retry 5 --retry-all-errors -o data/monaco-latest.osm.pbf https://raw.githubusercontent.com/Project-OSRM/osrm-backend/v6.0.0/test/data/monaco.osm.pbf; }
           mpee build --quiet data/monaco-latest.osm.pbf
           mpee route 43.7311,7.4197 43.7402,7.4270 --cache data/monaco-latest.osm.pbf
       - uses: actions/upload-artifact@v4
