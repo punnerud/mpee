@@ -32,8 +32,12 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        target: [x86_64, aarch64]
+        include:
+          - { target: x86_64, manylinux: auto }
+          # The 2014 cross-compiler is too old to assemble `ring`.
+          - { target: aarch64, manylinux: "2_28" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,8 +47,16 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          manylinux: auto
+          manylinux: ${{ matrix.manylinux }}
           args: --release --out dist --manifest-path ${{ env.MANIFEST }}
+      - name: Smoke-test the wheel
+        if: matrix.target == 'x86_64'
+        shell: bash
+        run: |
+          pip install --no-index --find-links dist mpee
+          mpee download europe/monaco
+          mpee build --quiet data/monaco-latest.osm.pbf
+          mpee route 43.7311,7.4197 43.7402,7.4270 --cache data/monaco-latest.osm.pbf
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-linux-${{ matrix.target }}
@@ -53,6 +65,7 @@ jobs:
   macos:
     runs-on: macos-latest
     strategy:
+      fail-fast: false
       matrix:
         target: [x86_64, aarch64]
     steps:
@@ -65,6 +78,14 @@ jobs:
         with:
           target: ${{ matrix.target }}
           args: --release --out dist --manifest-path ${{ env.MANIFEST }}
+      - name: Smoke-test the wheel
+        if: matrix.target == 'aarch64'
+        shell: bash
+        run: |
+          pip install --no-index --find-links dist mpee
+          mpee download europe/monaco
+          mpee build --quiet data/monaco-latest.osm.pbf
+          mpee route 43.7311,7.4197 43.7402,7.4270 --cache data/monaco-latest.osm.pbf
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-${{ matrix.target }}
@@ -73,6 +94,7 @@ jobs:
   windows:
     runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
         target: [x64]
     steps:
@@ -86,6 +108,14 @@ jobs:
         with:
           target: ${{ matrix.target }}
           args: --release --out dist --manifest-path ${{ env.MANIFEST }}
+      - name: Smoke-test the wheel
+        if: matrix.target == 'x64'
+        shell: bash
+        run: |
+          pip install --no-index --find-links dist mpee
+          mpee download europe/monaco
+          mpee build --quiet data/monaco-latest.osm.pbf
+          mpee route 43.7311,7.4197 43.7402,7.4270 --cache data/monaco-latest.osm.pbf
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-windows-${{ matrix.target }}
