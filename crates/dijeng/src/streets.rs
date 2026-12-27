@@ -8,14 +8,15 @@
 
 use crate::buffer::Buffer;
 use crate::graph::CsrGraph;
+use crate::search::NONE;
 #[cfg(feature = "native")]
 use memmap2::Mmap;
 use std::collections::HashMap;
 #[cfg(feature = "native")]
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"MPEESTR1";
-const PARTS: usize = 22;
+const MAGIC: &[u8; 8] = b"MPEESTR2";
+const PARTS: usize = 24;
 
 impl<T> Default for Buffer<T> {
     fn default() -> Self {
@@ -116,6 +117,10 @@ pub struct Streets {
     pub data_version: String,
     /// Name of the profile the map was built for.
     pub profile: String,
+    /// Segments off the main network (sorted), and which of the small networks
+    /// each belongs to.
+    small: Buffer<u32>,
+    small_net: Buffer<u32>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -163,13 +168,15 @@ pub struct SnapRules {
     pub approach: Approach,
     /// Also ferries and the like, where trips don't normally start.
     pub any: bool,
+    /// Also roads without a connection to the main network.
+    pub cut_off: bool,
     /// Way flags to stay off.
     pub exclude: u16,
 }
 
 impl Default for SnapRules {
     fn default() -> Self {
-        SnapRules { radius: f64::INFINITY, bearing: None, approach: Approach::Unrestricted, any: false, exclude: 0 }
+        SnapRules { radius: f64::INFINITY, bearing: None, approach: Approach::Unrestricted, any: false, cut_off: false, exclude: 0 }
     }
 }
 
@@ -178,8 +185,26 @@ const AT_NODE_M: f64 = 0.25;
 
 pub const EARTH_M: f64 = 6_371_000.0;
 
+/// Metres per degree of latitude and longitude around a latitude, on the
+/// WGS 84 ellipsoid (as OSRM has it, from Mapbox's cheap-ruler).
+pub fn metres_per_degree(lat: f64) -> (f64, f64) {
+    const EQUATOR_M: f64 = 6_378_137.0;
+    const FLATTENING: f64 = 1.0 / 298.257223563;
+    const E2: f64 = FLATTENING * (2.0 - FLATTENING);
+    let cos = lat.to_radians().cos();
+    let w2 = 1.0 / (1.0 - E2 * (1.0 - cos * cos));
+    let m = EQUATOR_M.to_radians() * w2.sqrt();
+    (m * w2 * (1.0 - E2), m * cos)
+}
+
 /// Metres between two positions in 1e-6 degrees.
 pub fn metres(a: (i32, i32), b: (i32, i32)) -> f64 {
+    let (dy, dx) = ((b.0 - a.0) as f64 / 1e6, (b.1 as f64 - a.1 as f64) / 1e6);
+    // Flat enough for exact answers, as every stretch of road is.
+    if dy.abs() < 1.0 && dx.abs() < 1.0 {
+        let (my, mx) = metres_per_degree((a.0 as f64 + b.0 as f64) / 2e6);
+        return (dy * my).hypot(dx * mx);
+    }
     let rad = |v: i32| (v as f64 / 1e6).to_radians();
     let (la, lb) = (rad(a.0), rad(b.0));
     let (dla, dlo) = (lb - la, rad(b.1) - rad(a.1));
@@ -265,8 +290,7 @@ impl Streets {
             return best;
         }
         // Work in metres on a plane through the point.
-        let my = EARTH_M.to_radians();
-        let mx = my * lat.to_radians().cos().max(0.01);
+        let (my, mx) = metres_per_degree(lat.clamp(-89.0, 89.0));
         let (row, col) = (((lat - g.lat0) / g.cell).floor(), ((lon - g.lon0) / g.cell).floor());
         let (r0, c0) = (row.clamp(0.0, g.rows as f64 - 1.0) as i64, col.clamp(0.0, g.cols as f64 - 1.0) as i64);
         // Distance to the nearest unvisited cell, once rings 0..=ring are done.
@@ -318,13 +342,20 @@ impl Streets {
 
     /// Closest position on segment `s`, if within `limit` metres and allowed.
     fn project(&self, s: u32, lat: f64, lon: f64, mx: f64, my: f64, limit: f64, rules: &SnapRules) -> Option<Snap> {
+        if !rules.cut_off && self.seg_flags[s as usize] & seg::MAIN == 0 {
+            return None;
+        }
         let (a, b) = self.ends[s as usize];
         let (pa, pb) = (self.pos[a as usize], self.pos[b as usize]);
         let (ax, ay) = ((pa.1 as f64 / 1e6 - lon) * mx, (pa.0 as f64 / 1e6 - lat) * my);
         let (bx, by) = ((pb.1 as f64 / 1e6 - lon) * mx, (pb.0 as f64 / 1e6 - lat) * my);
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = dx * dx + dy * dy;
-        let mut ratio = if len2 > 0.0 { (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        // The nearest place as on a sphere, how far as on the ellipsoid; that
+        // is a few centimetres off and the way OSRM has it.
+        let x2 = (my / mx * lat.to_radians().cos()).powi(2);
+        let across = dx * dx * x2 + dy * dy;
+        let mut ratio = if across > 0.0 { (-(ax * dx * x2 + ay * dy) / across).clamp(0.0, 1.0) } else { 0.0 };
         // Within a hand's breadth of a junction is at the junction.
         let near = AT_NODE_M / len2.sqrt().max(AT_NODE_M);
         if ratio.min(1.0 - ratio) <= near {
@@ -367,7 +398,12 @@ impl Streets {
         Some(Snap { node, seg: s, ratio, lat: mix(pa.0, pb.0), lon: mix(pa.1, pb.1), off, to_b, to_a })
     }
 
-    /// Segments (main network only) in a bounding box, in 1e-6 degrees.
+    /// The small network a segment belongs to; none if it is the main one.
+    pub fn small_network(&self, seg: u32) -> Option<u32> {
+        self.small.binary_search(&seg).ok().map(|i| self.small_net[i])
+    }
+
+    /// Segments in a bounding box, in 1e-6 degrees.
     pub fn in_box(&self, south: i32, west: i32, north: i32, east: i32) -> Vec<u32> {
         let g = self.grid;
         let cell = |v: i32, lo: f64, n: u32| (((v as f64 / 1e6 - lo) / g.cell).floor()).clamp(0.0, n as f64 - 1.0) as usize;
@@ -423,7 +459,8 @@ impl Parsed {
             pos[new] = self.pos[b];
             osm_id[new] = self.osm_id[b];
         }
-        let (up, down) = core_reach(net);
+        let nets = networks(net);
+        let (up, down) = core_reach(net, &nets);
         let mut sink: Vec<u32> = (0..n as u32).collect();
         for v in 0..n {
             for (to, _, d) in net.out(v as u32) {
@@ -446,6 +483,7 @@ impl Parsed {
         };
         let m = self.ends.len();
         let mut flags = vec![0u8; m];
+        let (mut small, mut small_net) = (Vec::new(), Vec::new());
         let mut ends = Vec::with_capacity(m);
         let mut adj_head = vec![0u32; n + 1];
         for (s, &(a, b)) in self.ends.iter().enumerate() {
@@ -485,6 +523,11 @@ impl Parsed {
             let reach = (ab.is_finite() && reached(x, y)) || (ba.is_finite() && reached(y, x));
             if leave && reach {
                 flags[s] |= seg::MAIN;
+            } else if ab.is_finite() || ba.is_finite() {
+                small.push(s as u32);
+                // Between two of them, a network of its own.
+                let (p, q) = (nets[x as usize], nets[y as usize]);
+                small_net.push(if p == q { p } else { (net.graph.n + s) as u32 });
             }
             for (v, bit) in [(x, seg::NODE_A), (y, seg::NODE_B)] {
                 if up[v as usize] && arrives[v as usize] {
@@ -506,7 +549,7 @@ impl Parsed {
                 cur[v as usize] += 1;
             }
         }
-        let (grid, cell_head, cell_segs) = index(&ends, &pos, |s| flags[s] & seg::MAIN != 0);
+        let (grid, cell_head, cell_segs) = index(&ends, &pos, |s| self.secs[s].0.is_finite() || self.secs[s].1.is_finite());
 
         let mut ids: HashMap<Box<str>, u32> = HashMap::from([("".into(), 0)]);
         let (mut text_off, mut text) = (vec![0u32, 0], Vec::new());
@@ -549,6 +592,8 @@ impl Parsed {
             left_hand: self.left_hand,
             data_version: self.data_version,
             profile: String::new(),
+            small: small.into(),
+            small_net: small_net.into(),
         }
     }
 }
@@ -661,14 +706,82 @@ impl Net {
     }
 }
 
-/// Per node: can it reach, and be reached from, the largest strongly
-/// connected part of the network?
-fn core_reach(net: &Net) -> (Vec<bool>, Vec<bool>) {
+/// Strongly connected component of every node (Tarjan's algorithm, without
+/// recursion): inside one, every place can be reached from every other.
+fn networks(net: &Net) -> Vec<u32> {
+    let g = &net.graph;
+    let mut comp = vec![NONE; g.n];
+    let (mut order, mut low) = (vec![NONE; g.n], vec![0u32; g.n]);
+    let (mut time, mut found) = (0, 0);
+    let mut open: Vec<u32> = Vec::new();
+    let mut stack: Vec<(u32, u32)> = Vec::new();
+    for root in 0..g.n as u32 {
+        if order[root as usize] != NONE {
+            continue;
+        }
+        stack.push((root, g.head[root as usize]));
+        while let Some(&mut (v, ref mut k)) = stack.last_mut() {
+            let i = v as usize;
+            if order[i] == NONE {
+                (order[i], low[i]) = (time, time);
+                time += 1;
+                open.push(v);
+            }
+            if *k < g.head[i + 1] {
+                let w = g.edge_to[*k as usize];
+                *k += 1;
+                if order[w as usize] == NONE {
+                    stack.push((w, g.head[w as usize]));
+                } else if comp[w as usize] == NONE {
+                    low[i] = low[i].min(order[w as usize]);
+                }
+                continue;
+            }
+            stack.pop();
+            if let Some(&(up, _)) = stack.last() {
+                low[up as usize] = low[up as usize].min(low[i]);
+            }
+            if low[i] == order[i] {
+                while let Some(w) = open.pop() {
+                    comp[w as usize] = found;
+                    if w == v {
+                        break;
+                    }
+                }
+                found += 1;
+            }
+        }
+    }
+    comp
+}
+
+/// Per node: can it reach, and be reached from, a network worth driving in?
+/// Those are the ones with 1000 stretches of road between junctions, one per
+/// direction — OSRM's measure — or the largest if there are none: there may be
+/// several, on islands, but a fenced-off yard isn't one.
+fn core_reach(net: &Net, nets: &[u32]) -> (Vec<bool>, Vec<bool>) {
+    const STRETCHES: u32 = 1000;
     let (g, rev) = (&net.graph, &net.reverse);
-    let sweep = |g: &CsrGraph, from: u32| {
-        let mut seen = vec![false; g.n];
-        seen[from as usize] = true;
-        let mut stack = vec![from];
+    let mut size = vec![0u32; nets.iter().max().map_or(0, |&m| m as usize + 1)];
+    let mut around: Vec<u32> = Vec::new();
+    for v in 0..g.n {
+        around.clear();
+        let out = net.out(v as u32).filter(|e| e.2 != 0.0).map(|e| e.0);
+        around.extend(out);
+        let leaving = around.len() as u32;
+        around.extend_from_slice(&rev.edge_to[rev.head[v] as usize..rev.head[v + 1] as usize]);
+        around.sort_unstable();
+        around.dedup();
+        // Two neighbours: just a bend in the road.
+        if around.len() != 2 {
+            size[nets[v] as usize] += leaving;
+        }
+    }
+    let largest = size.iter().copied().max().unwrap_or(0);
+    let main = |v: usize| size[nets[v] as usize] >= STRETCHES.min(largest);
+    let sweep = |g: &CsrGraph| {
+        let mut seen: Vec<bool> = (0..g.n).map(main).collect();
+        let mut stack: Vec<u32> = (0..g.n as u32).filter(|&v| seen[v as usize]).collect();
         while let Some(v) = stack.pop() {
             for k in g.head[v as usize] as usize..g.head[v as usize + 1] as usize {
                 let w = g.edge_to[k];
@@ -679,32 +792,7 @@ fn core_reach(net: &Net) -> (Vec<bool>, Vec<bool>) {
         }
         seen
     };
-    // Try nodes spread over the map until one lies in a component that holds
-    // the majority, or keep the best.
-    let mut best: (usize, Vec<bool>, Vec<bool>) = (0, vec![false; g.n], vec![false; g.n]);
-    let mut done = vec![false; g.n];
-    let tries = 64.min(g.n);
-    for i in 0..tries {
-        let v = i * g.n / tries;
-        if done[v] {
-            continue;
-        }
-        let (down, up) = (sweep(g, v as u32), sweep(rev, v as u32));
-        let mut size = 0;
-        for w in 0..g.n {
-            if down[w] && up[w] {
-                size += 1;
-                done[w] = true;
-            }
-        }
-        if size > best.0 {
-            best = (size, up, down);
-        }
-        if size * 2 > g.n {
-            break;
-        }
-    }
-    (best.1, best.2)
+    (sweep(rev), sweep(g))
 }
 
 fn index(ends: &[(u32, u32)], pos: &[(i32, i32)], keep: impl Fn(usize) -> bool) -> (Grid, Vec<u32>, Vec<u32>) {
@@ -800,6 +888,8 @@ impl Streets {
             raw(&self.sink),
             self.data_version.as_bytes(),
             self.profile.as_bytes(),
+            raw(&self.small),
+            raw(&self.small_net),
         ];
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
         w.write_all(MAGIC)?;
@@ -872,6 +962,8 @@ impl Streets {
             left_hand: meta[5] != 0.0,
             data_version: string(parts[20]),
             profile: string(parts[21]),
+            small: part(s, parts[22]),
+            small_net: part(s, parts[23]),
         };
         if out.base.len() != nodes {
             return Err(invalid("belongs to a different map build"));

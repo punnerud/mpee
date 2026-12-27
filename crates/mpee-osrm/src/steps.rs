@@ -446,12 +446,14 @@ pub fn steps(
         now.last = i + 1;
         let (Some(next), Some(node)) = (pieces.get(i + 1), p.node) else { continue };
         let (a, b) = (p.seg, next.seg);
-        let mut roads = c.roads(node);
         let ring = (c.is(a, CIRCLE), c.is(b, CIRCLE));
         let same_road = svc.streets.way[a as usize] == svc.streets.way[b as usize];
-        if roads.len() < 3 && a != b && ring.0 == ring.1 && (same_road || !c.renamed(a, b) && c.travel_mode(a) == c.travel_mode(b)) {
+        // Most nodes are just bends.
+        let bend = svc.streets.at(node).nth(2).is_none();
+        if bend && a != b && ring.0 == ring.1 && (same_road || !c.renamed(a, b) && c.travel_mode(a) == c.travel_mode(b)) {
             continue;
         }
+        let mut roads = c.roads(node);
         let Some(back) = roads.iter().position(|r| r.seg == a) else { continue };
         let before = (roads[back].bearing + 180.0) % 360.0;
         if let Some(r) = roads.iter_mut().find(|r| r.seg == b) {
@@ -481,7 +483,6 @@ pub fn steps(
             }
             _ => c.decide(a, b, before, &roads),
         };
-        let painted = c.lanes(p, way);
         let x = Intersection {
             at: line[i + 1],
             bearings: roads.iter().map(|r| degrees(r.bearing)).collect(),
@@ -489,7 +490,7 @@ pub fn steps(
             coming: Some(back),
             going,
             classes: classes(svc, b),
-            lanes: if roads.len() > 2 { painted } else { Vec::new() },
+            lanes: if roads.len() > 2 { c.lanes(p, way) } else { Vec::new() },
         };
         let Some((kind, way)) = said else {
             if roads.len() > 2 {

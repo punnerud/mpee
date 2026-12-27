@@ -6,6 +6,7 @@
 //! hierarchy serves both, so `osrm-partition` has nothing to do and
 //! `osrm-customize` does what `osrm-contract` does.
 
+use crate::live::Live;
 use crate::{Engine, Limits, http};
 use dijeng::build;
 use dijeng::osm_profile::ProfileSpec;
@@ -286,6 +287,11 @@ fn dataset(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("mpee-osrm-dataset-{safe}"))
 }
 
+/// The map `osrm-datastore` last loaded under a name.
+pub fn current_dataset(name: &str) -> Result<String, String> {
+    std::fs::read_to_string(dataset(name)).map_err(|_| "no dataset loaded: run osrm-datastore first".into())
+}
+
 fn datastore(args: Vec<String>) -> Outcome {
     let opts: [Opt; 7] = [
         ("dataset-name", ' ', true, "Name to load it under"),
@@ -319,7 +325,7 @@ fn datastore(args: Vec<String>) -> Outcome {
 }
 
 fn routed(args: Vec<String>) -> Outcome {
-    let opts: [Opt; 20] = [
+    let opts: [Opt; 21] = [
         ("trial", ' ', false, "Quit after initialization"),
         ("ip", 'i', true, "IP address [0.0.0.0]"),
         ("port", 'p', true, "TCP/IP port [5000]"),
@@ -340,6 +346,7 @@ fn routed(args: Vec<String>) -> Outcome {
         ("max-matching-radius", ' ', true, "Max. radius size supported in map matching query [-1: unlimited]"),
         ("default-radius", ' ', true, "Default radius size for queries [-1: unlimited]"),
         ("base", 'b', true, "Base path to .osrm file"),
+        ("live", ' ', true, "Learn travel times from /live/v1/report, and use them after this many seconds"),
     ];
     let Some(mut a) = Args::parse("osrm-routed", "<base.osrm> [options]", &opts, args)? else { return Ok(()) };
     if let Some(b) = a.last("base").map(str::to_owned) {
@@ -365,10 +372,10 @@ fn routed(args: Vec<String>) -> Outcome {
     let note = (a.has("shared-memory") || a.last("dataset-name").is_some())
         .then(|| dataset(a.last("dataset-name").unwrap_or("")));
     let map = match &note {
-        Some(note) => std::fs::read_to_string(note).map_err(|_| "no dataset loaded: run osrm-datastore first")?,
+        Some(_) => current_dataset(a.last("dataset-name").unwrap_or(""))?,
         None => a.map()?,
     };
-    let engine = Engine::open(&map, limits.clone()).map_err(|e| {
+    let mut engine = Engine::open(&map, limits.clone()).map_err(|e| {
         let hint = if Path::new(&format!("{map}.ch")).is_file() { "" } else { " (run osrm-contract first)" };
         format!("{e}{hint}")
     })?;
@@ -376,16 +383,41 @@ fn routed(args: Vec<String>) -> Outcome {
         println!("[info] trial run, quitting after successful initialization");
         return Ok(());
     }
+    let live: u64 = a.number("live", 0)?;
+    if live > 0 && note.is_some() {
+        return Err("--live and --shared-memory don't go together".into());
+    }
+    if live > 0 {
+        engine.live = Some(Arc::new(Live::new(&map)));
+    }
     let address = (a.last("ip").unwrap_or("0.0.0.0"), a.number("port", 5000u16)?);
     let listener = std::net::TcpListener::bind(address).map_err(|e| format!("{}:{}: {e}", address.0, address.1))?;
     println!("[info] Threads: {n}\n[info] IP address: {}\n[info] IP port: {}", address.0, address.1);
     let shared: http::Shared = Arc::new(RwLock::new(Arc::new(engine)));
+    if live > 0 {
+        let shared = shared.clone();
+        std::thread::spawn(move || learn(&shared, Duration::from_secs(live)));
+    }
     if let Some(note) = note {
         let shared = shared.clone();
         std::thread::spawn(move || follow(&note, &shared, &limits));
     }
     println!("[info] running and waiting for requests");
     http::serve(listener, shared, n, Duration::from_secs(a.number("keepalive-timeout", 5)?)).map_err(|e| e.to_string())
+}
+
+/// Take what vehicles report into use, every so often.
+fn learn(shared: &http::Shared, every: Duration) {
+    loop {
+        std::thread::sleep(every);
+        let engine = shared.read().unwrap().clone();
+        let Some(live) = engine.live.clone() else { return };
+        match live.rebuild(&engine) {
+            Ok(None) => {}
+            Ok(Some(new)) => *shared.write().unwrap() = Arc::new(Engine { live: Some(live), ..new }),
+            Err(e) => eprintln!("[error] keeping the travel times in use: {e}"),
+        }
+    }
 }
 
 /// Switch to another map when `osrm-datastore` says so; requests under way

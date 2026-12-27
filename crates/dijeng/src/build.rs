@@ -138,6 +138,24 @@ pub fn contract(map: &str, exclude: u16) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Another name for a built map, for [`set_speeds`] and [`contract`] to change
+/// without touching the first; hierarchies aren't taken along. Files are
+/// shared where the file system can.
+pub fn copy_map(map: &str, to: &str) -> Result<(), String> {
+    for (from, ext) in
+        [("pp", "pp.orig"), ("streets", "streets.orig"), ("pp", "pp"), ("streets", "streets"), ("names", "names"), ("addr", "addr"), ("elev", "elev")]
+    {
+        let (from, to) = (format!("{map}.{from}"), format!("{to}.{ext}"));
+        let _ = std::fs::remove_file(&to);
+        if Path::new(&from).is_file() {
+            std::fs::hard_link(&from, &to)
+                .or_else(|_| std::fs::copy(&from, &to).map(|_| ()))
+                .map_err(|e| format!("{to}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Put measured speeds (km/h, by the OSM ids of two neighbouring nodes; 0 =
 /// closed) into an already built map, in place of the profile's. Always
 /// relative to the map as extracted, so an empty list restores that. Follow

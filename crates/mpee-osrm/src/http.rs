@@ -94,6 +94,7 @@ fn connection(stream: TcpStream, engine: &Shared, gate: &Gate, keep_alive: Durat
                 _ => {}
             }
         }
+        let mut problem = None;
         // `POST /table/v1/driving` with the rest of the URL as its body, for
         // what doesn't fit in one.
         let mut target = target.to_owned();
@@ -103,14 +104,19 @@ fn connection(stream: TcpStream, engine: &Shared, gate: &Gate, keep_alive: Durat
             }
             let mut body = Vec::new();
             (&mut input).take(length).read_to_end(&mut body)?;
-            if method == "POST" {
+            if method == "POST" && Engine::is_optimize(&target).is_some() {
+                problem = Some(String::from_utf8_lossy(&body).into_owned());
+            } else if method == "POST" {
                 target = format!("{}/{}", target.trim_end_matches('/'), String::from_utf8_lossy(&body).trim());
             }
         }
         keep &= left > 0;
         let answer = gate.pass(|| {
             let engine = engine.read().unwrap().clone();
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.query(&target)))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &problem {
+                Some(p) => engine.optimize(p, Engine::is_optimize(&target).flatten()),
+                None => engine.query(&target),
+            }))
         });
         let answer = answer.unwrap_or_else(|_| Response {
             status: 500,
@@ -146,7 +152,11 @@ fn send(
     } else {
         r.body
     };
-    let kind = if r.content_type.contains("json") { "response.json" } else { "tile.mvt" };
+    let kind = match r.content_type {
+        t if t.contains("json") => "response.json",
+        t if t.contains("flatbuffers") => "response.bin",
+        _ => "tile.mvt",
+    };
     let mut head = format!(
         "HTTP/1.1 {} {reason}\r\n{}Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET\r\n\
          Access-Control-Allow-Headers: X-Requested-With, Content-Type\r\nContent-Type: {}\r\n\

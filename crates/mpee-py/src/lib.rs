@@ -1195,10 +1195,13 @@ impl Router {
     }
 }
 
+mod osrm;
+
 #[pymodule]
 fn _mpee(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Engine>()?;
     m.add_class::<Router>()?;
+    osrm::register(m)?;
     Ok(())
 }
 

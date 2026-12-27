@@ -6,9 +6,12 @@
 //! one engine in `dijeng` — routes, tables, trips and matching share its
 //! search and its N×N code — so every interface gives the same answer.
 
+mod extras;
+mod flat;
 pub mod hint;
 pub mod http;
 mod json;
+pub mod live;
 pub mod params;
 mod route;
 mod steps;
@@ -116,6 +119,7 @@ pub struct Response {
 
 const JSON: &str = "application/json; charset=UTF-8";
 const TILE: &str = "application/x-protobuf";
+const FLAT: &str = "application/x-flatbuffers;schema=osrm.engine.api.fbresult";
 
 impl Response {
     pub fn error(e: &Error) -> Self {
@@ -142,6 +146,8 @@ pub struct Engine {
     pub mode: Mode,
     /// Identifies the map in hints.
     checksum: u32,
+    /// Learns travel times from reports, if so asked.
+    pub live: Option<std::sync::Arc<live::Live>>,
 }
 
 impl Engine {
@@ -174,7 +180,7 @@ impl Engine {
             let p = st.position(st.ends[s].0);
             [p.0 as u32, p.1 as u32, st.ends[s].1, st.secs[s].0.to_bits()].into_iter().for_each(&mut mix);
         }
-        Engine { svc, without, limits, mode, checksum: h }
+        Engine { svc, without, limits, mode, checksum: h, live: None }
     }
 
     /// Answer a URL (path and query, as in an HTTP request line).
@@ -186,7 +192,7 @@ impl Engine {
         };
         // /service/version/profile/query
         let mut parts = target.strip_prefix('/').unwrap_or(&target).splitn(4, '/');
-        let (Some(service), Some(version), Some(_profile), Some(rest)) =
+        let (Some(service), Some(version), Some(profile), Some(rest)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return Response::error(&malformed());
@@ -206,7 +212,10 @@ impl Engine {
                     Response::error(&Error::new("InvalidVersion", "Service tile not found!"))
                 };
             }
-            _ => return Response::error(&Error::new("InvalidService", format!("Service {service} not found!"))),
+            _ => {
+                let none = || Response::error(&Error::new("InvalidService", format!("Service {service} not found!")));
+                return self.extra(service, profile, rest).unwrap_or_else(none);
+            }
         };
         if v != 1 {
             return Response::error(&Error::new("InvalidVersion", format!("Service {service} not found!")));
@@ -222,14 +231,18 @@ impl Engine {
     }
 
     pub fn run(&self, service: Service, p: &Params) -> Response {
-        let answer = p.check(service).and_then(|_| match service {
+        if let Err(e) = p.check(service) {
+            return Response::error(&e);
+        }
+        let answer = match service {
             Service::Nearest => self.nearest(p),
             Service::Route => self.route(p),
             Service::Table => self.table(p),
             Service::Match => self.matching(p),
             Service::Trip => self.trip(p),
-        });
-        answer.into()
+        };
+        let r = Response::from(answer);
+        if p.flatbuffers { Response { content_type: FLAT, body: flat::encode(&r.body), ..r } } else { r }
     }
 
     fn tile_query(&self, rest: &str) -> Response {
@@ -273,6 +286,7 @@ impl Engine {
             bearing: p.bearings.get(i).copied().flatten().map(|(b, r)| (b as f64, r as f64)),
             approach: p.approaches.get(i).copied().flatten().unwrap_or_default(),
             any: p.snapping_any,
+            cut_off: false,
             exclude: svc.exclude,
         }
     }
@@ -294,15 +308,28 @@ impl Engine {
     }
 
     fn places(&self, svc: &RoutingService, p: &Params) -> Result<Vec<Place>, Error> {
+        let n = p.coordinates.len();
+        // Off the main network only when all places are on the same small one,
+        // or when there is nothing else within reach.
+        let closest = |i: usize| {
+            let at = p.coordinates[i];
+            let rules = SnapRules { cut_off: true, ..self.rules(svc, p, i) };
+            svc.streets.nearest(at.0 as f64 / 1e6, at.1 as f64 / 1e6, 1, &rules).pop()
+        };
         let find = |i: usize| {
             let input = p.coordinates[i];
             let (lat, lon) = (input.0 as f64 / 1e6, input.1 as f64 / 1e6);
             self.from_hint(p, i)
                 .or_else(|| svc.streets.nearest(lat, lon, 1, &self.rules(svc, p, i)).pop())
+                .or_else(|| closest(i))
                 .map(|snap| Place { input, snap })
                 .ok_or(i)
         };
-        let n = p.coordinates.len();
+        let network = |s: Option<Snap>| s.and_then(|s| svc.streets.small_network(s.seg));
+        let first = network(closest(0));
+        if first.is_some() && (1..n).all(|i| network(closest(i)) == first) {
+            return Ok((0..n).filter_map(|i| Some(Place { input: p.coordinates[i], snap: closest(i)? })).collect());
+        }
         let found: Vec<_> =
             if n > 256 { (0..n).into_par_iter().map(find).collect() } else { (0..n).map(find).collect() };
         found.into_iter().collect::<Result<_, _>>().map_err(|i| {
@@ -344,7 +371,7 @@ impl Engine {
         let found = match self.from_hint(p, 0) {
             Some(s) => vec![s],
             None => {
-                let rules = self.rules(svc, p, 0);
+                let rules = SnapRules { cut_off: true, ..self.rules(svc, p, 0) };
                 st.nearest(input.0 as f64 / 1e6, input.1 as f64 / 1e6, p.number as usize, &rules)
             }
         };
@@ -378,7 +405,8 @@ impl Engine {
         }
     }
 
-    fn straight(&self, p: &Params) -> bool {
+    /// Whether stops on the way are passed without turning round.
+    pub fn keeps_straight(&self, p: &Params) -> bool {
         p.continue_straight.unwrap_or(self.mode == Mode::Driving)
     }
 
@@ -410,7 +438,7 @@ impl Engine {
                 .map(|l| vec![l])
                 .collect()
         } else {
-            vec![svc.legs(&snaps, self.straight(p)).ok_or_else(none)?]
+            vec![svc.legs(&snaps, self.keeps_straight(p)).ok_or_else(none)?]
         };
         if routes.is_empty() {
             return Err(none());
@@ -427,6 +455,21 @@ impl Engine {
         }
         j.close('}');
         Ok(j.text())
+    }
+
+    /// The numbers of a table as such: seconds and metres, row-major, infinite
+    /// where there is no route.
+    pub fn matrix(&self, p: &Params) -> Result<(Vec<f32>, Vec<f32>), Error> {
+        p.check(Service::Table)?;
+        self.valid(p, "InvalidOptions", "Coordinates are invalid")?;
+        let svc = self.service(p)?;
+        let places = self.places(svc, p)?;
+        let pick = |v: &Vec<usize>| -> Vec<Snap> {
+            if v.is_empty() { places.iter().map(|p| p.snap).collect() } else { v.iter().map(|&i| places[i].snap).collect() }
+        };
+        let (from, to) = (pick(&p.sources), pick(&p.destinations));
+        let table = svc.table(&from, &to).ok_or_else(|| Error::new("NoTable", "No table found"))?;
+        Ok(table.compute(p.distances))
     }
 
     fn table(&self, p: &Params) -> Result<String, Error> {
@@ -542,7 +585,7 @@ impl Engine {
             stops.push(stops[0]);
         }
         let legs = svc
-            .legs(&stops, self.straight(p))
+            .legs(&stops, self.keeps_straight(p))
             .ok_or_else(|| Error::new("NoTrips", "No trip visiting all destinations possible."))?;
         let mut rank = vec![0; n];
         order.iter().enumerate().for_each(|(k, &i)| rank[i] = k);
@@ -591,7 +634,7 @@ impl Engine {
                 Fix {
                     lat: p.coordinates[i].0 as f64 / 1e6,
                     lon: p.coordinates[i].1 as f64 / 1e6,
-                    rules: SnapRules { radius: reach, any: true, ..self.rules(svc, p, i) },
+                    rules: SnapRules { radius: reach, any: true, cut_off: true, ..self.rules(svc, p, i) },
                     error: given.unwrap_or(GPS_ERROR_M),
                     time: p.timestamps.get(i).copied(),
                 }
@@ -664,7 +707,9 @@ fn collapse(legs: &[Leg], waypoints: &[usize]) -> Vec<Vec<Leg>> {
     if waypoints.is_empty() {
         return legs.iter().map(|l| vec![l.clone()]).collect();
     }
-    waypoints.windows(2).map(|w| legs[w[0]..w[1]].to_vec()).collect()
+    // In any order, and perhaps repeated.
+    let stops = std::collections::BTreeSet::from_iter(waypoints);
+    stops.iter().zip(stops.iter().skip(1)).map(|(&&a, &&b)| legs[a..b].to_vec()).collect()
 }
 
 /// Best order to visit all places in.

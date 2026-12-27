@@ -622,6 +622,27 @@ impl RoutingService {
         }
     }
 
+    /// The positions a leg passes, without its start: what [`pieces`] gives as
+    /// `to`, for much less work.
+    ///
+    /// [`pieces`]: Self::pieces
+    pub fn line(&self, leg: &Leg, out: &mut Vec<(i32, i32)>) {
+        let st = &self.streets;
+        let end = (leg.to.lat, leg.to.lon);
+        let (Some(&first), Some(&last)) = (leg.nodes.first(), leg.nodes.last()) else {
+            if leg.metres > 0.0 {
+                out.push(end);
+            }
+            return;
+        };
+        let part = |s: &Snap, b_end: bool| if b_end { 1.0 - s.ratio } else { s.ratio };
+        let away = leg.from.node.is_none() && part(&leg.from, st.ends[leg.from.seg as usize].1 == st.base[first as usize]) > 0.0;
+        out.extend(leg.nodes[!away as usize..].iter().map(|&n| st.position(n)));
+        if leg.to.node.is_none() && part(&leg.to, st.ends[leg.to.seg as usize].0 != st.base[last as usize]) > 0.0 {
+            out.push(end);
+        }
+    }
+
     /// The segments a leg is made of. Zero-length ends are left out.
     pub fn pieces(&self, leg: &Leg) -> Vec<Piece> {
         let st = &self.streets;

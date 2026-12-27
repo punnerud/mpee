@@ -165,7 +165,6 @@ impl Params {
             && !index(&self.sources)
             && !index(&self.destinations)
             && !index(&self.waypoints)
-            && self.waypoints.windows(2).all(|w| w[0] < w[1])
             && self.number > 0;
         if ok { Ok(()) } else { bad(String::new()) }
     }

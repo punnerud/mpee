@@ -483,6 +483,30 @@ let cfg = SolverConfig {
 let solution = solve(&mut problem, Some(&matrix), cfg)?;
 ```
 
+## Instead of OSRM
+
+Everything OSRM does, with the same requests and answers: the HTTP API, the
+`osrm-*` tools, the Python package and libosrmc's C functions. Point what you
+have at MPEE and it keeps working.
+
+```bash
+cargo build --release -p mpee-osrm        # or `pip install mpee`: mpee osrm-extract …
+osrm-extract -p car.lua london.osm.pbf && osrm-contract london.osrm && osrm-routed london.osrm
+curl 'http://127.0.0.1:5000/table/v1/driving/-0.1278,51.5074;-0.0877,51.5079'
+```
+
+```python
+from mpee import osrm                     # was: import osrm
+engine = osrm.OSRM("london.osrm")
+engine.Table(osrm.TableParameters(coordinates=[(-0.1278, 51.5074), (-0.0877, 51.5079)]))
+```
+
+The same server also plans routes for vehicles (`POST /optimize/v1/driving`, a
+VROOM problem), draws isochrones, geocodes, and learns travel times from the
+vehicles' own positions. Tables, routes, matching and planning share one
+streaming N×N engine. **[Guide, measurements against OSRM 6.0 and
+differences →](docs/osrm.md)**
+
 ## Install (Python / CLI)
 
 The quickest way to *start* is the `mpee` Python package — but it's a thin CLI
@@ -541,6 +565,8 @@ See [`crates/mpee-py/`](crates/mpee-py/) for the full Python API, and
 
 | Layer                       | Crate                                    | Alternative to    |
 |-----------------------------|------------------------------------------|--------------------|
+| OSRM's API, tools           | [`crates/mpee-osrm/`](crates/mpee-osrm/) | osrm-backend       |
+| C library                   | [`crates/mpee-capi/`](crates/mpee-capi/) | libosrmc           |
 | Road-network router (CH)    | [`crates/dijeng/`](crates/dijeng/)   | OSRM               |
 | VRP solver (GPU + CPU LS)   | [`crates/brooom/`](crates/brooom/)       | VROOM              |
 | Lossless matrix codec       | [`crates/matcodec/`](crates/matcodec/)   | (new)              |
@@ -719,6 +745,8 @@ mpee/
     ├── mpee-cli/                    # Rust CLI binary `mpee` (VRP driver)
     │   ├── Cargo.toml              # Path-deps on both engines
     │   └── src/main.rs             # Verbs: gen / route / download / build / solve / pipeline
+    ├── mpee-osrm/                  # OSRM's HTTP API and osrm-* tools on dijeng
+    ├── mpee-capi/                  # C library: mpee.h, and osrmc.h as in libosrmc
     ├── mpee-py/                     # PyO3 bindings + the `pip install mpee` CLI
     │   └── ...                      # Verbs: route / optimize / download / build
     └── mpee-viz/                    # Live VRP-on-a-map demo server (Leaflet UI)
@@ -848,7 +876,7 @@ See the [Constraints](#constraints) matrix above.
 ## Status
 
 - **dijeng**: production-ready routing — CH build, K-NN in 1.2 s for
-  50k customers, OSRM-compatible HTTP server (`bench_osrm`, `serve`),
+  50k customers, OSRM-compatible server and tools ([`mpee-osrm`](docs/osrm.md)),
   correctness verified against full Dijeng. See
   [crates/dijeng/README.md](crates/dijeng/README.md).
 - **brooom**: VRP solver. Beats PyVRP / Vroom / OR-Tools at **large N**

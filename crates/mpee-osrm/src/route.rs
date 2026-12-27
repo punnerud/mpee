@@ -15,6 +15,14 @@ pub struct Route {
     pub overview: Option<Vec<(i32, i32)>>,
 }
 
+/// How much to find out about a leg.
+#[derive(Clone, Copy, PartialEq)]
+enum Detail {
+    Lengths,
+    Line,
+    All,
+}
+
 /// What happens between two waypoints.
 pub struct RouteLeg {
     pub secs: f64,
@@ -33,8 +41,12 @@ impl Route {
     /// tells which side of the road the stops are on.
     pub fn new(svc: &RoutingService, mode: Mode, legs: &[Vec<Leg>], places: &[Place], p: &Params) -> Route {
         let input = |s: &Snap| places.iter().find(|q| q.snap == *s).map(|q| q.input);
-        // Lengths alone don't need the path taken apart.
-        let detail = p.steps || p.annotations != 0 || p.overview != Overview::None;
+        // Lengths alone don't need the path taken apart, a line only half.
+        let detail = match p.overview {
+            _ if p.steps || p.annotations != 0 => Detail::All,
+            Overview::None => Detail::Lengths,
+            _ => Detail::Line,
+        };
         let legs: Vec<RouteLeg> = legs
             .iter()
             .map(|parts| {
@@ -76,7 +88,7 @@ impl RouteLeg {
         svc: &RoutingService,
         mode: Mode,
         parts: &[Leg],
-        detail: bool,
+        detail: Detail,
         with_steps: bool,
         inputs: (Option<(i32, i32)>, Option<(i32, i32)>),
     ) -> RouteLeg {
@@ -91,11 +103,20 @@ impl RouteLeg {
             summary: String::new(),
             steps: Vec::new(),
         };
-        if !detail {
+        if detail == Detail::Lengths {
             return leg;
         }
         let (from, to) = (&parts[0].from, &parts[parts.len() - 1].to);
         leg.line.push((from.lat, from.lon));
+        if detail == Detail::Line {
+            for part in parts {
+                svc.line(part, &mut leg.line);
+            }
+            if leg.line.len() == 1 {
+                leg.line.push((to.lat, to.lon));
+            }
+            return leg;
+        }
         for part in parts {
             for piece in svc.pieces(part) {
                 leg.line.push(piece.to);
@@ -248,7 +269,12 @@ fn join(legs: &[RouteLeg], simplify: bool) -> Vec<(i32, i32)> {
     let mut tolerance = 0.0;
     if simplify {
         let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
-        for q in legs.iter().flat_map(|l| &l.line).map(|&p| mercator(p)) {
+        let (mut south_west, mut north_east) = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
+        for p in legs.iter().flat_map(|l| &l.line) {
+            south_west = (south_west.0.min(p.0), south_west.1.min(p.1));
+            north_east = (north_east.0.max(p.0), north_east.1.max(p.1));
+        }
+        for q in [mercator(south_west), mercator(north_east)] {
             lo = (lo.0.min(q.0), lo.1.min(q.1));
             hi = (hi.0.max(q.0), hi.1.max(q.1));
         }
