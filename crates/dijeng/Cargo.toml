@@ -61,11 +61,6 @@ path = "src/bin/duan_repro.rs"
 required-features = ["native"]
 
 [[bin]]
-name = "parser_bench"
-path = "src/bin/parser_bench.rs"
-required-features = ["native"]
-
-[[bin]]
 name = "bench_extra"
 path = "src/bin/bench_extra.rs"
 required-features = ["native"]

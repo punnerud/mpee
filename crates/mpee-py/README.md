@@ -79,7 +79,7 @@ or `mpee.Router.join([...], "nordic")`. The joined map is used like any other.
 Routes cross the border wherever that is faster, while work within one country
 leaves the other's part on disk: a 1000 × 1000 table of Norwegian stops takes
 about 455 MB of memory with or without Sweden. Building a country needs far more
-(about 15 GB for Norway).
+(about 7.5 GB for Norway).
 
 ## 2. Route from A to B
 
