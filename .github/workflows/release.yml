@@ -63,23 +63,25 @@ jobs:
           path: dist
 
   macos:
+    # Both architectures in one job: Mac runners are scarce, and waiting for
+    # two of them has made whole releases time out.
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - name: Build wheels
+      - name: Build wheels (x86_64)
         uses: PyO3/maturin-action@v1
         with:
-          target: ${{ matrix.target }}
+          target: x86_64
+          args: --release --out dist --manifest-path ${{ env.MANIFEST }}
+      - name: Build wheels (aarch64)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64
           args: --release --out dist --manifest-path ${{ env.MANIFEST }}
       - name: Smoke-test the wheel
-        if: matrix.target == 'aarch64'
         shell: bash
         run: |
           pip install --no-index --find-links dist mpee
@@ -88,7 +90,7 @@ jobs:
           mpee route 43.7311,7.4197 43.7402,7.4270 --cache data/monaco-latest.osm.pbf
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-${{ matrix.target }}
+          name: wheels-macos
           path: dist
 
   windows:
