@@ -88,7 +88,7 @@ fn main_network(ch: &ContractionHierarchy, copies: &Copies, inv_perm: &[u32]) ->
     let Some((_, down, up)) = best else { return Vec::new() };
     (0..n)
         .map(|v| {
-            let sink = copies.sink_of.get(&inv_perm[v]).map_or(v, |&t| ch.perm[t as usize] as usize);
+            let sink = ch.perm[copies.sink_of[inv_perm[v] as usize] as usize] as usize;
             up[v] && down[sink]
         })
         .collect()
@@ -103,9 +103,9 @@ pub struct RoutingService {
     /// `inv_perm[internal_id] = csr_id`. Built at construction time from
     /// `ch.perm` so we can map a CH-path back to coordinates (empty without ch).
     inv_perm: Buffer<u32>,
-    /// Road node → the node routes TO it must end at (see `turns`). Empty for
-    /// graphs without turn restrictions or access zones.
-    sink_of: std::collections::HashMap<u32, u32>,
+    /// Road node → the node routes TO it must end at (see `turns`); mostly
+    /// itself. Empty without a `.ch`.
+    sink_of: Vec<u32>,
     /// Spatial index for sub-100 µs nearest-vertex lookup. For a ROUTING
     /// service this indexes only nodes that are routable in the mounted
     /// profile (degree ≥ 1 in the CH graph) — central-city coordinates would
@@ -233,7 +233,7 @@ impl RoutingService {
             ch: None,
             coords,
             inv_perm: Buffer::from(Vec::new()),
-            sink_of: Default::default(),
+            sink_of: Vec::new(),
             snap_grid,
             snap_ids: Vec::new(),   // identity: grid indexes all of `coords`
             snap_coords: Vec::new(),
@@ -245,14 +245,15 @@ impl RoutingService {
 
     /// CH-internal id at which a route TO road node `csr` ends.
     fn dst_internal(&self, ch: &ContractionHierarchy, csr: u32) -> u32 {
-        ch.perm[self.sink_of.get(&csr).copied().unwrap_or(csr) as usize]
+        ch.perm[self.sink_of[csr as usize] as usize]
     }
 
     /// CH path → road nodes, without the zero-length hop into the sink.
     fn path_to_csr(&self, path_internal: &[u32], dst_csr: u32) -> Vec<u32> {
         let mut path: Vec<u32> =
             path_internal.iter().map(|&iid| self.inv_perm[iid as usize]).collect();
-        if path.len() > 1 && path.last() == self.sink_of.get(&dst_csr) {
+        let sink = self.sink_of[dst_csr as usize];
+        if sink != dst_csr && path.len() > 1 && path.last() == Some(&sink) {
             path.pop();
         }
         path

@@ -35,6 +35,11 @@ out of RAM, on **CPU + GPU**.
 
 ## How it compares (measured, Apple M3 Pro)
 
+> **The Greater London routing and matrix figures below predate 0.5.0**, which
+> added turn restrictions and access rules. That graph now has 2.10 M nodes
+> instead of 1.16 M, and a 10k × 10k matrix takes about 1.5× the CPU time. Expect
+> correspondingly slower results than the tables show until they are re-measured.
+
 A 50,000-customer fleet implies a 50,000 × 50,000 distance matrix — **~10 GB**
 if you store it. The classic **OSRM + VROOM** split builds and ships that matrix
 between two processes; MPEE **streams it in one process and never materialises

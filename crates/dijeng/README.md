@@ -193,7 +193,8 @@ another area, pipe coordinate pairs through `examples/route_batch.rs`.
 Turn restrictions and access rules are compiled into the graph by duplicating
 nodes where the way you arrived matters (`src/turns.rs`), so queries need no
 special handling. It costs graph size where restrictions are dense: +6 % nodes
-for southern Norway, +82 % for Greater London. The London benchmarks in this
+for southern Norway, +82 % for Greater London, where a 10k × 10k matrix takes
+about 1.5× the CPU time. The London benchmarks in this
 repository were measured on the smaller graph without these rules.
 
 The fully

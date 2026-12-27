@@ -33,8 +33,8 @@ const SINK_W_COPY: f32 = -0.0;
 
 /// Where copied nodes live in a loaded graph (all ids are input/CSR ids).
 pub struct Copies {
-    /// Original node → its sink. Nodes without copies are absent.
-    pub sink_of: std::collections::HashMap<u32, u32>,
+    /// Original node → the node routes to it end at: its sink, or itself.
+    pub sink_of: Vec<u32>,
     /// True for every state/arrival copy and sink, i.e. never snap to these.
     pub hidden: Vec<bool>,
 }
@@ -42,7 +42,7 @@ pub struct Copies {
 impl Copies {
     pub fn detect(ch: &ContractionHierarchy, inv_perm: &[u32]) -> Copies {
         let n = ch.graph_fwd.n;
-        let mut out = Copies { sink_of: Default::default(), hidden: vec![false; n] };
+        let mut out = Copies { sink_of: (0..n as u32).collect(), hidden: vec![false; n] };
         if ch.edge_dist_fwd.len() != ch.graph_fwd.edge_to.len() {
             return out;
         }
@@ -54,7 +54,7 @@ impl Copies {
                 let (from, sink) = (inv_perm[u], inv_perm[ch.graph_fwd.edge_to[k] as usize]);
                 let bits = ch.graph_fwd.edge_w[k].to_bits();
                 if bits == SINK_W_ORIGINAL.to_bits() {
-                    out.sink_of.insert(from, sink);
+                    out.sink_of[from as usize] = sink;
                     out.hidden[sink as usize] = true;
                 } else if bits == SINK_W_COPY.to_bits() {
                     out.hidden[from as usize] = true;
