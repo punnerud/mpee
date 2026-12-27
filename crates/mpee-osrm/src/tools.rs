@@ -7,7 +7,7 @@
 //! `osrm-customize` does what `osrm-contract` does.
 
 use crate::live::Live;
-use crate::{Engine, Limits, http};
+use crate::{packed, Engine, Limits, http};
 use dijeng::build;
 use dijeng::osm_profile::ProfileSpec;
 use dijeng::streets::CLASSES;
@@ -18,8 +18,8 @@ use std::time::Duration;
 
 type Outcome = Result<(), String>;
 
-pub const NAMES: [&str; 6] =
-    ["osrm-extract", "osrm-partition", "osrm-customize", "osrm-contract", "osrm-datastore", "osrm-routed"];
+pub const NAMES: [&str; 7] =
+    ["osrm-extract", "osrm-partition", "osrm-customize", "osrm-contract", "osrm-datastore", "osrm-routed", "osrm-matrix"];
 
 /// `main` for the tool called `name`; returns the exit code.
 pub fn main(name: &str) -> i32 {
@@ -33,6 +33,7 @@ pub fn run(name: &str, args: Vec<String>) -> i32 {
         "osrm-customize" | "osrm-contract" => contract(name, args),
         "osrm-datastore" => datastore(args),
         "osrm-routed" => routed(args),
+        "osrm-matrix" => matrix(args),
         _ => Err(format!("unknown tool {name}")),
     };
     match done {
@@ -257,6 +258,45 @@ fn contract(tool: &str, args: Vec<String>) -> Outcome {
         build::contract(&map, flags)?;
     }
     println!("[info] {map} is ready: osrm-routed \"{map}\"");
+    Ok(())
+}
+
+/// Not one of OSRM's: a whole table to a file, packed as it is computed.
+fn matrix(args: Vec<String>) -> Outcome {
+    let opts: [Opt; 2] = [
+        ("distance", 'd', false, "Metres instead of seconds"),
+        ("threads", 't', true, "Number of threads to use"),
+    ];
+    let usage = "<input.osrm> <places> <output.mtz> [options]\n\n\
+                 All places against all, for `brooom --matrix-mtz` or `matcodec decompress`.\n\
+                 <places>: a text file with longitude,latitude on every line";
+    let Some(a) = Args::parse("osrm-matrix", usage, &opts, args)? else { return Ok(()) };
+    let [_, places, output] = a.files.as_slice() else { return Err(format!("usage: osrm-matrix {usage}")) };
+    threads(&a)?;
+    let engine = crate::Engine::open(&a.map()?, Limits::none()).map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(places).map_err(|e| format!("{places}: {e}"))?;
+    let snaps = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, l)| {
+            let at = l.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
+            let (lon, lat) = at.ok_or_else(|| format!("{places}, line {}: expected longitude,latitude", i + 1))?;
+            engine.svc.snap(lat, lon).ok_or_else(|| format!("{places}, line {}: no road near", i + 1))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let what = if a.has("distance") { packed::Measure::Distance } else { packed::Measure::Duration };
+    let start = std::time::Instant::now();
+    let wrong = |e: std::io::Error| format!("{output}: {e}");
+    let file = std::io::BufWriter::new(std::fs::File::create(output).map_err(wrong)?);
+    let mut file = packed::write(&engine.svc, &snaps, what, file).map_err(wrong)?;
+    std::io::Write::flush(&mut file).map_err(wrong)?;
+    if !a.quiet() {
+        let size = std::fs::metadata(output).map_err(wrong)?.len();
+        let n = snaps.len();
+        let ratio = (n * n * 4) as f64 / size as f64;
+        println!("[info] {n} x {n} in {:.1} s: {size} bytes, {ratio:.1} times smaller", start.elapsed().as_secs_f64());
+    }
     Ok(())
 }
 

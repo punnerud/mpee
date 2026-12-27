@@ -38,6 +38,7 @@ static.
 | | HTTP | Python (`OSRM`) | C |
 |---|---|---|---|
 | Plan vehicles' routes (VROOM problem in, solution out) | `POST /optimize/v1/driving?time_limit=5` | `Optimize` | `mpee_optimize` |
+| Matrix that stays compressed, without loss | `/matrix/v1/driving/{coordinates}?annotations=duration` | `Matrix` | `mpee_matrix_pack`, `mpee_packed_row` |
 | Matrix bigger than memory, in blocks | – | `Router` ([mpee](../crates/mpee-py/)) | `mpee_matrix_stream` |
 | How far in 5, 10, 15 minutes | `/isochrone/v1/driving/{lon},{lat}?contours=300,600,900` | `Isochrone` | `mpee_query` |
 | Address or street → place | `/geocode/v1/driving/{text}?near={lon},{lat}` | `Geocode` | `mpee_query` |
@@ -52,29 +53,65 @@ is forgotten in ten minutes. `/live/v1/status/driving` tells what is known.
 Planning has no detour by way of text: the solver gets its travel times from
 the N×N engine that answers `table`, block by block.
 
+### Compressed matrices
+
+The N×N engine can hand its rows straight to [matcodec](../crates/matcodec/):
+the table is packed as it is computed and never exists as a whole. What comes
+out is an `.mtz` file, in whole seconds (or metres), that gives any row or cell
+back exactly while the rest stays packed. From the command line, for a file of
+places with `longitude,latitude` on every line:
+
+```bash
+osrm-matrix london.osrm places.txt seconds.mtz     # --distance for metres
+brooom --matrix-mtz seconds.mtz -i problem.json    # plan with it, no map needed
+```
+
+```python
+m = engine.Matrix(places)          # also osrm.CompressedMatrix.open("seconds.mtz")
+m[3, 17]; m[3]; m.save("seconds.mtz")
+```
+
+Random places in Greater London, seconds, all cores of a busy laptop:
+
+| Places | Time | As 32-bit numbers | `.mtz` | Most memory used |
+|--:|--:|--:|--:|--:|
+| 1 000 | 0.4 s | 4 MB | 1.1 MB | 153 MB |
+| 5 000 | 4.9 s | 100 MB | 14.5 MB | 505 MB |
+| 20 000 | 38 s | 1 600 MB | 214 MB | 448 MB |
+
+Metres have less of a pattern: 2.4 to 3.4 times smaller instead of 3.6 to 7.5.
+
 ## Speed
 
 Greater London, car, both servers over HTTP on the same MacBook (Apple M3 Pro),
 requests one at a time and the same for both; OSRM with CH. Medians in
-milliseconds, and processor time per request. The middle one of three runs, on a
-machine busy with other work: take differences below 20 % for a draw.
+milliseconds, and processor time per request; the middle one of three runs. The
+machine was busy with other work throughout, which upsets the clock more than
+the processor time: take differences below 20 % for a draw.
 
 | Request | OSRM | MPEE | OSRM, CPU | MPEE, CPU |
 |---|--:|--:|--:|--:|
-| `nearest` | 0.19 | **0.06** | 0.12 | 0.02 |
-| `route`, no geometry | 0.61 | 0.60 | 0.58 | 0.42 |
-| `route`, default | 1.18 | **0.68** | 0.98 | 0.48 |
-| `route`, steps, annotations, full geometry | 2.88 | 2.38 | 2.63 | 2.07 |
-| `route`, 3 alternatives | 2.16 | 1.98 | 2.05 | 1.85 |
-| `route`, 10 stops | 7.74 | 7.54 | 7.50 | 7.17 |
-| `match`, 20 fixes | 0.93 | 0.76 | 0.87 | 0.73 |
-| `trip`, 9 places | 13.9 | **6.0** | 13.2 | 5.7 |
-| `trip`, 50 places | 20.5 | 18.5 | 20.0 | 16.7 |
-| `table` 10 × 10 | 3.67 | **2.35** | 3.30 | 1.83 |
-| `table` 100 × 100 | 26.7 | **12.8** | 27.5 | 10.0 |
-| `table` 1000 × 1000 | 565 | **77** | 513 | 135 |
+| `nearest` | 0.13 | **0.06** | 0.09 | 0.02 |
+| `route`, no geometry | 0.62 | 0.57 | 0.52 | **0.36** |
+| `route`, default | 1.07 | **0.64** | 0.84 | 0.44 |
+| `route`, steps, annotations, full geometry | 2.13 | **1.70** | 2.03 | 1.53 |
+| `route`, 3 alternatives | 1.68 | 1.88 | 1.50 | 1.55 |
+| `route`, 10 stops all over London | 6.76 | 6.87 | 5.83 | 6.17 |
+| `route`, 10 stops in one area | 1.96 | **0.93** | 1.80 | 0.80 |
+| `match`, 20 fixes | 1.91 | 2.30 | 1.93 | 1.73 |
+| `match`, 200 fixes | 15.1 | **5.7** | 14.8 | 8.7 |
+| `trip`, 9 places | 9.7 | **6.2** | 10.3 | 5.2 |
+| `trip`, 50 places | 19.4 | 19.0 | 18.7 | 16.0 |
+| `table` 10 × 10 | 3.59 | **2.33** | 3.03 | 1.50 |
+| `table` 100 × 100 | 26.6 | **6.2** | 26.5 | 8.8 |
+| `table` 1000 × 1000 | 1135 | **58** | 515 | 128 |
 
-A table may use several cores in MPEE; OSRM uses one per request.
+Alternatives, stops far apart and short traces are draws; the rest is faster.
+The traces follow real routes, a fix every 25 to 40 m with 5 m of noise. Both
+servers matched every one in one piece; the lengths agree within 1 % for 274 of
+the 300 short ones, and within 5 % for 296.
+
+Tables and long traces may use several cores in MPEE; OSRM uses one per request.
 
 Memory of the serving process: 269 MB against 248 MB, not counting mapped files,
 of which MPEE keeps more in view (548 against 304 MB resident in all). On disk

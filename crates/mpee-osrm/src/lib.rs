@@ -12,6 +12,7 @@ pub mod hint;
 pub mod http;
 mod json;
 pub mod live;
+pub mod packed;
 pub mod params;
 mod route;
 mod steps;
@@ -210,6 +211,12 @@ impl Engine {
                     self.tile_query(rest)
                 } else {
                     Response::error(&Error::new("InvalidVersion", "Service tile not found!"))
+                };
+            }
+            "matrix" if v == 1 => {
+                return match params::parse(Service::Table, rest) {
+                    Ok(p) => p.check(Service::Table).map_or_else(|e| Response::error(&e), |()| self.packed(&p)),
+                    Err(_) => Response::error(&malformed()),
                 };
             }
             _ => {

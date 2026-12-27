@@ -197,6 +197,78 @@ pub unsafe extern "C" fn mpee_matrix(
     unsafe { status(done, error) }
 }
 
+/// All against all, packed as it is computed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mpee_matrix_pack(
+    m: *const Engine,
+    at: *const c_double,
+    n: usize,
+    metres: c_int,
+    body: *mut *mut c_char,
+    length: *mut usize,
+    error: *mut *mut c_char,
+) -> c_int {
+    use mpee_osrm::packed::{self, Measure};
+    let done = guard(|| unsafe {
+        let m = engine(m)?;
+        let what = if metres != 0 { Measure::Distance } else { Measure::Duration };
+        let packed = packed::write(&m.svc, &places(m, at, n)?, what, Vec::new()).map_err(|e| e.to_string())?;
+        if body.is_null() || length.is_null() {
+            return Err("nowhere to put the matrix (NULL)".into());
+        }
+        answer(Ok(mpee_osrm::Response { status: 200, content_type: packed::MTZ, body: packed }), body, length);
+        Ok(())
+    });
+    unsafe { status(done, error) }
+}
+
+pub struct Packed(std::sync::Mutex<matcodec::MtzReader>);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mpee_packed_open(data: *const c_void, length: usize, error: *mut *mut c_char) -> *mut Packed {
+    let opened = guard(|| {
+        if data.is_null() {
+            return Err("no matrix (NULL)".to_string());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, length) }.to_vec();
+        matcodec::MtzReader::open(bytes, 64).map_err(|e| e.to_string())
+    });
+    match opened {
+        Ok(r) => Box::into_raw(Box::new(Packed(std::sync::Mutex::new(r)))),
+        Err(e) => {
+            unsafe { status(Err(e), error) };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mpee_packed_close(p: *mut Packed) {
+    if !p.is_null() {
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mpee_packed_size(p: *const Packed) -> usize {
+    guard(|| Ok(unsafe { p.as_ref() }.map_or(0, |p| p.0.lock().unwrap_or_else(|e| e.into_inner()).n()))).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mpee_packed_row(p: *const Packed, i: usize, out: *mut i32, error: *mut *mut c_char) -> c_int {
+    let done = guard(|| {
+        let p = unsafe { p.as_ref() }.ok_or("no matrix (NULL)")?;
+        let mut m = p.0.lock().unwrap_or_else(|e| e.into_inner());
+        if out.is_null() || i >= m.n() {
+            return Err(if out.is_null() { "nowhere to put the row (NULL)" } else { "no such row" }.to_string());
+        }
+        let row = m.row(i).map_err(|e| e.to_string())?;
+        unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, row.len()) };
+        Ok(())
+    });
+    unsafe { status(done, error) }
+}
+
 type OnRows = extern "C" fn(*mut c_void, usize, usize, *const c_float, *const c_float);
 
 #[unsafe(no_mangle)]

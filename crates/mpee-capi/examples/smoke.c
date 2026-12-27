@@ -39,6 +39,20 @@ int main(int argc, char **argv) {
     CHECK(mpee_matrix(m, at, 3, at, 3, secs, metres, NULL) == 0);
     CHECK(mpee_matrix_stream(m, at, 3, at, 3, 1 << 20, rows, streamed, NULL) == 0);
     CHECK(!memcmp(secs, streamed, sizeof secs));
+    for (int metric = 0; metric < 2; metric++) {
+        CHECK(mpee_matrix_pack(m, at, 3, metric, &body, &n, NULL) == 0);
+        mpee_packed_t *packed = mpee_packed_open(body, n, NULL);
+        CHECK(packed && mpee_packed_size(packed) == 3);
+        for (int i = 0; i < 3; i++) {
+            int32_t row[3];
+            CHECK(mpee_packed_row(packed, i, row, NULL) == 0);
+            for (int j = 0; j < 3; j++) CHECK(fabs(row[j] - (metric ? metres : secs)[3 * i + j]) <= 0.5);
+        }
+        CHECK(mpee_packed_row(packed, 3, (int32_t *)secs, NULL) == -1);
+        mpee_packed_close(packed);
+        mpee_free(body);
+    }
+    CHECK(mpee_packed_open("nonsense", 8, NULL) == NULL);
     double t, d;
     CHECK(mpee_route(m, at, 2, &t, &d, NULL) == 0);
     CHECK(fabs(t - secs[1]) < 0.01 && fabs(d - metres[1]) < 0.1);

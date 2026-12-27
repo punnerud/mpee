@@ -735,88 +735,65 @@ impl RoutingService {
         Some(Table { svc: self, ch, srcs, dsts, s, t, on_seg })
     }
 
-    /// Metres of the fastest way between places close to each other (row-major,
-    /// infinite where there is none), as [`Table`] has them. Looking around the
-    /// sources takes a few dozen nodes, against the hundreds of any trip up the
-    /// hierarchy; those that don't find everything nearby are left to that.
-    pub(crate) fn metres_nearby(&self, srcs: &[Snap], dsts: &[Snap]) -> Option<Vec<f32>> {
-        /// Nodes to look at per source, and sources to give up on, at most.
-        const NODES: usize = 250;
-        const FAILURES: usize = 2;
-        let ch = self.ch.as_ref()?;
-        let mut targets: IdMap<u32, Vec<(usize, Seed)>> = IdMap::default();
-        for (j, p) in dsts.iter().enumerate() {
-            for t in self.arrivals(ch, p) {
-                targets.entry(self.inv_perm[t.node as usize]).or_default().push((j, t));
-            }
+    /// Metres of the fastest way from every place in a group to every place in
+    /// the next one (row-major, infinite where there is none), as [`Table`] has
+    /// them. Meant for groups near each other: their places share road ends,
+    /// and one small table between those answers all.
+    pub(crate) fn metres_along(&self, groups: &[Vec<Snap>]) -> Vec<Vec<f32>> {
+        /// Seeds per place, by index of their node among the distinct ones.
+        struct Side {
+            index: IdMap<u32, u32>,
+            ends: Ends,
+            seeds: Vec<Vec<Vec<(u32, Seed)>>>,
         }
-        let mut out = vec![f32::INFINITY; srcs.len() * dsts.len()];
-        let mut far: Vec<usize> = Vec::new();
-        let mut labels: IdMap<u32, (f32, f32)> = IdMap::default();
-        let mut heap: BinaryHeap<(Reverse<u64>, u32)> = BinaryHeap::new();
-        // Order by time; the bits of a non-negative float sort like it.
-        let key = |t: f32| Reverse(t.to_bits() as u64);
-        for (i, p) in srcs.iter().enumerate() {
-            if far.len() > FAILURES {
-                far.push(i);
-                continue;
-            }
-            labels.clear();
-            heap.clear();
-            let mut best: Vec<(f32, f32)> = dsts
-                .iter()
-                .map(|q| self.direct(p, q).map_or((f32::INFINITY, f32::INFINITY), |d| (d.0, d.1)))
-                .collect();
-            for s in self.departures(ch, p) {
-                let v = self.inv_perm[s.node as usize];
-                if labels.get(&v).is_none_or(|l| s.dur < l.0) {
-                    labels.insert(v, (s.dur, s.dist));
-                    heap.push((key(s.dur), v));
-                }
-            }
-            let mut worst = best.iter().fold(0.0, |w: f32, b| w.max(b.0));
-            let mut left = NODES;
-            while let Some((Reverse(t), v)) = heap.pop() {
-                let (secs, metres) = labels[&v];
-                if t > secs.to_bits() as u64 {
-                    continue;
-                }
-                if secs >= worst {
-                    break;
-                }
-                if left == 0 {
-                    far.push(i);
-                    break;
-                }
-                left -= 1;
-                if let Some(here) = targets.get(&v) {
-                    for &(j, t) in here {
-                        if secs + t.dur < best[j].0 {
-                            best[j] = (secs + t.dur, metres + t.dist);
+        let n = groups.len();
+        let Some(ch) = self.ch.as_ref().filter(|_| n > 1) else { return vec![Vec::new(); n.saturating_sub(1)] };
+        let side = |groups: &[Vec<Snap>], seeds: &dyn Fn(&Snap) -> Vec<Seed>| {
+            let mut s = Side { index: IdMap::default(), ends: Ends::new(), seeds: Vec::new() };
+            for g in groups {
+                let mut of_place = |p: &Snap| {
+                    let known = |x: Seed| {
+                        let next = s.index.len() as u32;
+                        let i = *s.index.entry(x.node).or_insert(next);
+                        if i == next {
+                            s.ends.push([Seed::at(x.node)]);
                         }
+                        (i, x)
+                    };
+                    seeds(p).into_iter().map(known).collect()
+                };
+                s.seeds.push(g.iter().map(&mut of_place).collect());
+            }
+            s
+        };
+        let (from, to) = (side(&groups[..n - 1], &|p| self.departures(ch, p)), side(&groups[1..], &|p| self.arrivals(ch, p)));
+        let width = to.ends.len();
+        let (dur, dist) = if from.ends.is_empty() || width == 0 {
+            Default::default()
+        } else {
+            mmm::matrix(ch, &from.ends, &to.ends, true)
+        };
+        (0..n - 1)
+            .map(|g| {
+                let mut out = Vec::with_capacity(groups[g].len() * groups[g + 1].len());
+                for (p, away) in groups[g].iter().zip(&from.seeds[g]) {
+                    for (q, home) in groups[g + 1].iter().zip(&to.seeds[g]) {
+                        let mut best = self.direct(p, q).map_or((f32::INFINITY, f32::INFINITY), |d| (d.0, d.1));
+                        for (i, a) in away {
+                            for (j, b) in home {
+                                let k = *i as usize * width + *j as usize;
+                                let secs = a.dur + dur[k] + b.dur;
+                                if secs < best.0 {
+                                    best = (secs, a.dist + dist[k] + b.dist);
+                                }
+                            }
+                        }
+                        out.push(best.1);
                     }
-                    worst = best.iter().fold(0.0, |w: f32, b| w.max(b.0));
                 }
-                for (to, w, d) in self.net.out(v) {
-                    let new = secs + w;
-                    if new < worst && labels.get(&to).is_none_or(|l| new < l.0) && !self.is_excluded(v, to) {
-                        labels.insert(to, (new, metres + d));
-                        heap.push((key(new), to));
-                    }
-                }
-            }
-            for (cell, b) in out[i * dsts.len()..].iter_mut().zip(&best) {
-                *cell = b.1;
-            }
-        }
-        if !far.is_empty() {
-            let from: Vec<Snap> = far.iter().map(|&i| srcs[i]).collect();
-            let (_, metres) = self.table(&from, dsts)?.compute(true);
-            for (row, &i) in metres.chunks(dsts.len()).zip(&far) {
-                out[i * dsts.len()..][..dsts.len()].copy_from_slice(row);
-            }
-        }
-        Some(out)
+                out
+            })
+            .collect()
     }
 }
 
