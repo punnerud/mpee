@@ -523,15 +523,15 @@ mpee build data/greater-london-latest.osm.pbf            # car (default)
 
 # 2. Route from A to B (offline):
 mpee route 51.5080,-0.1281 51.5138,-0.0984 --cache data/greater-london-latest.osm.pbf
-#   → distance: 2.38 km   duration: 4.4 min
+#   → distance: 2.48 km   duration: 6.7 min
 
 # 3. Optimize a multi-vehicle delivery run over your own stops:
 mpee optimize --stops stops.txt --vehicles 5 --capacity 20 \
     --cache data/greater-london-latest.osm.pbf
-#   → 50 stops, 3 vehicles used, 60.0 km total (solved in 4.6s)
+#   → 50 stops, 3 vehicles used, 106.8 km total (solved in 4.8s)
 
 # 4. Geocode within the same area, offline — streets AND house numbers:
-mpee reverse  51.5080,-0.1281 --cache data/greater-london-latest.osm.pbf  # → Baker Street 221B, NW1 London
+mpee reverse  51.52376,-0.15847 --cache data/greater-london-latest.osm.pbf  # → Baker Street 221B, NW1 6XE London
 mpee geocode  "Baker Street 221B" --cache data/greater-london-latest.osm.pbf  # → 51.5237,-0.1585
 mpee geocode  "Baker Street"  --cache data/greater-london-latest.osm.pbf  # → 51.522072,-0.157497 (street)
 mpee crossing "Oxford Street" "Regent Street" --cache data/...            # → Oxford Circus (LAT,LON)
@@ -544,7 +544,7 @@ import mpee
 r = mpee.Router("data/greater-london-latest.osm.pbf.pp", "data/greater-london-latest.osm.pbf.ch")
 leg = r.route(51.5080, -0.1281, 51.5138, -0.0984)     # {distance_km, duration_min, ...}
 plan = r.optimize(stops, vehicles=5, capacity=20)      # multi-vehicle VRP
-name = r.reverse(51.5080, -0.1281)                     # → "Baker Street 221B, NW1 London" (house number when available)
+name = r.reverse(51.52376, -0.15847)                   # → "Baker Street 221B, NW1 6XE London" (house number when available)
 hit  = r.geocode("Baker Street 221B")                  # → {"name","housenumber","lat","lon","city","postcode","approximate"}
 hit  = r.geocode_address("Baker Street", "221B")       # same, street + number passed separately
 xs   = r.intersection("Oxford Street", "Regent Street")# → [{"lat","lon"}, ...] (street crossings)
@@ -820,7 +820,7 @@ A one-shot point-to-point sanity check (no JSON needed) — input is `LAT,LON`:
 ```bash
 cargo run --release -p mpee-cli -- route 51.5080,-0.1281 51.5138,-0.0984 \
     --cache data/greater-london-latest.osm.pbf
-#   → distance: 2.38 km   duration: 4.4 min   snap: from 52 m, to 58 m
+#   → distance: 2.48 km   duration: 6.7 min   snap: from 52 m, to 58 m
 ```
 
 A big "snap" distance (it warns past 500 m) means the point is off the map or
