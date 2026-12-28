@@ -57,11 +57,19 @@ a node or a way), access tags (private/destination roads are used to reach an
 address on them, never to cut through), and barriers such as bollards. It turns
 round only at dead ends and closed barriers, not in the middle of a road or at a
 stop, unless there is no other way on. Travel times assume 80 % of the
-speed limit plus a short wait at signals, like OSRM's car profile. **Not
-modelled:** time-dependent (`:conditional`) rules, delay per turn, ferry timetables (a crossing takes the `duration` in OSM), and vehicle height/weight limits. **Traffic** has to come from
+speed limit plus a short wait at signals, like OSRM's car profile. **Ferry
+timetables** are not modelled: a crossing takes the `duration` in OSM.
+
+A [`.profile` file](https://github.com/punnerud/mpee/tree/main/docs/profiles) in
+place of `car` can say more: height, weight and other measures of a lorry, the
+time it drives (`at = Tu 08:00`, for `:conditional` rules), and what turns take
+(`turn_delay = 7.5`, as in OSRM's car profile; it makes the map larger).
+
+**Traffic** has to come from
 you: MPEE has no source of its own, but takes measured speeds
-(`mpee osrm-contract --segment-speed-file`) and learns from your vehicles'
-positions while running (`mpee osrm-routed --live 60`).
+(`mpee osrm-contract --segment-speed-file`, or while running
+`mpee osrm-routed --live 60 --live-speeds now.csv`) and learns from your vehicles'
+reported positions (`--live 60`).
 
 > **Download the area you operate in — not the whole world.** The cache scales
 > with map area: a city ≈ tens of MB, a whole country ≈ gigabytes (Norway ≈ 3
@@ -236,7 +244,7 @@ r.has_names()                                # → True if geocoding is availabl
 ```
 
 `Router.build("map.osm.pbf", profile="car")` builds a cache from Python too
-(`profile` is `car` | `bicycle` | `foot`). It **reuses an existing cache** and
+(`profile` is `car` | `bicycle` | `foot`, or a path to a `.profile` file). It **reuses an existing cache** and
 returns instantly (`{"cached": True}`) unless you pass `force=True`, and it
 prints build progress by default — pass `progress=False` to silence it when
 driving the library from code:
@@ -449,8 +457,8 @@ engine.Optimize({"vehicles": [{"id": 1, "start": A, "end": A}],
 
 Large tables are where it gains most: 1000 × 1000 places in London took 58 ms
 against 1.1 s for OSRM 6.0. Most other requests are faster too; a few, such as
-alternative routes, are a draw. Turns have no price by angle, and Lua profiles
-other than the stock ones are not supported.
+alternative routes, are a draw. Turns have a price by angle only with
+`turn_delay` in a `.profile` file, and Lua profiles other than the stock ones are not supported.
 **[Guide, all measurements and differences](https://github.com/punnerud/mpee/blob/main/docs/osrm.md)**
 
 ---
