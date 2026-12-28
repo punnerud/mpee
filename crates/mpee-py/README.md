@@ -83,7 +83,7 @@ leaves the other's part on disk: a 1000 × 1000 table of Norwegian stops takes
 about 455 MB of memory with or without Sweden. Building a country needs far more
 (about 5.5 GB for Norway).
 
-The larger roads of the whole world also fit in one map (28 GB, made on a laptop
+The larger roads of the whole world also fit in one map (30 GB, made on a laptop
 with 36 GB of memory), and joined with a full map of your own country it takes
 you anywhere there is a road or a car ferry:
 [how](https://github.com/punnerud/mpee#the-whole-world).
