@@ -63,15 +63,15 @@ the [Benchmark workflow](.github/workflows/benchmark.yml); see also
 
 | Scale | Result |
 |---|---|
-| 100 stops, 10 s | **level with PyVRP** 0.14.1, or slightly ahead: all 56 Solomon problems, −0.12 % on average with 4 threads (14 better, 34 equal, 8 worse; from −1.6 to +1.3 %) and +0.06 % with one, as PyVRP has (11 / 26 / 19; −1.3 to +2.1 %) |
-| 1,000 stops, 60 s | **ahead of PyVRP** in 5 of 5 made-up problems: 3.6 % on average with 4 threads, 3.3 % with one. Earlier, on a laptop, 17 of 20 |
+| 100 stops, 10 s | **level with PyVRP** 0.14.1: all 56 Solomon problems, −0.08 % on average with 4 threads (13 better, 32 equal, 11 worse; from −1.6 to +1.0 %) and +0.11 % with one, as PyVRP has (9 / 30 / 17; −1.2 to +2.7 %) |
+| 1,000 stops, 60 s | **ahead of PyVRP** in 5 of 5 made-up problems: 2.6 % on average with 4 threads, 2.9 % with one; with the settings of `mpee.Router` 2.5 and 2.2 %, and 7.0 and 6.1 % with 10 s. Earlier, on a laptop, 17 of 20 |
 | N = 50,000 | the **only** tested solver that converges on a laptop |
 | Inner loop | the *entire* local search (2-opt, relocate, swap-star, Or-opt, ILS-kick, regret-3) as **one GPU megakernel** — Metal on Mac, Vulkan/DX12 elsewhere; sub-ms per iteration |
 
 <sub>End-to-end on this machine: 2,000 jobs / 50 vehicles solved in ~2 min (matrix 0.32 s); 5,000 / 100 in ~9 min (matrix 4.10 s), both ≥99 % assigned. ([full benchmarks](crates/brooom/README.md))</sub>
 
 > **Independent validation welcome** ([how](CONTRIBUTING.md)). The two rows against
-> PyVRP are from [one of GitHub's machines](https://github.com/punnerud/mpee/actions/runs/52319859359)
+> PyVRP are from [one of GitHub's machines](https://github.com/punnerud/mpee/actions/runs/52358336512)
 > (2026-12-28, 4 processors), where a [script](benchmarks/vrp/compare.py) checks
 > every plan and adds up its cost itself; anyone can run it again. One run per
 > problem. The other figures are measured on one Apple M3 Pro. Our
@@ -105,8 +105,8 @@ the [Benchmark workflow](.github/workflows/benchmark.yml); see also
 > a SOTA solver, and an offline router in one engine.
 
 - **State-of-the-art quality.** On all 56 Solomon problems, 10 s each on a
-  neutral machine, MPEE is **level with PyVRP**, the open reference: −0.12 % on
-  average, as good or better on 48. Of the open solvers we benchmarked, MPEE is the only one that
+  neutral machine, MPEE is **level with PyVRP**, the open reference: −0.08 % on
+  average, as good or better on 45. Of the open solvers we benchmarked, MPEE is the only one that
   reaches PyVRP — VROOM and OR-Tools trail it (OR-Tools sometimes can't even
   find a feasible plan in budget).
 - **Wins on end-to-end time and scale.** One process does routing *and*
@@ -1036,8 +1036,8 @@ See the [Constraints](#constraints) matrix above.
   correctness verified against full Dijeng. See
   [crates/dijeng/README.md](crates/dijeng/README.md).
 - **brooom**: VRP solver. Beats PyVRP / Vroom / OR-Tools at **large N**
-  (1,000 stops: 3.6 % ahead of PyVRP); **level with PyVRP at 100 stops** (mean
-  −0.12 % on all 56 Solomon problems) via
+  (1,000 stops: 2.6 % ahead of PyVRP); **level with PyVRP at 100 stops** (mean
+  −0.08 % on all 56 Solomon problems) via
   O(1) local search + SREX/OX population HGS with incremental Split.
   Vroom-compatible I/O. See
   [crates/brooom/README.md](crates/brooom/README.md).
