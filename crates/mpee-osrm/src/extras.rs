@@ -12,9 +12,8 @@ use crate::{Engine, Error, Response};
 use brooom::matrix::{Matrix, MatrixSource};
 use dijeng::streets::Snap;
 
-/// Seconds and metres where there is no road: a week, so the solver keeps
-/// clear of it but the sum of a few still fits.
-const NO_WAY: i32 = 7 * 24 * 3600;
+/// Seconds and metres where there is no road: the solver turns such a leg down.
+const NO_WAY: i32 = brooom::matrix::NO_ROUTE.0;
 /// Working memory for the N×N table, besides the table itself.
 const MEMORY: usize = 512 << 20;
 

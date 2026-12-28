@@ -309,6 +309,34 @@ print("unassigned:", plan["unassigned"])   # over-capacity / outside every windo
 `unassigned` (over capacity, outside all time windows, or no road to them) —
 it never invents an impossible route.
 
+### Travel times from another service
+
+`mpee.solve` plans without a map of your own. The travel times come from Google,
+an OSRM server, or a function you write for any other API:
+
+```python
+import mpee
+
+problem = {"vehicles": [{"id": 1, "start": [10.75, 59.91], "end": [10.75, 59.91]}],
+           "jobs": [{"id": 1, "location": [10.79, 59.93]}, {"id": 2, "location": [10.70, 59.92]}]}
+
+mpee.solve(problem, "osrm", url="http://localhost:5000")
+mpee.solve(problem, "google", key=key, departure=monday_at_eight)   # with traffic
+
+def times(origin, destinations):              # places are [lon, lat]
+    return [seconds(origin, d) for d in destinations]     # None: no road there
+mpee.solve(problem, times)                    # or give back (seconds, metres)
+```
+
+The answer is in VROOM's form, and `pairs_asked` tells how many travel times it
+took. With more than 32 places only the pairs the solver mostly needs are asked for
+and the rest are estimated from them, since such services charge by the pair;
+`all_pairs=True` asks for them all, as is always done with OSRM unless told otherwise.
+From the shell: `mpee solve problem.json --times google --key-file key.txt`.
+
+Google's terms don't allow travel times to be kept, and `mpee.solve` doesn't. Google
+has only been tried against a stand-in that answers the way its documentation says.
+
 ### Objectives & custom dimensions
 
 Beyond constraints, two solve-level knobs shape *what* "best" means — both

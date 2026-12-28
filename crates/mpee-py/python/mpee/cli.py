@@ -198,6 +198,25 @@ def cmd_optimize(args) -> int:
     return 0
 
 
+def cmd_solve(args) -> int:
+    from .plan import solve
+
+    key = None
+    if args.key_file:
+        with open(args.key_file) as f:
+            key = f.read().strip()
+    with (sys.stdin if args.problem == "-" else open(args.problem)) as f:
+        problem = f.read()
+    try:
+        plan = solve(problem, args.times, key=key, url=args.url, profile=args.profile,
+                     departure=args.departure, time_limit=args.time)
+    except (ValueError, RuntimeError) as e:
+        print(f"mpee: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(plan))
+    return 0
+
+
 def cmd_reverse(args) -> int:
     r = _open_router(_resolve_pp(args))   # geocoding-only: no .ch loaded
     if not r.has_names():
@@ -343,6 +362,17 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("--json", action="store_true", help="emit JSON")
     _add_cache_args(po)
     po.set_defaults(func=cmd_optimize)
+
+    ps = sub.add_parser("solve", help="plan a VROOM problem with travel times from Google, "
+                        "an OSRM server or the problem itself; no map needed")
+    ps.add_argument("problem", help="JSON file, or - for standard input")
+    ps.add_argument("--times", choices=["google", "osrm"], help="default: the problem's own matrices")
+    ps.add_argument("--key-file", help="file with the key for Google's Routes API")
+    ps.add_argument("--url", help="address of the OSRM server")
+    ps.add_argument("--profile", default="driving")
+    ps.add_argument("--departure", help="with Google: traffic as expected then, e.g. 2030-01-07T07:00:00Z")
+    ps.add_argument("--time", type=float, default=10.0, help="solve time budget (s)")
+    ps.set_defaults(func=cmd_solve)
 
     prv = sub.add_parser("reverse", help="reverse-geocode: nearest address (house number) to a point")
     prv.add_argument("point", type=_latlon, metavar="LAT,LON")

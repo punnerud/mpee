@@ -24,6 +24,7 @@ See the ``mpee`` command-line tool for the same operations from a shell.
 """
 
 from ._mpee import Engine, Router  # noqa: F401
+from .plan import solve  # noqa: F401
 
 try:  # populated from package metadata when installed
     from importlib.metadata import version as _version
@@ -32,4 +33,4 @@ try:  # populated from package metadata when installed
 except Exception:  # pragma: no cover - source checkouts
     __version__ = "0.0.0"
 
-__all__ = ["Router", "Engine", "__version__"]
+__all__ = ["Router", "Engine", "solve", "__version__"]
