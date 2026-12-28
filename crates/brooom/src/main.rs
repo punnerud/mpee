@@ -26,7 +26,7 @@ mod serve;
 enum RoutingEngine {
     Haversine,
     Osrm,
-    /// Google Distance Matrix (per-element billing). Needs --google-key.
+    /// Google Routes API, with traffic (billed per element). Needs --google-key.
     Google,
 }
 
@@ -81,7 +81,7 @@ struct Cli {
     #[arg(long, default_value = "driving")]
     osrm_profile: String,
 
-    /// Google Distance Matrix API key (required when --routing google).
+    /// Key for Google's Routes API (required when --routing google).
     #[arg(long, default_value = "")]
     google_key: String,
 
@@ -408,6 +408,20 @@ fn build_effective_options(
     Ok(opts)
 }
 
+/// The next time it is that hour on such a day, here, as RFC 3339.
+fn next_departure(d: DepartureProfile, now: chrono::DateTime<chrono::Local>) -> String {
+    use chrono::{Datelike, Days, TimeZone};
+    (0..9)
+        .filter_map(|days| {
+            let date = now.date_naive().checked_add_days(Days::new(days))?;
+            let weekend = date.weekday().number_from_monday() > 5;
+            let at = chrono::Local.from_local_datetime(&date.and_hms_opt(d.hour as u32, 0, 0)?).earliest()?;
+            (weekend == (d.weekday_class == WeekdayClass::Weekend) && at > now).then(|| at.to_rfc3339())
+        })
+        .next()
+        .expect("both kinds of day come within nine days")
+}
+
 /// Parse a `--departure` value (`class:hour`, e.g. `workday:08` / `weekend:17`)
 /// into a [`DepartureProfile`]. The class is `workday`/`weekday` or `weekend`;
 /// the hour is 0–23.
@@ -540,7 +554,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }),
         RoutingEngine::Osrm => Box::new(OsrmClient::new(cli.osrm_host.clone(), cli.osrm_profile.clone())),
         RoutingEngine::Google => {
-            Box::new(GoogleDistanceMatrix::new(cli.google_key.clone(), cli.osrm_profile.clone()))
+            let mut google = GoogleDistanceMatrix::new(cli.google_key.clone(), cli.osrm_profile.clone());
+            if let Some(d) = &cli.departure {
+                google.departure = Some(next_departure(parse_departure(d)?, chrono::Local::now()));
+            }
+            if cli.matrix_db.is_some() {
+                eprintln!(
+                    "brooom: note: Google's terms don't allow keeping travel times, which --matrix-db does. \
+                     Leave it out unless your agreement says otherwise."
+                );
+            }
+            Box::new(google)
         }
     };
     // The broker is provider-agnostic: it wraps ANY CellSource above, buying only
@@ -1018,4 +1042,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Datelike, Local, TimeZone, Timelike};
+
+    #[test]
+    fn departs_next_time_it_is_that_hour() {
+        // Friday the 1st, at ten.
+        let now = Local.with_ymd_and_hms(2027, 1, 1, 10, 0, 0).unwrap();
+        let next = |class| {
+            let t = next_departure(parse_departure(class).unwrap(), now);
+            let t = chrono::DateTime::parse_from_rfc3339(&t).unwrap().with_timezone(&Local);
+            (t.day(), t.hour())
+        };
+        assert_eq!(next("workday:08"), (4, 8));
+        assert_eq!(next("workday:17"), (1, 17));
+        assert_eq!(next("weekend:17"), (2, 17));
+    }
 }

@@ -115,7 +115,7 @@ the [Benchmark workflow](.github/workflows/benchmark.yml); see also
   going where they OOM (50 k on a laptop). At N ≥ 1,000 it beats the field on
   solution quality too.
 - **Paid matrix? Buy almost none of it.** If your travel times come from a
-  per-call API (Google Distance Matrix, a metered OSRM), the **cost-aware matrix
+  per-call API (Google with traffic, a metered OSRM), the **cost-aware matrix
   broker** buys only the thin skeleton the solver actually reads, derives the
   long-range rest, and reuses a local DB so the same cell is never bought twice
   (warm DB → zero buys next run). Temporal profiles take it further: **learn one
@@ -517,7 +517,8 @@ Greater London, one request at a time, 4 processors:
 
 **Traffic.** MPEE has no traffic data of its own, but routes, tables and plans
 all follow what you give it: measured speeds per road (`--segment-speed-file`),
-or your own vehicles' positions, sent to a running `osrm-routed --live 60`. Only
+your own vehicles' positions, sent to a running `osrm-routed --live 60`, or road
+authorities' feeds (`--live-from`, DATEX II), read again as they change. Only
 the regions where something changed are worked out again: new speeds in Oslo cost
 2–3 seconds of processor time on the map of Norway. [How →](docs/osrm.md)
 
@@ -647,10 +648,11 @@ are not understood, and the plain tag holds instead.
 
 ### What is not modelled
 
-- **Live traffic** comes from your own vehicles or from a file, not from a service
-  that is part of this: `osrm-routed --live 60` learns from the positions they
-  report, and reads the speeds someone else has measured from `--live-speeds`
-  ([how](docs/osrm.md#beyond-osrm)). It counts in routes and N×N alike. The
+- **Traffic where nobody publishes it.** `osrm-routed --live 60` takes it from road
+  authorities' DATEX II feeds (`--live-from`; the Netherlands' is open to all), from
+  your own vehicles' positions and from a file of speeds
+  ([how](docs/osrm.md#traffic-from-road-authorities)). It counts in routes and N×N
+  alike. For plans, travel times with traffic can be bought from Google. The
   [matrix broker](#cost-aware-matrix-broker--pay-only-for-the-cells-you-use) can
   learn a day of it and replay it.
 - **Turns** cost no time of their own unless the profile says so, with
@@ -843,8 +845,8 @@ matcodec validate   matrix.json          # warns on anomalies; exits non-zero on
 > **replayed offline** for every similar day. You pay once; you reuse forever.
 
 The flip side of *compressing* a matrix you already have is **not buying** one you
-don't. When the matrix has to come from a **paid/metered** provider (Google
-Distance Matrix, a billed OSRM, an internal endpoint), a full *N×N* is wasteful:
+don't. When the matrix has to come from a **paid/metered** provider (Google,
+a billed OSRM, an internal endpoint), a full *N×N* is wasteful:
 the solver only ever reads each stop's nearest neighbours plus the depot and a few
 landmarks. The broker ranks candidates with a free Haversine prior, **buys only
 that skeleton exactly** (no quality loss on what the search touches), **derives**
@@ -865,10 +867,15 @@ graph as the free base plus a thin paid "delay" overlay. Absent `--broker`, rout
 is byte-for-byte unchanged.
 
 ```bash
-brooom -i fleet.json --routing google --google-key "$KEY" --broker \
+# Google, with traffic as it is now:
+brooom -i fleet.json --routing google --google-key "$KEY" --broker
+# Your own metered server, remembered from day to day:
+brooom -i fleet.json --routing osrm --osrm-host "$URL" --broker \
        --matrix-db ./fleet.cells --departure workday:08 \
        --uncertainty-weight 1.0 --offline-reuse
 ```
+
+Google's terms [don't allow keeping travel times](crates/brooom/docs/matrix-broker.md#google-traffic-yes-keeping-it-no).
 
 **→ How much you save, the four cost levers, and every flag:
 [`crates/brooom/docs/matrix-broker.md`](crates/brooom/docs/matrix-broker.md).**

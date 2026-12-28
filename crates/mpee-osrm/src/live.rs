@@ -5,12 +5,14 @@
 //!   what the map expects.
 //! - A file of measured speeds (`--live-speeds`), read again when it changes,
 //!   takes what someone else knows: a road authority, a traffic service.
+//! - What road authorities publish (`--live-from`): [`crate::datex`].
 //! - `/live/v1/status/driving` tells what is known.
 //!
 //! Every so often a new hierarchy is made with what has been learned, beside
 //! the map as built, and taken into use. Reports are forgotten again: half of
 //! a delay is gone in ten minutes.
 
+use crate::datex::{Feeds, Summary};
 use crate::json::Json;
 use crate::{Engine, Error};
 use dijeng::build;
@@ -34,6 +36,9 @@ pub struct Live {
     /// Measured speeds from elsewhere, and what the file was like when read.
     file: Option<String>,
     read: Mutex<Option<(SystemTime, u64)>>,
+    feeds: Option<Mutex<Feeds>>,
+    /// What the feeds came to, readable while they are being asked.
+    told: Mutex<Summary>,
     /// How many times slower than the map says, and when that was seen.
     delays: Mutex<HashMap<Stretch, (f32, Instant)>>,
     /// The same as built into the hierarchy in use.
@@ -51,17 +56,26 @@ fn faded((factor, seen): (f32, Instant)) -> f32 {
 
 impl Live {
     pub fn new(map: &str, file: Option<&str>) -> Live {
-        Live {
+        Live::with_feeds(map, file, Vec::new(), None).expect("no feeds, nothing to go wrong")
+    }
+
+    /// `from`: addresses or files with DATEX II; `login`: a file with passwords
+    /// for them.
+    pub fn with_feeds(map: &str, file: Option<&str>, from: Vec<String>, login: Option<&str>) -> Result<Live, String> {
+        let feeds = if from.is_empty() { None } else { Some(Mutex::new(Feeds::new(from, login)?)) };
+        Ok(Live {
             map: map.to_owned(),
             file: file.map(str::to_owned),
             read: Default::default(),
+            feeds,
+            told: Default::default(),
             delays: Default::default(),
             applied: Default::default(),
             changed: AtomicBool::new(false),
             rebuilding: AtomicBool::new(false),
             rebuilt: AtomicU64::new(0),
             turn: AtomicBool::new(false),
-        }
+        })
     }
 
     /// `lon,lat,seconds;…`: learns from it, and says how much.
@@ -133,7 +147,14 @@ impl Live {
         j.open('{').key("code").str("Ok").key("edges_with_delay").int(delays.len() as i64);
         j.key("max_factor").num((most as f64 * 100.0).round() / 100.0).key("applied_edges").int(applied as i64);
         j.key("dirty").bool(self.changed.load(SeqCst)).key("rebuilding").bool(self.rebuilding.load(SeqCst));
-        j.key("last_rebuild_epoch_ms").int(self.rebuilt.load(SeqCst) as i64).close('}');
+        j.key("last_rebuild_epoch_ms").int(self.rebuilt.load(SeqCst) as i64);
+        if self.feeds.is_some() {
+            let s = *self.told.lock().unwrap();
+            j.key("feeds").open('{').key("travel_times").int(s.times as i64).key("closures").int(s.closures as i64);
+            j.key("roads_not_found").int(s.not_found as i64).key("failing").int(s.failing as i64);
+            j.key("edges").int(s.edges as i64).close('}');
+        }
+        j.close('}');
         j.text()
     }
 
@@ -151,6 +172,13 @@ impl Live {
         let file = self.file.as_ref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| Some((m.modified().ok()?, m.len())));
         if file != *self.read.lock().unwrap() {
             self.changed.store(true, SeqCst);
+        }
+        if let Some(feeds) = &self.feeds {
+            let mut feeds = feeds.lock().unwrap();
+            if feeds.update(&self.map, engine.mode.max_speed())? {
+                self.changed.store(true, SeqCst);
+            }
+            *self.told.lock().unwrap() = feeds.summary;
         }
         // Also when delays have only faded.
         if !self.changed.swap(false, SeqCst) && self.applied.lock().unwrap().is_empty() {
@@ -176,11 +204,14 @@ impl Live {
         let turn = self.turn.fetch_xor(true, SeqCst) as u8;
         let live = format!("{}.live{turn}", self.map);
         let mut speeds = HashMap::new();
-        // No file, no news from there.
+        if let Some(feeds) = &self.feeds {
+            speeds.extend(feeds.lock().unwrap().speeds());
+        }
+        // No file, no news from there. It goes before the feeds.
         if let Some(file) = self.file.as_ref().filter(|f| Path::new(f).is_file()) {
             crate::tools::read_speeds(file, &mut speeds)?;
         }
-        // The map as built. What vehicles report comes on top of the file.
+        // The map as built. What vehicles report comes on top.
         let nodes = engine.svc.streets.base.len();
         let file = format!("{}.streets", self.map);
         let st = &Streets::load_mmap(file.as_ref(), nodes).map_err(|e| format!("{file}: {e}"))?;

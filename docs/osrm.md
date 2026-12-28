@@ -54,9 +54,48 @@ Speeds measured by others go in a file: `osrm-routed --live 60 --live-speeds now
 with `from,to,speed` on every line as for `--segment-speed-file` (OSM node ids, km/h,
 0 for closed). It is read again when it changes, and holds until it changes again;
 what vehicles report comes on top. Fetch it with whatever you like, and put it in
-place in one go: `curl -so new.csv "$URL" && mv new.csv now.csv`. There is no open
-feed for the whole world, and those there are for a country or a city have their own
-formats and road ids, which must be translated to OSM's nodes first.
+place in one go: `curl -so new.csv "$URL" && mv new.csv now.csv`.
+
+### Traffic from road authorities
+
+`--live-from` reads what they publish themselves, in DATEX II version 3: travel times
+between places, and roads closed right now. It may be given several times, with
+addresses or files, packed with gzip or not. The Netherlands, open to everyone:
+
+```bash
+osrm-routed --live 60 netherlands.osrm \
+  --live-from https://opendata.ndw.nu/reistijden_meetgegevens.xml.gz \
+  --live-from https://opendata.ndw.nu/reistijden_configuratie_meetlocaties.xml.gz \
+  --live-from https://opendata.ndw.nu/tijdelijke_verkeersmaatregelen_afsluitingen.xml.gz
+```
+
+Norway gives out a user name and password
+([free](https://www.vegvesen.no/en/fag/technology/open-data/a-selection-of-open-data/what-is-datex/get-access/));
+put `datex-server-get-v3-1.atlas.vegvesen.no user password` in a file only you can read:
+
+```bash
+osrm-routed --live 60 --live-login logins.txt norway.osrm \
+  --live-from https://datex-server-get-v3-1.atlas.vegvesen.no/datexapi/GetSituation/pullsnapshotdata
+```
+
+The lines are matched to the map's roads once and remembered. A feed is only fetched
+again when it has changed, and where the measuring places are at most once an hour. If
+it can't be reached, travel times hold for an hour and closures for as long as they
+were to last. Changes under 10 % are let be, so that the map isn't worked out anew for
+nothing. `/live/v1/status/driving` tells how much was found.
+
+On the map of Utrecht on an evening in December, 4,900 travel times gave a speed to
+55,000 stretches of road, in 7 seconds of processor time the first time. On 1,337 of the
+measured stretches MPEE was off by 21 % (median) without and 0.4 % with; that shows they
+end up on the right roads, not how well the rest of the map is known.
+
+Left out: lines it can't tell which road they are, closed lanes and carriageways, and
+what is closed only to some vehicles. **A road that is closed may therefore still be
+used**: of the closures in the Norwegian authority's own example, 88 of 111 found their
+road, and the others are counted in the status as `roads_not_found`. Norway's server
+itself has not been tried, only its examples. Its travel times
+are being [phased out](https://dataut.vegvesen.no/en/dataset/reisetider) through 2027;
+closures and roadworks go on.
 
 Planning has no detour by way of text: the solver gets its travel times from
 the N×N engine that answers `table`, block by block.

@@ -39,17 +39,24 @@ def main():
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         speeds = Path(tmp) / "speeds.csv"
-        live = ["--live", "2", "--live-speeds", str(speeds)]
+        feed = Path(tmp) / "feed.xml"
+        feed.write_text(datex(""))
+        live = ["--live", "2", "--live-speeds", str(speeds), "--live-from", str(feed)]
         args = ["--algorithm", "mld", "-i", "127.0.0.1", "-p", str(port), *live, str(osrm)]
         server = subprocess.Popen([BIN / "osrm-routed", *args])
         try:
-            check(f"http://127.0.0.1:{port}", speeds)
+            check(f"http://127.0.0.1:{port}", speeds, feed)
         finally:
             server.kill()
             server.wait()
 
 
-def check(base, speeds):
+def datex(records):
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return f'<d:c xmlns:d="x"><d:publicationTime>{now}</d:publicationTime>{records}</d:c>'
+
+
+def check(base, speeds, feed):
     def ask(path, body=None, headers={}):
         request = urllib.request.Request(base + path, body, headers)
         try:
@@ -132,7 +139,7 @@ def check(base, speeds):
     # Speeds from elsewhere: a crawl on every road of this route, until the
     # file says otherwise.
     def seconds():
-        return ok(f"/route/v1/driving/{A};{C}?annotations=nodes")["routes"][0]
+        return ok(f"/route/v1/driving/{A};{C}?annotations=nodes,duration&overview=full&geometries=geojson")["routes"][0]
 
     def wait_for(what):
         for _ in range(100):
@@ -146,6 +153,55 @@ def check(base, speeds):
     speeds.write_text("".join(f"{a},{b},2\n" for a, b in zip(nodes, nodes[1:])))
     wait_for(lambda now: now > 1.1 * free["duration"])
     speeds.write_text("")
+    wait_for(lambda now: now < 1.05 * free["duration"])
+
+    # The same from a road authority: three times as long, then closed, then
+    # closed until yesterday.
+    def put(records):
+        new = feed.with_suffix(".new")
+        new.write_text(datex(records))
+        new.replace(feed)
+
+    free = seconds()
+    line, annotation = free["geometry"]["coordinates"], free["legs"][0]["annotation"]
+    nodes, spent = annotation["nodes"], annotation["duration"]
+    middle = line[len(line) // 4 : 3 * len(line) // 4]
+    where = "<d:posList>" + " ".join(f"{y} {x}" for x, y in middle) + "</d:posList>"
+    took = 3 * sum(spent[len(line) // 4 : 3 * len(line) // 4 - 1])
+    put(
+        f'<d:measurementSite id="1">{where}</d:measurementSite><d:measurementSiteReference id="1"/>'
+        f"<d:travelTime><d:duration>{took}</d:duration></d:travelTime>"
+    )
+    wait_for(lambda now: now > 1.05 * free["duration"])
+    assert ok("/live/v1/status/driving")["feeds"]["travel_times"] == 1
+
+    def closed(until):
+        return (
+            f"<d:situationRecord>{where}<d:overallStartTime>2020-01-01T00:00:00Z</d:overallStartTime>"
+            f"<d:overallEndTime>{until}</d:overallEndTime><d:roadOrCarriagewayOrLaneManagementType>roadClosed"
+            "</d:roadOrCarriagewayOrLaneManagementType></d:situationRecord>"
+        )
+
+    def closures(n):
+        for _ in range(100):
+            feeds = ok("/live/v1/status/driving")["feeds"]
+            if feeds["closures"] == n and not feeds["travel_times"]:
+                return
+            time.sleep(0.2)
+        raise AssertionError(feeds)
+
+    put(closed("2099-01-01T00:00:00Z"))
+    closures(1)
+    shut = {(a, b) for a, b in zip(nodes[len(nodes) // 3 :], nodes[len(nodes) // 3 + 1 : 2 * len(nodes) // 3])}
+    for _ in range(100):
+        now = seconds()["legs"][0]["annotation"]["nodes"]
+        if not shut & set(zip(now, now[1:])):
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError("still drives on a closed road")
+    put(closed("2020-01-02T00:00:00Z"))
+    closures(0)
     wait_for(lambda now: now < 1.05 * free["duration"])
     print("ok")
 
