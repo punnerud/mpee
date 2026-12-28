@@ -569,7 +569,7 @@ end in both maps, none got slower and none was lost; 59,000 Norwegian ones got
 more than a minute faster, through Sweden or Finland.
 <sub>Self-reported, one machine (Apple M3 Pro) under other load. Building takes
 the memory: 5.5 GB for Norway, and joining these five peaked at 19 GB, of
-which 18 GB at a time in memory, and took 19 minutes. A continent
+which 18 GB in memory at once, and took 19 minutes. A continent
 needs a bigger machine than that; the planet has not been tried.</sub>
 
 ## Install (Python / CLI)
