@@ -1,0 +1,42 @@
+# MPEE and OSRM side by side on a machine that is nobody's: the tables are in
+# the summary of every run. Start one under Actions, or change what is here.
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: Extract at download.geofabrik.de
+        default: europe/united-kingdom/england/greater-london
+      bbox:
+        description: Where to draw places from (lon,lat,lon,lat)
+        default: "-0.45,51.32,0.2,51.66"
+  pull_request:
+    paths: [benchmarks/osrm/**, .github/workflows/benchmark.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  osrm:
+    runs-on: ubuntu-latest
+    env:
+      REGION: ${{ inputs.region || 'europe/united-kingdom/england/greater-london' }}
+      BBOX: ${{ inputs.bbox || '-0.45,51.32,0.2,51.66' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p mpee-osrm
+      - name: OSRM, as its makers build it
+        run: npm install --prefix osrm @project-osrm/osrm@6.0.0
+      - name: Map
+        run: |
+          mkdir work
+          curl -fsSL --retry 3 --retry-all-errors -o "work/$(basename "$REGION").osm.pbf" "https://download.geofabrik.de/$REGION-latest.osm.pbf"
+      - name: Compare
+        run: |
+          osrm=osrm/node_modules/@project-osrm/osrm
+          export LD_LIBRARY_PATH=$PWD/$osrm/lib/binding_napi_v8
+          python3 benchmarks/osrm/compare.py work/*.osm.pbf --osrm "$osrm/lib/binding_napi_v8" \
+            --profile "$osrm/profiles/car.lua" --mpee target/release --work work --bbox="$BBOX" --rounds 60 |
+            tee -a "$GITHUB_STEP_SUMMARY"
