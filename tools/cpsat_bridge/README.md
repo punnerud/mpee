@@ -91,13 +91,14 @@ Supported subset of the brooom schema:
 * **multi-depot** — each vehicle keeps its own start/end node; the
   single-shared-depot assumption is relaxed
 * **multi-dimensional capacity** — every `delivery`/`pickup` dim vs
-  `vehicle.capacity` (was: `delivery[0]` only)
+  `vehicle.capacity`, with the load followed from stop to stop
 * **skills** — a vehicle may serve a job only if the job's skills ⊆ the
   vehicle's skills (plus the `allowed_vehicles` allowlist)
 * **multiple time windows per job** — modelled as a disjunction: one literal per
   window, exactly one active when the node is served
 * **pickup-and-delivery / shipments** — each PD pair is forced onto the same
-  vehicle with `arrival[pickup] ≤ arrival[delivery]`
+  vehicle with `arrival[pickup] ≤ arrival[delivery]`, and its `amount` is on
+  board in between
 * **priority** — an objective reward for serving high-priority work
 * **client groups** — exactly-one (the brooom "one per group" semantic; the RHS
   generalises to k-of-N)
@@ -132,9 +133,9 @@ are referenced by their interned location index, not modelled as routable nodes)
 
 The time variables carry the weight: CP-SAT propagates them bidirectionally
 (`t[j] >= t[i] + service_i + travel_ij` on every active arc, plus window
-bounds), which simultaneously eliminates subtours (MTZ-on-time) and resolves
-tight time-window chains by **inference** rather than stochastic repair. Skills
-fix `serve=0` for ineligible pairs; capacity sums per dimension; PD pairs share a
+bounds), which resolves tight time-window chains by **inference** rather than stochastic repair. Skills
+fix `serve=0` for ineligible pairs; `load` follows what is on board, per dimension;
+`AddCircuit` makes each vehicle's stops one tour; PD pairs share a
 vehicle and order; groups impose exactly-one over `served`. Objective: minimise
 total travel seconds minus a priority reward.
 

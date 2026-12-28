@@ -189,8 +189,8 @@ lexicographic objective**, and **custom accumulator dimensions** (OR-Tools-style
 MPEE covers the full standard VRP feature set plus code-defined constraints and
 objectives — in one streaming Rust process with no separate matrix step. Every
 row above is reachable from **Rust, Python, an HTTP API, the CLI, and pure JSON**
-(see [Choosing a surface](#choosing-a-surface)). Tight windows and full vehicles
-are solved natively ([measured against CP-SAT](crates/brooom/docs/cpsat-boundary.md));
+(see [Choosing a surface](#choosing-a-surface)). Tight windows and full vehicles,
+with shipments too, are solved natively ([measured against CP-SAT](crates/brooom/docs/cpsat-boundary.md));
 what remains with OR-Tools CP-SAT is deduction over arbitrary rules and proofs of
 optimality, for which there is an [export](tools/cpsat_bridge/).</sub>
 
