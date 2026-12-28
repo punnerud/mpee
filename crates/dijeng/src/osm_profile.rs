@@ -222,6 +222,9 @@ fn bike_speed(highway: &str) -> f32 {
 /// penalty service = 1.5       # time multiplier on a class
 /// respect_maxspeed = true     # cap class speeds at the OSM maxspeed tag
 /// speed_factor = 0.9          # global realism multiplier on every speed
+/// ferry_access = true         # keep the blocked roads that lead to a ferry
+/// addresses = false           # leave house numbers out of the map
+/// longest_detour = 60         # seconds to look for a way round a banned turn
 /// ```
 ///
 /// The programmable path: embedders (the Python surface compiles a PySpell
@@ -247,6 +250,14 @@ pub struct CustomProfile {
     pub respect_maxspeed: bool,
     /// Global multiplier applied to every resulting speed.
     pub speed_factor: f32,
+    /// How long a way round a banned turn is looked for, in seconds, and so how
+    /// far on a driver is kept from turning back to undo it. Less where the
+    /// side roads one would use aren't in the map.
+    pub longest_detour: Option<f32>,
+    /// Keep blocked roads that lead from a ferry to the nearest other road.
+    pub ferry_access: bool,
+    /// Leave house numbers out of the map.
+    pub no_addresses: bool,
     /// Programmable override: `f(highway, maxspeed_kmh)` → `Some(speed_kmh)`
     /// decides the way outright (`Some(0.0)` rejects it); `None` falls through
     /// to the declarative rules. This is where PySpell/closures plug in.
@@ -265,6 +276,9 @@ impl std::fmt::Debug for CustomProfile {
             .field("penalties", &self.penalties)
             .field("respect_maxspeed", &self.respect_maxspeed)
             .field("speed_factor", &self.speed_factor)
+            .field("longest_detour", &self.longest_detour)
+            .field("ferry_access", &self.ferry_access)
+            .field("no_addresses", &self.no_addresses)
             .field("speed_fn", &self.speed_fn.as_ref().map(|_| "<fn>"))
             .finish()
     }
@@ -308,6 +322,24 @@ impl CustomProfile {
                 }
                 ("respect_maxspeed", None) => {
                     p.respect_maxspeed = value == Some("true") || value == Some("1");
+                }
+                ("longest_detour", None) => {
+                    let v = value.and_then(|v| v.parse().ok()).filter(|v: &f32| *v >= 0.0);
+                    p.longest_detour = Some(v.ok_or_else(|| err("longest_detour needs seconds"))?);
+                }
+                ("ferry_access", None) => {
+                    p.ferry_access = match value {
+                        Some("true") => true,
+                        Some("false") => false,
+                        _ => return Err(err("ferry_access is true or false")),
+                    }
+                }
+                ("addresses", None) => {
+                    p.no_addresses = match value {
+                        Some("true") => false,
+                        Some("false") => true,
+                        _ => return Err(err("addresses is true or false")),
+                    }
                 }
                 ("speed_factor", None) => {
                     p.speed_factor = value
@@ -426,6 +458,30 @@ impl From<CustomProfile> for ProfileSpec {
 }
 
 impl ProfileSpec {
+    #[cfg(feature = "native")]
+    pub fn longest_detour(&self) -> f32 {
+        match self {
+            ProfileSpec::Custom(c) => c.longest_detour.unwrap_or(crate::turns::MAX_DETOUR_S),
+            _ => crate::turns::MAX_DETOUR_S,
+        }
+    }
+
+    /// The profile with the roads it blocks, if it wants the ones that lead to
+    /// the ferries.
+    pub fn unblocked(&self) -> Option<ProfileSpec> {
+        match self {
+            ProfileSpec::Custom(c) if c.ferry_access => {
+                Some(CustomProfile { block: Vec::new(), ..(**c).clone() }.into())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the map gets house numbers.
+    pub fn addresses(&self) -> bool {
+        !matches!(self, ProfileSpec::Custom(c) if c.no_addresses)
+    }
+
     /// Resolve a CLI/API profile argument: builtin name, or a path to a
     /// `.profile` file (recognised by extension or path separator).
     pub fn from_arg(arg: &str) -> Result<Self, String> {

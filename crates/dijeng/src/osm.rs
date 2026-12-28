@@ -5,6 +5,7 @@
 //! takes a fraction of the memory.
 
 use crate::addresses::AddrRec;
+use crate::ferries::LeftOut;
 use crate::cache;
 use crate::graph::CsrGraph;
 use crate::osm_profile::{kmh_to_mps, parse_maxspeed, surface_cap_kmh, Profile, ProfileSpec};
@@ -121,8 +122,8 @@ impl ParseAcc {
     ) {
         let on_way = needed.binary_search(&id).is_ok();
         let mut a = NodeAddr::default();
-        for (k, v) in tags.clone() {
-            NodeAddr::read(k, v, &mut a);
+        if profile.addresses() {
+            tags.clone().for_each(|(k, v)| NodeAddr::read(k, v, &mut a));
         }
         if on_way || a.has_any() {
             self.nodes.push((id, pos));
@@ -369,20 +370,32 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
     let profile = &profile;
     let path = path.as_ref();
     println!("[osm] opening {} (parallel)", path.display());
+    let unblocked = profile.unblocked();
 
     let t = std::time::Instant::now();
     let read = blocks(path, |_| true, |block| {
         let mut acc = ParseAcc::default();
         let mut with_nodes = false;
+        let mut left_out = LeftOut::default();
         for group in block.groups() {
             with_nodes |= group.nodes().next().is_some() || group.dense_nodes().next().is_some();
             for w in group.ways() {
                 let mut addr = NodeAddr::default();
-                for (k, v) in w.tags() {
-                    NodeAddr::read(k, v, &mut addr);
+                if profile.addresses() {
+                    w.tags().for_each(|(k, v)| NodeAddr::read(k, v, &mut addr));
                 }
                 if let Some(way) = read_way(w.id(), w.tags(), || w.refs().collect(), profile) {
                     acc.ways.push(way);
+                } else if let Some(way) = unblocked
+                    .as_ref()
+                    .and_then(|all| read_way(w.id(), w.tags(), || w.refs().collect(), all))
+                    .filter(|way| !way.local_only)
+                {
+                    let mut refs = way.refs;
+                    if matches!(way.oneway, OneWay::Backward) {
+                        refs.reverse();
+                    }
+                    left_out.push(way.id, !matches!(way.oneway, OneWay::No), &refs);
                 }
                 // Address-bearing way (independent of being drivable).
                 if let Some(rule) = addr.interpolation.clone() {
@@ -396,16 +409,46 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
                 acc.restrictions.extend(read_restriction(&r, profile.mode()));
             }
         }
-        (acc, with_nodes)
+        (acc, with_nodes, left_out)
     })?;
     let mut acc = ParseAcc::default();
     let mut with_nodes = HashSet::new();
-    for (i, (part, nodes)) in read {
+    let mut left_out = Vec::new();
+    for (i, (part, nodes, roads)) in read {
         acc.merge(part);
         if nodes {
             with_nodes.insert(i);
         }
+        left_out.push((i, roads));
     }
+    if let Some(all) = &unblocked {
+        let (ferries, roads): (Vec<_>, Vec<_>) = acc.ways.iter().partition(|w| w.flags & flag::FERRY != 0);
+        // Only which way round matters here, so a road driven against its
+        // direction is turned.
+        let turned: Vec<Vec<i64>> = roads
+            .iter()
+            .filter(|w| matches!(w.oneway, OneWay::Backward))
+            .map(|w| w.refs.iter().rev().copied().collect())
+            .collect();
+        let along = roads.iter().filter(|w| !matches!(w.oneway, OneWay::Backward));
+        let along = along.map(|w| (matches!(w.oneway, OneWay::Forward), &w.refs[..]));
+        let kept = crate::ferries::well_connected(along.chain(turned.iter().map(|r| (true, &r[..]))), None);
+        drop(turned);
+        let mut quays: Vec<i64> = ferries.iter().flat_map(|w| [w.refs[0], w.refs[w.refs.len() - 1]]).collect();
+        quays.sort_unstable();
+        quays.dedup();
+        let wanted = crate::ferries::roads_to(&quays, &kept, &left_out);
+        let extra = blocks(path, |i| wanted.contains_key(&i), |block| {
+            let ways = block.groups().flat_map(|g| g.ways());
+            ways.filter_map(|w| read_way(w.id(), w.tags(), || w.refs().collect(), all)).collect::<Vec<_>>()
+        })?;
+        let before = acc.ways.len();
+        for (i, ways) in extra {
+            acc.ways.extend(ways.into_iter().filter(|w| wanted[&i].contains(&w.id)));
+        }
+        println!("[osm] ferries: {} small roads kept to reach {} quays", acc.ways.len() - before, quays.len());
+    }
+    drop(left_out);
     let refs = acc.ways.iter().map(|w| &w.refs);
     let refs = refs.chain(acc.way_addrs.iter().map(|w| &w.0)).chain(acc.interp_ways.iter().map(|w| &w.0));
     let mut needed: Vec<i64> = refs.flatten().copied().collect();
@@ -447,7 +490,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
 
     let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &places);
     println!("[osm] addresses: {} points (nodes + way centroids + interpolation)", addresses.len());
-    let mut parse = finalize_csr(ways, places, addresses, obstacles, restrictions)?;
+    let mut parse = finalize_csr(ways, places, addresses, obstacles, restrictions, profile.longest_detour())?;
     parse.streets.data_version = data_version(path);
     Ok(parse)
 }
@@ -489,6 +532,7 @@ fn finalize_csr(
     addresses: Vec<AddrRec>,
     obstacles: Vec<(i64, Obstacle)>,
     restrictions: Vec<Restriction>,
+    longest_detour: f32,
 ) -> std::io::Result<OsmParse> {
     use crate::names::NO_NAME;
     let t = std::time::Instant::now();
@@ -635,7 +679,7 @@ fn finalize_csr(
         .collect();
     let banned = banned_paths(&restrictions, &ways, &places);
     let n_roads = coords.len();
-    let expanded = crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned);
+    let expanded = crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned, longest_detour);
     let edges = expanded.edges;
     st.base = expanded.base.clone();
     st.left_hand = clockwise > counter;

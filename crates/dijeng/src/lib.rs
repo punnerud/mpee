@@ -31,6 +31,8 @@ pub mod graph;
 pub mod knn;
 pub mod names;
 #[cfg(feature = "native")]
+mod ferries;
+#[cfg(feature = "native")]
 pub mod osm;
 pub mod osm_profile;
 #[cfg(feature = "native")]
