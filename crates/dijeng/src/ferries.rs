@@ -91,7 +91,7 @@ pub fn well_connected<'a>(roads: impl Iterator<Item = (bool, &'a [i64])> + Clone
     let mut size = vec![0u32; n];
     nets.iter().for_each(|&c| size[c as usize] += 1);
     let mut nets = nets.into_iter();
-    ids.retain(|_| size[nets.next().unwrap() as usize] >= least);
+    ids.retain(|_| size[*nets.next().unwrap() as usize] >= least);
     ids
 }
 

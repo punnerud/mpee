@@ -681,7 +681,7 @@ fn finalize_csr(
     let n_roads = coords.len();
     let expanded = crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned, longest_detour);
     let edges = expanded.edges;
-    st.base = expanded.base.clone();
+    st.base = expanded.base.clone().into();
     st.left_hand = clockwise > counter;
     for &b in &expanded.base[n_roads..] {
         coords.push(coords[b as usize]);

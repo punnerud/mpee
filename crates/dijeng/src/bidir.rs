@@ -7,6 +7,7 @@
 //! Requires a transpose function for directed graphs. For undirected
 //! (asym-CSR with edges in both directions) g_fwd == g_bwd is fine.
 
+use crate::big::Big;
 use crate::dijeng::INF;
 use crate::graph::CsrGraph;
 
@@ -20,22 +21,22 @@ pub fn transpose(g: &CsrGraph) -> CsrGraph {
 /// Like `transpose`, but also permutes a parallel per-edge channel (e.g.
 /// distance-in-metres alongside duration-in-seconds). Pass an empty slice
 /// for `edge_dist` to skip the secondary channel.
-pub fn transpose_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> (CsrGraph, Vec<f32>) {
+pub fn transpose_with_dist(g: &CsrGraph, edge_dist: &[f32]) -> (CsrGraph, Big<f32>) {
     let n = g.n;
     let m = g.m();
     let has_dist = edge_dist.len() == m;
-    let mut deg = vec![0u32; n + 1];
+    let mut deg = Big::filled(0u32, n + 1);
     for k in 0..m {
         deg[g.edge_to[k] as usize + 1] += 1;
     }
     for i in 1..=n {
         deg[i] += deg[i - 1];
     }
-    let head_vec = deg.clone();
-    let mut edge_to = vec![0u32; m];
-    let mut edge_w = vec![0.0f32; m];
-    let mut new_dist: Vec<f32> = if has_dist { vec![0.0; m] } else { Vec::new() };
-    let mut cursor = head_vec.clone();
+    let head_vec = Big::copy(&deg);
+    let mut edge_to = Big::filled(0u32, m);
+    let mut edge_w = Big::filled(0.0f32, m);
+    let mut new_dist: Big<f32> = if has_dist { Big::filled(0.0, m) } else { Big::new() };
+    let mut cursor = deg;
     for u in 0..n {
         let s = g.head[u] as usize;
         let e = g.head[u + 1] as usize;

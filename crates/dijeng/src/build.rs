@@ -12,6 +12,7 @@
 //!   * `force`    — when false, an existing `.pp` + `.ch` pair is reused
 //!     instead of rebuilt, so repeated calls return instantly.
 
+use crate::buffer::Buffer;
 use std::path::{Path, PathBuf};
 
 use crate::osm_profile::{Profile, ProfileSpec};
@@ -424,6 +425,8 @@ pub fn join(maps: &[String], base: &str, progress: bool) -> Result<(usize, usize
         }
     }
     clear(base);
+    let size = |ext| maps.iter().filter_map(|m| std::fs::metadata(format!("{m}.{ext}")).ok()).map(|f| f.len()).sum::<u64>();
+    let on_disk = crate::big::beside(base, size("pp") + size("streets"));
     let crate::join::Joined { graph, coords, names, streets, first, shared, extra } =
         crate::join::join(maps)?;
     println!("[join] {} maps, {shared} shared places, {} nodes", maps.len(), graph.graph.n);
@@ -434,6 +437,7 @@ pub fn join(maps: &[String], base: &str, progress: bool) -> Result<(usize, usize
         .map_err(|e| format!("{}.streets: {e}", maps[0]))?
         .profile;
     let made = save_map(base, &profile, graph, coords, names, streets, None, progress)?;
+    drop(on_disk);
     if let Err(e) = crate::join::addresses(maps, format!("{base}.addr").as_ref()) {
         eprintln!("[join] failed to write address sidecar: {e}");
     }
@@ -525,8 +529,8 @@ pub(crate) fn write_map(
         old.iter().zip(&pre.new_id[..]).for_each(|(&e, &v)| new[v as usize] = e);
         new
     });
-    let names = Names { of_node: new_name_id, pool: name_pool, nodes: street_nodes };
-    let made = save_map(base, profile, pre, new_coords, names, streets, elev, progress)?;
+    let names = Names { of_node: new_name_id.into(), pool: name_pool, nodes: street_nodes };
+    let made = save_map(base, profile, pre, new_coords.into(), names, streets, elev, progress)?;
     // House numbers have coordinates and a grid of their own, so the order of
     // the nodes doesn't matter. Deletable like .names.
     let path = PathBuf::from(format!("{base}.addr"));
@@ -540,7 +544,7 @@ pub(crate) fn write_map(
 
 pub(crate) struct Names {
     /// By new node id.
-    pub of_node: Vec<u32>,
+    pub of_node: Buffer<u32>,
     pub pool: Vec<String>,
     /// The nodes of every street, by old id.
     pub nodes: Vec<Vec<u32>>,
@@ -553,7 +557,7 @@ pub(crate) fn save_map(
     base: &str,
     profile: &str,
     pre: crate::preprocess::Preprocessed,
-    coords: Vec<(f32, f32)>,
+    coords: Buffer<(f32, f32)>,
     names: Names,
     streets: crate::streets::Parsed,
     elev: Option<Vec<f32>>,

@@ -9,6 +9,7 @@
 //! on disk.
 
 use crate::addresses::{self, AddressIndex};
+use crate::big::Big;
 use crate::build::Names;
 use crate::cache_pp::{self, PpFull};
 use crate::graph::CsrGraph;
@@ -40,7 +41,7 @@ impl Shared {
 /// The parts of a joined map, ready to be written.
 pub(crate) struct Joined {
     pub graph: Preprocessed,
-    pub coords: Vec<(f32, f32)>,
+    pub coords: crate::buffer::Buffer<(f32, f32)>,
     pub names: Names,
     pub streets: Parsed,
     /// The first node of every map.
@@ -70,7 +71,7 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
     }
 
     // Which road nodes are in several maps.
-    let mut all: Vec<(i64, u32, u32)> = Vec::with_capacity(parts.iter().map(|p| p.net.graph.n).sum());
+    let mut all: Big<(i64, u32, u32)> = Big::new();
     for (m, p) in parts.iter().enumerate() {
         let road = (0..p.net.graph.n).filter(|&v| p.st.base[v] as usize == v);
         all.extend(road.map(|v| (p.st.osm_id[v], m as u32, v as u32)));
@@ -92,11 +93,10 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
     let owner = |m: usize, v: u32| twin(m, v).map_or((m as u32, v), |s| s.at[0]);
 
     // New ids: every map's own nodes, with their copies.
-    let mut id: Vec<Vec<u32>> = Vec::with_capacity(parts.len());
-    let (mut coords, mut first) = (Vec::new(), Vec::new());
+    let mut id: Vec<Big<u32>> = Vec::with_capacity(parts.len());
+    let (mut coords, mut first) = (Big::new(), Vec::new());
     for (m, p) in parts.iter().enumerate() {
         first.push(coords.len() as u32);
-        coords.reserve_exact(p.net.graph.n);
         id.push(
             (0..p.net.graph.n as u32)
                 .map(|v| {
@@ -142,14 +142,12 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
     }
     extra.sort_by_key(|e| e.0);
     let mut extra = extra.into_iter().peekable();
-    let most = parts.iter().map(|p| p.net.graph.m()).sum::<usize>() + extra.len();
-    let (mut head, mut light) = (Vec::with_capacity(n + 1), Vec::with_capacity(n));
+    let (mut head, mut light) = (Big::new(), Big::new());
     head.push(0u32);
-    let (mut to, mut secs, mut metres) =
-        (Vec::with_capacity(most), Vec::with_capacity(most), Vec::with_capacity(most));
+    let (mut to, mut secs, mut metres) = (Big::new(), Big::new(), Big::new());
     let mut edges: Vec<(u32, f32, f32)> = Vec::new();
-    let mut st = Parsed { base: vec![0; n], pos: vec![(0, 0); n], osm_id: vec![0; n], ..Default::default() };
-    let mut node_name = vec![NO_NAME; n];
+    let mut st = Parsed { base: Big::filled(0, n), pos: Big::filled((0, 0), n), osm_id: Big::filled(0, n), ..Default::default() };
+    let mut node_name = Big::filled(NO_NAME, n);
     let (mut name_pool, mut street_nodes): (Vec<String>, Vec<Vec<u32>>) = (Vec::new(), Vec::new());
     let mut name_ids: HashMap<String, u32> = HashMap::new();
     for (m, p) in parts.iter().enumerate() {
@@ -247,15 +245,19 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
         graph,
         edge_dist: metres.into(),
         light_count: light.into(),
-        new_id: (0..n as u32).collect::<Vec<_>>().into(),
+        new_id: (0..n as u32).collect::<Big<_>>().into(),
         delta_used: delta,
     };
-    let names = Names { of_node: node_name, pool: name_pool, nodes: street_nodes };
-    Ok(Joined { graph, coords, names, streets: st, first, shared, extra: extra_roads })
+    let names = Names { of_node: node_name.into(), pool: name_pool, nodes: street_nodes };
+    Ok(Joined { graph, coords: coords.into(), names, streets: st, first, shared, extra: extra_roads })
 }
 
 /// Put the house numbers of `maps` together. Those near a border are in several.
 pub(crate) fn addresses(maps: &[String], to: &std::path::Path) -> std::io::Result<usize> {
+    // They are read in no order, which is slow from a disk but not from memory.
+    for m in maps {
+        let _ = std::fs::File::open(format!("{m}.addr")).and_then(|mut f| std::io::copy(&mut f, &mut std::io::sink()));
+    }
     let parts: Vec<AddressIndex> = maps.iter().filter_map(|m| AddressIndex::load_mmap(format!("{m}.addr")).ok()).collect();
     let mut first = vec![0];
     first.extend(parts.iter().scan(0, |n, p| {
