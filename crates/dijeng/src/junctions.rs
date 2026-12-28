@@ -1,14 +1,16 @@
 //! The road graph with the shape points of its roads taken out: every stretch
 //! between two junctions becomes one edge. Four out of five nodes of a road
-//! map are such points, and a hierarchy has no use for them.
+//! map are such points, and a hierarchy has no use for them. Nor for the sinks
+//! of [`turns`](crate::turns): what leads to one is where the way ends.
 
 use crate::graph::CsrGraph;
+use crate::search::NONE;
 use crate::streets::Net;
 
 pub struct Junctions {
     /// The nodes that remain, by their old ids.
     pub kept: Vec<u32>,
-    /// Old id to new; `u32::MAX` for shape points.
+    /// Old id to new; `u32::MAX` for shape points and sinks.
     pub id: Vec<u32>,
     pub graph: CsrGraph,
     /// Metres per edge of `graph`.
@@ -19,17 +21,26 @@ impl Junctions {
     /// `rev` is `g` transposed, `dist` the metres per edge of `g`.
     pub fn new(g: &CsrGraph, rev: &CsrGraph, dist: &[f32]) -> Junctions {
         let n = g.n;
-        let out = |v: u32| g.head[v as usize] as usize..g.head[v as usize + 1] as usize;
+        let mut sink = vec![false; n];
+        (0..g.m()).filter(|&k| dist[k] == 0.0).for_each(|k| sink[g.edge_to[k] as usize] = true);
+        let out = |v: u32| (g.head[v as usize] as usize..g.head[v as usize + 1] as usize).filter(|&k| dist[k] != 0.0);
         let into = |v: u32| rev.head[v as usize] as usize..rev.head[v as usize + 1] as usize;
         // A shape point only passes traffic on: from one neighbour to one
-        // other, in one direction or both. Edges without length lead to the
-        // sinks of `turns`.
+        // other, in one direction or both.
         let passes = |v: u32| {
-            let (o, i) = (out(v), into(v));
-            if o.len() != i.len() || !(1..=2).contains(&o.len()) || o.clone().any(|k| dist[k] == 0.0) {
+            let i = into(v);
+            let mut on = [NONE; 2];
+            let mut roads = 0;
+            for k in out(v) {
+                if let Some(x) = on.get_mut(roads) {
+                    *x = g.edge_to[k];
+                }
+                roads += 1;
+            }
+            if roads != i.len() || !(1..=2).contains(&roads) {
                 return false;
             }
-            let (a, b) = (&g.edge_to[o], &rev.edge_to[i]);
+            let (a, b) = (&on[..roads], &rev.edge_to[i]);
             if a.iter().chain(b).any(|&x| x == v) {
                 return false;
             }
@@ -39,7 +50,7 @@ impl Junctions {
                 _ => false,
             }
         };
-        let mut keep: Vec<bool> = (0..n as u32).map(|v| !passes(v)).collect();
+        let mut keep: Vec<bool> = (0..n as u32).map(|v| !sink[v as usize] && !passes(v)).collect();
         // A ring of road without any junction keeps one of its points.
         let mut met = vec![false; n];
         let follow = |u: u32, keep: &[bool], met: &mut [bool]| {
@@ -54,7 +65,7 @@ impl Junctions {
         };
         (0..n as u32).filter(|&u| keep[u as usize]).collect::<Vec<_>>().into_iter().for_each(|u| follow(u, &keep, &mut met));
         for v in 0..n {
-            if !keep[v] && !met[v] {
+            if !keep[v] && !met[v] && !sink[v] {
                 keep[v] = true;
                 follow(v as u32, &keep, &mut met);
             }
@@ -120,10 +131,15 @@ pub fn order(g: &CsrGraph, rev: &CsrGraph, dist: &[f32], coords: &[(f32, f32)]) 
     let mut new = vec![u32::MAX; g.n];
     let mut next = 0u32;
     let mut give = |v: u32, new: &mut [u32]| {
-        new[v as usize] = next;
-        next += 1;
+        let sink = (g.head[v as usize] as usize..g.head[v as usize + 1] as usize).find(|&k| dist[k] == 0.0);
+        for v in std::iter::once(v).chain(sink.map(|k| g.edge_to[k])) {
+            if new[v as usize] == NONE {
+                new[v as usize] = next;
+                next += 1;
+            }
+        }
     };
-    let out = |v: u32| g.head[v as usize] as usize..g.head[v as usize + 1] as usize;
+    let out = |v: u32| (g.head[v as usize] as usize..g.head[v as usize + 1] as usize).filter(|&k| dist[k] != 0.0);
     for i in 0..kept.len() {
         let u = kept[i].1;
         give(u, &mut new);
@@ -167,7 +183,8 @@ fn steps<'a>(net: &'a Net, open: &'a impl Fn(u32, u32) -> bool, at: u32, forward
     let g = if forward { &net.graph } else { &net.reverse };
     (g.head[at as usize] as usize..g.head[at as usize + 1] as usize).filter_map(move |k| {
         let (to, secs) = (g.edge_to[k], g.edge_w[k]);
-        let ok = secs.is_finite() && if forward { open(at, to) } else { open(to, at) };
+        // No way leads on through a sink.
+        let ok = secs.is_finite() && !(forward && net.dist[k] == 0.0) && if forward { open(at, to) } else { open(to, at) };
         ok.then(|| {
             let metres = if forward {
                 net.dist[k]
