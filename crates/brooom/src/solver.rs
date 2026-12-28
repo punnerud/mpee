@@ -510,6 +510,8 @@ fn solve_scalar_with_extra_global(
     // have their own thread-local cache; rayon will warm them as it spawns.
     crate::solution::eval_cache_invalidate();
     let lex_globals = !extra_globals.is_empty();
+    // The time limit counts from here.
+    let now = Instant::now();
 
     // Register solution-level (cross-route) constraints for this solve: a
     // max-vehicles cap, fairness balancing, and exactly-one-per-group whenever
@@ -563,6 +565,18 @@ fn solve_scalar_with_extra_global(
         }
     }
 
+    // The deterministic start, wanted in several places below. Made once, here,
+    // where it has all threads to itself — unless this whole solve is one of
+    // many tasks in the pool (a cluster), see `set_serial_probe`.
+    let first_plan = std::cell::OnceCell::new();
+    let first_plan = || -> &Solution {
+        first_plan.get_or_init(|| {
+            #[cfg(feature = "parallel")]
+            let _serial = rayon::current_thread_index().map(|_| SerialProbe::new());
+            greedy_insertion(problem, matrix)
+        })
+    };
+
     let tasks = problem.jobs.len() + 2 * problem.shipments.len();
     let patience = config.patience.map_or(usize::MAX, |p| p.saturating_mul(tasks.max(1)));
     let k = config.multi_start.max(1);
@@ -609,7 +623,7 @@ fn solve_scalar_with_extra_global(
     // separates the two (measured: tight R1/RC1 ≈ 4–6, wide R2/RC2 ≈ 17–33).
     // Override the threshold via BROOOM_HGS_MIN_ROUTELEN.
     let hgs_on = if hgs_candidate {
-        let g = greedy_insertion(problem, matrix);
+        let g = first_plan();
         let routes = g.routes.iter().filter(|r| !r.steps.is_empty()).count().max(1);
         let assigned: usize = g.routes.iter().map(|r| r.steps.len()).sum();
         let avg_route_len = assigned as f64 / routes as f64;
@@ -668,7 +682,6 @@ fn solve_scalar_with_extra_global(
     // cores), SEEDED with the ILS best. Phasing avoids the core starvation that
     // running both pools concurrently caused. Default 55% ILS / 45% HGS;
     // override the ILS share via BROOOM_HGS_SPLIT (e.g. "0.6").
-    let now = Instant::now();
     let full_deadline = config
         .time_limit_ms
         .map(|ms| now + std::time::Duration::from_millis(ms));
@@ -705,7 +718,7 @@ fn solve_scalar_with_extra_global(
     // R/RC at our ILS budget; see benchmarks/results.)
     let soft_on = config.soft_search.unwrap_or_else(|| problem_has_time_windows(problem));
     let soft_weights = if soft_on {
-        let ref_sol = greedy_insertion(problem, matrix);
+        let ref_sol = first_plan();
         let denom = (ref_sol.summary.travel_time + ref_sol.summary.service_time).max(1) as f64;
         let scale = (ref_sol.summary.cost / denom).max(1e-6);
         // λ high enough that no violation is ever beneficial on a feasible
@@ -729,8 +742,7 @@ fn solve_scalar_with_extra_global(
     // and keeps every rule, before the search bends any.
     let placed = if lahc_on && config.warm_start.is_none() && crate::ejection::applies(problem) {
         let share = config.time_limit_ms.map_or(5_000, |ms| ms / 2);
-        let start = greedy_insertion(problem, matrix);
-        crate::ejection::place_all(problem, matrix, granular.as_ref(), &start, now + std::time::Duration::from_millis(share))
+        crate::ejection::place_all(problem, matrix, granular.as_ref(), first_plan(), now + std::time::Duration::from_millis(share))
     } else {
         None
     };
@@ -743,7 +755,12 @@ fn solve_scalar_with_extra_global(
     // For each of K seeds: insertion → LS → ILS-kick loop. Best across all
     // attempts wins. With K=1 and ils_iters=0 this is the original baseline;
     // any larger setting trades wall time for cost.
+    let start = match &config.warm_start {
+        Some(ws) => ws,
+        None => placed.as_ref().unwrap_or_else(|| first_plan()),
+    };
     let solve_one = |seed: u64| -> Solution {
+        let _serial = SerialProbe::new();
         // Construction runs in HARD mode so each seed starts from a clean
         // feasible base (rayon may reuse a worker thread that left soft armed).
         crate::solution::set_soft_penalties(None);
@@ -783,11 +800,7 @@ fn solve_scalar_with_extra_global(
             // for seed=0. Other seeds keep their normal diversifying starts —
             // best-of-K then takes warm-start vs alternatives without ever
             // losing, so warm-start is strictly safe.
-            if let Some(ws) = config.warm_start.as_ref() {
-                ws.clone()
-            } else {
-                greedy_insertion(problem, matrix)
-            }
+            start.clone()
         } else {
             greedy_insertion_seeded(problem, matrix, seed)
         };
@@ -1246,6 +1259,22 @@ fn solve_scalar_with_extra_global(
     // (output rendering, callers) must see hard semantics.
     crate::solution::set_soft_penalties(None);
     best
+}
+
+/// While it lives, constructions on this thread keep to it: see
+/// [`crate::insertion::set_serial_probe`].
+struct SerialProbe(bool);
+
+impl SerialProbe {
+    fn new() -> Self {
+        Self(crate::insertion::set_serial_probe(true))
+    }
+}
+
+impl Drop for SerialProbe {
+    fn drop(&mut self) {
+        crate::insertion::set_serial_probe(self.0);
+    }
 }
 
 /// Prize-collecting improvement: replace a served job with an unassigned
@@ -1939,6 +1968,12 @@ pub fn kick<R: rand::Rng>(
     // Empirically: regret-3 ≥ regret-2 ≥ regret-1 (= cheapest-feasible) on
     // CVRPTW (Potvin & Rousseau 1993).
     while !pulled.is_empty() {
+        if crate::local_search::ls_deadline_hit() {
+            // Out of time. A plan with stops left out loses to the one it was
+            // made from.
+            sol.unassigned.append(&mut pulled);
+            break;
+        }
         let mut scored: Vec<(f64, usize, usize, usize)> = Vec::new();
         for (idx, &t) in pulled.iter().enumerate() {
             let mut best: Option<(usize, usize, f64)> = None;
