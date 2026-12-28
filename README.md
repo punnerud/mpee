@@ -520,11 +520,11 @@ Greater London, one request at a time, 4 processors:
 
 | | OSRM 6.0 | MPEE |
 |---|--:|--:|
-| Making the map | 128 s | **20 s** |
-| `route` | 1.12 ms | **0.53 ms** |
-| `trip`, 9 places | 11.8 ms | **6.6 ms** |
-| `table` 100 × 100 | 37.7 ms | **8.6 ms** |
-| `route`, 10 stops far apart | **6.3 ms** | 7.7 ms |
+| Making the map | 92 s | **14 s** |
+| `route` | 0.79 ms | **0.35 ms** |
+| `trip`, 9 places | 9.5 ms | **4.8 ms** |
+| `table` 100 × 100 | 28.5 ms | **6.4 ms** |
+| `route`, 10 stops far apart | 5.6 ms | 5.7 ms |
 | Map on disk | **261 MB** | 392 MB |
 
 **Traffic.** MPEE has no traffic data of its own, but routes, tables and plans
@@ -568,8 +568,8 @@ Oslo–Munich, 1542 km, takes 1.2 ms; Kirkenes–Freiburg, 3265 km, 2.7 ms. Amon
 end in both maps, none got slower and none was lost; 59,000 Norwegian ones got
 more than a minute faster, through Sweden or Finland.
 <sub>Self-reported, one machine (Apple M3 Pro) under other load. Building takes
-the memory: 5.5 GB for Norway, and joining these five peaked at 29 GB, of
-which 13 GB at a time in memory, and took 33 minutes. A continent
+the memory: 5.5 GB for Norway, and joining these five peaked at 19 GB, of
+which 18 GB at a time in memory, and took 19 minutes. A continent
 needs a bigger machine than that; the planet has not been tried.</sub>
 
 ## Install (Python / CLI)

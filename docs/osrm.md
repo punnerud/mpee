@@ -114,18 +114,20 @@ nothing else running), as anyone can
 
 | Request | OSRM | MPEE | OSRM, CPU | MPEE, CPU |
 |---|--:|--:|--:|--:|
-| `nearest` | 0.28 | **0.15** | 0.20 | 0.02 |
-| `route`, no geometry | 0.88 | **0.44** | 0.78 | 0.33 |
-| `route`, default | 1.12 | **0.53** | 1.02 | 0.40 |
-| `route`, steps and full geometry | 3.61 | **2.78** | 2.55 | 1.58 |
-| `route`, 3 alternatives | 1.77 | **1.25** | 1.93 | 1.17 |
-| `route`, 10 stops far apart | **6.31** | 7.69 | 6.13 | 7.70 |
-| `route`, 10 stops near each other | 2.87 | **1.83** | 2.83 | 1.73 |
-| `trip`, 9 places | 11.76 | **6.55** | 11.60 | 6.43 |
-| `table` 10 × 10 | 3.48 | **2.16** | 3.33 | 2.20 |
-| `table` 100 × 100 | 37.70 | **8.59** | 35.25 | 14.33 |
+| `nearest` | 0.15 | **0.07** | 0.13 | 0.02 |
+| `route`, no geometry | 0.66 | **0.31** | 0.62 | 0.25 |
+| `route`, default | 0.79 | **0.35** | 0.73 | 0.28 |
+| `route`, steps and full geometry | 2.47 | **1.87** | 1.82 | 1.20 |
+| `route`, 3 alternatives | 1.32 | **0.88** | 1.53 | 0.83 |
+| `route`, 10 stops far apart | 5.56 | 5.72 | 5.37 | 5.67 |
+| `route`, 10 stops near each other | 2.30 | **1.31** | 2.33 | 1.30 |
+| `trip`, 9 places | 9.51 | **4.83** | 9.37 | 4.73 |
+| `table` 10 × 10 | 2.69 | **1.40** | 2.63 | 1.43 |
+| `table` 100 × 100 | 28.50 | **6.39** | 27.17 | 10.17 |
 
-Making the map took 128 s and 868 MB with OSRM, 20 s and 1004 MB with MPEE.
+Making the map took 92 s and 873 MB with OSRM, 14 s and 930 MB with MPEE. The
+machines differ from run to run; in the one before, stops far apart took MPEE a
+fifth longer than OSRM, and the rest came out the same way as here.
 
 About the traces in the first table:
 The traces follow real routes, a fix every 25 to 40 m with 5 m of noise. Both
