@@ -8,8 +8,8 @@ use std::collections::HashMap;
 /// Write `<map>.pp`, `.streets` and `.ch` for straight roads between nodes
 /// given by OSM id. `at` is where a node is, in degrees; `road` how fast one
 /// drives there (m/s) and whether also back; the `banned` turns are left out
-/// where the map lacks a node.
-pub fn write_map(map: &str, roads: &[(i64, i64)], at: impl Fn(i64) -> (f64, f64), road: impl Fn(i64, i64) -> (f32, bool), banned: &[[i64; 3]]) {
+/// where the map lacks a node. `turn_delay` is the profile's.
+pub fn write_map(map: &str, roads: &[(i64, i64)], at: impl Fn(i64) -> (f64, f64), road: impl Fn(i64, i64) -> (f32, bool), banned: &[[i64; 3]], turn_delay: Option<f32>) {
     let mut st = Parsed::default();
     let mut ids: HashMap<i64, u32> = HashMap::new();
     let mut coords = Vec::new();
@@ -40,7 +40,8 @@ pub fn write_map(map: &str, roads: &[(i64, i64)], at: impl Fn(i64) -> (f64, f64)
     }
     let banned: Vec<Vec<u32>> =
         banned.iter().filter_map(|t| t.iter().map(|id| ids.get(id).copied()).collect()).collect();
-    let expanded = crate::turns::expand(coords.len(), &edges, &vec![false; edges.len()], &Default::default(), &banned, crate::turns::MAX_DETOUR_S);
+    let delay = turn_delay.map(|most| crate::turns::Delay { most, left_hand: false, pos: &st.pos });
+    let expanded = crate::turns::expand(coords.len(), &edges, &vec![false; edges.len()], &Default::default(), &banned, crate::turns::MAX_DETOUR_S, delay.as_ref());
     for &b in &expanded.base[coords.len()..] {
         coords.push(coords[b as usize]);
     }

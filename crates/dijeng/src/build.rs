@@ -44,16 +44,28 @@ pub struct BuildResult {
 
 /// RAII guard that redirects this process's stdout to /dev/null while alive,
 /// used to silence the engine's progress `println!`s when `progress=false`.
-/// A no-op when `active` is false.
+/// A no-op when `active` is false. Stdout is the whole process's, so of several
+/// at once the first turns it off and the last one back on.
 struct StdoutSilencer {
-    saved_fd: Option<i32>,
+    active: bool,
 }
+
+/// How many are silent now, and the real stdout meanwhile.
+static SILENT: std::sync::Mutex<(usize, Option<i32>)> = std::sync::Mutex::new((0, None));
 
 impl StdoutSilencer {
     fn new(active: bool) -> Self {
-        if !active {
-            return Self { saved_fd: None };
+        if active {
+            let mut silent = SILENT.lock().unwrap_or_else(|e| e.into_inner());
+            if silent.0 == 0 {
+                silent.1 = Self::redirect();
+            }
+            silent.0 += 1;
         }
+        Self { active }
+    }
+
+    fn redirect() -> Option<i32> {
         // Flush Rust's stdout buffer first so nothing already queued leaks.
         use std::io::Write;
         let _ = std::io::stdout().flush();
@@ -61,22 +73,32 @@ impl StdoutSilencer {
             let saved = libc::dup(1);
             let null: &[u8] = if cfg!(windows) { b"NUL\0" } else { b"/dev/null\0" };
             let devnull = libc::open(null.as_ptr() as *const libc::c_char, libc::O_WRONLY);
-            if saved >= 0 && devnull >= 0 {
+            let done = saved >= 0 && devnull >= 0;
+            if done {
                 libc::dup2(devnull, 1);
-                libc::close(devnull);
-                return Self { saved_fd: Some(saved) };
             }
-            if saved >= 0 {
+            if devnull >= 0 {
+                libc::close(devnull);
+            }
+            if !done && saved >= 0 {
                 libc::close(saved);
             }
+            done.then_some(saved)
         }
-        Self { saved_fd: None }
     }
 }
 
 impl Drop for StdoutSilencer {
     fn drop(&mut self) {
-        if let Some(saved) = self.saved_fd {
+        if !self.active {
+            return;
+        }
+        let mut silent = SILENT.lock().unwrap_or_else(|e| e.into_inner());
+        silent.0 -= 1;
+        if silent.0 > 0 {
+            return;
+        }
+        if let Some(saved) = silent.1.take() {
             use std::io::Write;
             let _ = std::io::stdout().flush();
             unsafe {
@@ -625,4 +647,24 @@ pub(crate) fn save_map(
     }
 
     Ok((net.graph.n, net.graph.m()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::StdoutSilencer;
+
+    #[test]
+    fn stdout_comes_back_after_overlapping_silences() {
+        let same = || unsafe {
+            let mut s: libc::stat = std::mem::zeroed();
+            libc::fstat(1, &mut s);
+            (s.st_dev, s.st_ino, s.st_rdev)
+        };
+        let before = same();
+        let a = StdoutSilencer::new(true);
+        let b = StdoutSilencer::new(true);
+        drop(a);
+        drop(b);
+        assert_eq!(same(), before);
+    }
 }

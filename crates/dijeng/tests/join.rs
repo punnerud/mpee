@@ -22,7 +22,16 @@ fn main_roads() -> Vec<(i64, i64)> {
 
 #[test]
 fn halves_joined_answer_as_the_whole() {
-    let dir = std::env::temp_dir().join(format!("mpee-join-{}", std::process::id()));
+    check(None);
+}
+
+#[test]
+fn also_when_turns_take_time() {
+    check(Some(7.5));
+}
+
+fn check(turn_delay: Option<f32>) {
+    let dir = std::env::temp_dir().join(format!("mpee-join-{}-{}", std::process::id(), turn_delay.is_some()));
     std::fs::create_dir_all(&dir).unwrap();
     let roads = main_roads();
     let column = |v: i64| v as usize % SIDE;
@@ -37,7 +46,7 @@ fn halves_joined_answer_as_the_whole() {
             // Metres per second, uneven, and one-way here and there.
             let v = 8.0 + ((a * 31 + b * 17) % 13) as f32;
             (v, (a * 7 + b) % 9 != 0)
-        }, &banned);
+        }, &banned, turn_delay);
         map
     };
     let whole = build("whole", &|_| true);
