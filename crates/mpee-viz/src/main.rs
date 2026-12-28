@@ -44,7 +44,8 @@ struct Args {
 }
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
-const SENTINEL_I32: i32 = 7 * 24 * 60 * 60;
+/// Seconds or metres where there is no road: the solver turns such a leg down.
+const SENTINEL_I32: i32 = brooom::matrix::NO_ROUTE.0;
 
 // -------------------------------------------------------------------------
 // Shared state. Solver thread writes; HTTP handlers read.

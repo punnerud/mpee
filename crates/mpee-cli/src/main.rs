@@ -933,7 +933,8 @@ fn cmd_solve(
 /// seconds (or 7 days × 1 m/s in metres). Large enough that the solver
 /// avoids the cell when any finite alternative exists, but small enough
 /// not to dominate aggregate cost when one accidentally lands in a route.
-const SENTINEL_I32: i32 = 7 * 24 * 60 * 60; // 604_800
+/// Seconds or metres where there is no road: the solver turns such a leg down.
+const SENTINEL_I32: i32 = brooom::matrix::NO_ROUTE.0;
 
 fn narrow_pos_i32(v: &f32) -> i32 {
     let v = *v;
@@ -1091,4 +1092,16 @@ fn print_summary(
         }
     }
     eprintln!("───────────────────────────────────────────────────────────");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Metres go through here too: Oslo to Tromsø is 1,600 km.
+    #[test]
+    fn long_ways_are_kept_and_no_way_is_none() {
+        assert_eq!(narrow_pos_i32(&1_603_175.3), 1_603_175);
+        assert_eq!(narrow_pos_i32(&f32::INFINITY), brooom::matrix::NO_ROUTE.0);
+    }
 }

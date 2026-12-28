@@ -49,6 +49,7 @@ jobs:
           maturin build --release --out dist --manifest-path crates/mpee-py/Cargo.toml
           pip install --no-index --find-links dist mpee
           python crates/mpee-py/tests/osrm_smoke.py monaco.osrm
+          python crates/mpee-py/tests/times_smoke.py
   wasm:
     runs-on: ubuntu-latest
     steps:

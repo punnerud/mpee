@@ -15,10 +15,7 @@
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::matrix::{per_origin_fetch, CellRequest, CellResponse, CellSource, Matrix, MatrixSource};
-
-/// Where there is no road: far longer than any route may be.
-const NO_ROUTE: (i32, i32) = (10_000_000, 100_000_000);
+use crate::matrix::{per_origin_fetch, CellRequest, CellResponse, CellSource, Matrix, MatrixSource, NO_ROUTE};
 
 /// Routes API client. `mode` is "driving" | "walking" | "bicycling".
 #[derive(Debug, Clone)]

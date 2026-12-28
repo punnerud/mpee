@@ -652,7 +652,8 @@ are not understood, and the plain tag holds instead.
   authorities' DATEX II feeds (`--live-from`; the Netherlands' is open to all), from
   your own vehicles' positions and from a file of speeds
   ([how](docs/osrm.md#traffic-from-road-authorities)). It counts in routes and N×N
-  alike. For plans, travel times with traffic can be bought from Google. The
+  alike. For plans, travel times with traffic can be bought from Google, or come from any
+  other service ([`mpee.solve`](crates/mpee-py/README.md#travel-times-from-another-service)). The
   [matrix broker](#cost-aware-matrix-broker--pay-only-for-the-cells-you-use) can
   learn a day of it and replay it.
 - **Turns** cost no time of their own unless the profile says so, with

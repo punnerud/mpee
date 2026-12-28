@@ -72,6 +72,9 @@ impl Matrix {
     }
 }
 
+/// Seconds and metres where there is no road: what `evaluate_route` turns down.
+pub const NO_ROUTE: (i32, i32) = (100_000_000, 100_000_000);
+
 #[inline]
 fn narrow_i32(v: i64) -> i32 {
     v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
@@ -206,11 +209,11 @@ impl OsrmClient {
                 .and_then(|d| d.into_iter().next())
                 .ok_or_else(|| Error::Http("OSRM missing durations row".into()))?;
             for c in row {
-                dur.push(narrow_i32(c.unwrap_or(0.0).round() as i64));
+                dur.push(c.map_or(NO_ROUTE.0, |v| narrow_i32(v.round() as i64)));
             }
             if let Some(drow) = resp.distances.and_then(|d| d.into_iter().next()) {
                 for c in drow {
-                    dist.push(narrow_i32(c.unwrap_or(0.0).round() as i64));
+                    dist.push(c.map_or(NO_ROUTE.1, |v| narrow_i32(v.round() as i64)));
                 }
             }
         }
@@ -362,14 +365,14 @@ impl MatrixSource for OsrmClient {
                 return Err(Error::Http("OSRM duration row width mismatch".into()));
             }
             for cell in row {
-                durations.push(narrow_i32(cell.unwrap_or(0.0).round() as i64));
+                durations.push(cell.map_or(NO_ROUTE.0, |v| narrow_i32(v.round() as i64)));
             }
         }
         let distances = resp.distances.map(|dist| {
             dist.iter()
                 .flat_map(|row| {
                     row.iter()
-                        .map(|c| narrow_i32(c.unwrap_or(0.0).round() as i64))
+                        .map(|c| c.map_or(NO_ROUTE.1, |v| narrow_i32(v.round() as i64)))
                 })
                 .collect::<Vec<i32>>()
         });

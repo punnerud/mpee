@@ -28,7 +28,8 @@ use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
 use std::sync::{Arc, RwLock};
 
-const SENTINEL_I32: i32 = 7 * 24 * 60 * 60;
+/// Seconds or metres where there is no road: the solver turns such a leg down.
+const SENTINEL_I32: i32 = brooom::matrix::NO_ROUTE.0;
 
 // -------------------------------------------------------------------------
 // Shared state — exactly the same shape as mpee-viz's AppState.
@@ -1225,6 +1226,7 @@ impl Router {
     }
 }
 
+mod times;
 mod osrm;
 
 #[pymodule]
@@ -1232,6 +1234,7 @@ fn _mpee(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Engine>()?;
     m.add_class::<Router>()?;
     osrm::register(m)?;
+    m.add_function(wrap_pyfunction!(times::solve_with, m)?)?;
     Ok(())
 }
 
