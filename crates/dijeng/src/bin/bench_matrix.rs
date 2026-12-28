@@ -23,7 +23,6 @@ use std::fs::File;
 use std::io::BufWriter;
 
 use dijeng::binary_table::{BinaryTableWriter, CellDtype, WriterConfig};
-use dijeng::budget::{fmt_bytes, plan_for_budget_with_n_src, MatrixBudget};
 use dijeng::cache_ch;
 use dijeng::cache_pp;
 use dijeng::ch;
@@ -69,9 +68,9 @@ fn main() -> std::io::Result<()> {
             other => eprintln!("unknown flag '{other}' — try pad64 / crc32"),
         }
     }
-    // 9th arg: hard memory cap in MB. 0 = no cap (use existing chunk_arg /
-    // auto). When set, overrides `chunk` and runs the matrix inside a
-    // sized rayon thread pool so the budget is actually enforced.
+    // 9th arg: memory cap in MB. When set, the matrix is made the way every
+    // program here makes it, `RoutingService` with that budget, between the
+    // same places; `chunk`, `order` and the binary output don't apply.
     let budget_mb: u64 = std::env::args()
         .nth(9)
         .unwrap_or_else(|| "0".to_string())
@@ -92,10 +91,8 @@ fn main() -> std::io::Result<()> {
             format!("data/england.osm.pbf{suffix}.pp"),
             format!("data/england.osm.pbf{suffix}.ch"),
         ),
-        other => {
-            eprintln!("Unknown dataset '{other}'.");
-            std::process::exit(1);
-        }
+        // Any other map, by the name its files start with.
+        map => (format!("{map}{suffix}.pp"), format!("{map}{suffix}.ch")),
     };
 
     println!("[bench_matrix] dataset={dataset} profile={}", profile.name());
@@ -127,12 +124,14 @@ fn main() -> std::io::Result<()> {
         // Random k srcs and k dsts (CH-internal IDs).
         let mut rng = Rng(20260509 ^ k as u64);
         let mut srcs_csr: Vec<u32> = Vec::with_capacity(k);
+        let mut dsts_csr: Vec<u32> = Vec::with_capacity(k);
         let mut srcs = Vec::with_capacity(k);
         let mut dsts = Vec::with_capacity(k);
         for _ in 0..k {
             let s_csr = candidates[rng.range(candidates.len() as u32) as usize];
             let d_csr = candidates[rng.range(candidates.len() as u32) as usize];
             srcs_csr.push(s_csr);
+            dsts_csr.push(d_csr);
             srcs.push(h.perm[s_csr as usize]);
             dsts.push(h.perm[d_csr as usize]);
         }
@@ -157,43 +156,15 @@ fn main() -> std::io::Result<()> {
             (0..k as u32).collect()
         };
 
+        if budget_mb > 0 {
+            through_the_service(&pp_path, &ch_path, &pp.coords, &srcs_csr, &dsts_csr, budget_mb)?;
+            continue;
+        }
+
         // Pick mode:
-        //   budget_mb > 0 → run the planner, pick (threads, chunk) for the cap
-        //   chunk_arg > 0 → manual chunk (default thread pool)
+        //   chunk_arg > 0 → manual chunk
         //   else → auto: in-memory below 30k, chunked at-or-above
-        // For peak-RAM estimation: matrix_with_dist_chunked always allocates
-        // f32 internally (8 bytes per cell, dual-channel). The binary
-        // writer's on-disk dtype doesn't affect compute-time memory.
-        let bytes_per_cell = 8;
-        let _ = bin_dtype;
-        let mut plan_threads: Option<usize> = None;
-        let chunk = if budget_mb > 0 {
-            let budget = MatrixBudget {
-                max_bytes: budget_mb * 1024 * 1024,
-                graph_n: h.graph_fwd.n as u32,
-                bytes_per_output_cell: bytes_per_cell,
-            };
-            let plan = plan_for_budget_with_n_src(&budget, k as u32, k as u32);
-            println!(
-                "  [budget] cap={} MB → plan: threads={} chunk={} (est peak {}: \
-                 thread={}, chunk={}, bucket={}, overhead={})",
-                budget_mb,
-                plan.n_threads,
-                plan.chunk_size,
-                fmt_bytes(plan.estimated_peak_bytes),
-                fmt_bytes(plan.breakdown.thread_state),
-                fmt_bytes(plan.breakdown.chunk_state),
-                fmt_bytes(plan.breakdown.bucket_state),
-                fmt_bytes(plan.breakdown.working_overhead),
-            );
-            if plan.estimated_peak_bytes > budget.max_bytes {
-                eprintln!(
-                    "  [budget] WARNING: planner could not fit; running smallest viable config"
-                );
-            }
-            plan_threads = Some(plan.n_threads);
-            plan.chunk_size
-        } else if chunk_arg > 0 {
+        let chunk = if chunk_arg > 0 {
             chunk_arg
         } else if k >= 30000 {
             (k / 10).max(2000) // 10 batches by default
@@ -273,19 +244,7 @@ fn main() -> std::io::Result<()> {
                     },
                 );
             };
-            // If a thread-cap came out of the planner, run inside a sized
-            // rayon pool — this is how we actually enforce the budget.
-            if let Some(t) = plan_threads {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(t)
-                    .build()
-                    .expect("build rayon pool");
-                pool.install(|| {
-                    run_chunked(&mut finite_dur, &mut sum_dur, &mut sum_dist, &mut bin_writer);
-                });
-            } else {
-                run_chunked(&mut finite_dur, &mut sum_dur, &mut sum_dist, &mut bin_writer);
-            }
+            run_chunked(&mut finite_dur, &mut sum_dur, &mut sum_dist, &mut bin_writer);
             if let Some(w) = bin_writer.take() {
                 let crc = w.finish()?;
                 println!("  [bin] wrote {} (crc={:08x})", bin_path, crc);
@@ -307,5 +266,41 @@ fn main() -> std::io::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+/// Finding the places on the map is part of the time.
+fn through_the_service(
+    pp: &str,
+    ch: &str,
+    coords: &[(f32, f32)],
+    srcs: &[u32],
+    dsts: &[u32],
+    budget_mb: u64,
+) -> std::io::Result<()> {
+    use rayon::prelude::*;
+    let svc = dijeng::routing::RoutingService::open(pp.as_ref(), Some(ch.as_ref()))?;
+    let at = |nodes: &[u32]| nodes.iter().map(|&v| coords[v as usize]).collect::<Vec<_>>();
+    let (srcs, dsts) = (at(srcs), at(dsts));
+    let t = Instant::now();
+    let (mut found, mut secs, mut metres) = (0usize, 0.0f64, 0.0f64);
+    svc.matrix_with_distance_budgeted(&srcs, &dsts, budget_mb, |_, _, dur, dist| {
+        let part = dur.par_chunks(1 << 16).zip(dist.par_chunks(1 << 16)).map(|(dur, dist)| {
+            let there = dur.iter().zip(dist).filter(|c| c.0.is_finite());
+            there.fold((0, 0.0, 0.0), |s, (&d, &m)| (s.0 + 1, s.1 + d as f64, s.2 + m as f64))
+        });
+        let (n, d, m) = part.reduce(|| (0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+        (found, secs, metres) = (found + n, secs + d, metres + m);
+    });
+    let (wall, cells, n) = (t.elapsed().as_secs_f64(), srcs.len() * dsts.len(), found.max(1) as f64);
+    println!(
+        "{}x{} [service, budget={budget_mb} MB]: {wall:.2} s ({:.0} cells/s), finite {:.1}%, avg dur={:.0}s dist={:.0}m",
+        srcs.len(),
+        dsts.len(),
+        cells as f64 / wall,
+        100.0 * found as f64 / cells as f64,
+        secs / n,
+        metres / n
+    );
     Ok(())
 }

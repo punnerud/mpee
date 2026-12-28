@@ -78,11 +78,9 @@ To find your laptop IP on macOS: `ipconfig getifaddr en0`.
 - **Coloured dots** — every assigned stop, coloured by vehicle. Hue is
   picked deterministically via golden-ratio stride so neighbouring
   routes don't share a colour.
-- **Coloured lines** — the visiting order of each route, straight-line
-  segments from depot → stop 1 → stop 2 → … → depot. (Real
-  road-following polylines are a follow-up — they require running
-  `dijeng::ch::query_with_path` for each consecutive pair, which is
-  cheap individually but adds payload weight to the JSON bundle.)
+- **Coloured lines** — the roads each route takes, from the depot and back.
+  With more than 5000 stops (500 while the routes still change) they are
+  straight lines between the stops.
 - **Red dots** (toggleable) — unassigned jobs, if any.
 
 Tapping a stop opens a popup with the job ID, the vehicle that serves

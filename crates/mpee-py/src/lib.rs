@@ -942,8 +942,10 @@ impl Router {
     /// `max_vehicles`, `fairness_weight` + `fairness_metric` ("duration"/"load"),
     /// `use_gpu`, `time_limit_s`, `objective` (`"scalar"` | `"lexicographic"` | a
     /// list of level names) and `dimensions` (list of dicts in the JSON
-    /// `options.dimensions` schema). (Top-level `shipments` are not yet routed by
-    /// this binding — model each half as a job, or use the Rust API.)
+    /// `options.dimensions` schema). Top-level `shipments` (`{"amount": [1],
+    /// "pickup": {id, location, …}, "delivery": {…}}`) are picked up and
+    /// delivered by one vehicle, in that order; `type` on a stop tells which
+    /// it is, and pairs left out are in `unassigned_shipments`.
     ///
     /// Locations carry `[lon, lat]` coords and
     /// are snapped + turned into a routing matrix here. Returns a dict with
@@ -975,18 +977,6 @@ impl Router {
         } else {
             Some(brooom::DimensionGuard::install(dims))
         };
-
-        // The Python binding routes only `jobs` (it snaps/indexes jobs + vehicle
-        // depots, and the result builder surfaces job stops). Top-level VROOM
-        // `shipments` are supported by the Rust core but not yet wired through
-        // this binding — error loudly rather than silently dropping them.
-        if !problem.shipments.is_empty() {
-            return Err(PyRuntimeError::new_err(
-                "shipments (paired pickup→delivery) aren't yet routed by the Python solve(); \
-                 model each half as a job for now, or use the brooom Rust API which supports \
-                 shipments natively",
-            ));
-        }
 
         let fairness_metric = match fairness_metric {
             "load" => brooom::FairnessMetric::Load,
@@ -1067,7 +1057,8 @@ impl Router {
                 // so run the propagation pre-pass here too when enabled.
                 if cfg.propagate {
                     let soft = cfg.soft_search.unwrap_or_else(|| {
-                        problem.jobs.iter().any(|j| {
+                        let pairs = problem.shipments.iter().flat_map(|s| [&s.pickup, &s.delivery]);
+                        problem.jobs.iter().chain(pairs).any(|j| {
                             j.time_windows.iter().any(|w| w != &brooom::problem::TimeWindow::FOREVER)
                         })
                     });
@@ -1092,8 +1083,15 @@ impl Router {
             let (mut td, mut tt) = (0i64, 0i64);
             let mut prev = start_mi;
             for (order, step) in r.steps.iter().enumerate() {
-                let jidx = match step { brooom::solution::TaskRef::Job(j) => *j, _ => continue };
-                let mi = ji[jidx];
+                let pair = |s: usize| problem.jobs.len() + 2 * s;
+                let (kind, job, mi) = match step {
+                    brooom::solution::TaskRef::Job(j) => ("job", &problem.jobs[*j], ji[*j]),
+                    brooom::solution::TaskRef::Pickup(s) => ("pickup", &problem.shipments[*s].pickup, ji[pair(*s)]),
+                    brooom::solution::TaskRef::Delivery(s) => {
+                        ("delivery", &problem.shipments[*s].delivery, ji[pair(*s) + 1])
+                    }
+                    _ => continue,
+                };
                 if let Some(p) = prev {
                     td += dist_i[p * n + mi] as i64;
                     tt += dur_i[p * n + mi] as i64;
@@ -1102,7 +1100,8 @@ impl Router {
                 let (la, lo) = snapped[mi];
                 let sd = PyDict::new_bound(py);
                 sd.set_item("order", order)?;
-                sd.set_item("job_id", problem.jobs[jidx].id)?;
+                sd.set_item("job_id", job.id)?;
+                sd.set_item("type", kind)?;
                 sd.set_item("lat", la)?;
                 sd.set_item("lon", lo)?;
                 stops_list.append(sd)?;
@@ -1149,6 +1148,16 @@ impl Router {
         out.set_item("total_duration_min", grand_t as f64 / 60.0)?;
         out.set_item("unassigned", unassigned)?;
         out.set_item("unassigned_detail", unassigned_detail)?;
+        let left = PyList::empty_bound(py);
+        for t in &sol.unassigned {
+            if let brooom::solution::TaskRef::Pickup(s) = t {
+                let pair = PyDict::new_bound(py);
+                pair.set_item("pickup_id", problem.shipments[*s].pickup.id)?;
+                pair.set_item("delivery_id", problem.shipments[*s].delivery.id)?;
+                left.append(pair)?;
+            }
+        }
+        out.set_item("unassigned_shipments", left)?;
         out.set_item("solve_s", solve_s)?;
         Ok(out)
     }
@@ -1485,11 +1494,12 @@ fn solve_in_process(args: &SolverArgs, state: &Arc<RwLock<AppState>>) -> anyhow:
         // time on top of an identical brooom output.
         let warm_next = pub_sol.clone();
 
-        let bundle = build_dataset(
+        let mut bundle = build_dataset(
             &problem, &pub_sol, &matrix, &kept_jobs_latlon,
             (depot_lat, depot_lon), &dropped_job_ids, &args.region,
             iter, sol.summary.cost, solve_start.elapsed().as_secs_f64(), is_final,
         );
+        draw_roads(&mut bundle, &svc);
         let json = serde_json::to_string(&bundle).unwrap_or_default();
         let summary = format!(
             "{} routes · {} stops · {:.1} km · cost {:.0}{}",
@@ -1953,7 +1963,8 @@ fn collect_coords(
         vs.push(s); ve.push(e);
     }
     let mut ji = Vec::with_capacity(problem.jobs.len());
-    for j in &problem.jobs {
+    let pairs = problem.shipments.iter().flat_map(|s| [&s.pickup, &s.delivery]);
+    for j in problem.jobs.iter().chain(pairs) {
         let c = j.location.coord.ok_or_else(|| anyhow::anyhow!("job {} missing coord", j.id))?;
         ji.push(push(&mut coords, c));
     }
@@ -1973,9 +1984,11 @@ fn rebind_to_indices(
             end.coord = None; end.index = Some(idx);
         }
     }
-    for (j, job) in problem.jobs.iter_mut().enumerate() {
+    // The pairs come after the jobs, a pickup and its delivery together.
+    let pairs = problem.shipments.iter_mut().flat_map(|s| [&mut s.pickup, &mut s.delivery]);
+    for (job, &idx) in problem.jobs.iter_mut().chain(pairs).zip(kept_job_indices) {
         job.location.coord = None;
-        job.location.index = Some(kept_job_indices[j]);
+        job.location.index = Some(idx);
     }
 }
 
@@ -2014,6 +2027,9 @@ struct VehicleOut {
     id: u64, color: String, n_stops: usize,
     duration_s: i64, distance_m: i64,
     stops: Vec<StopOut>,
+    /// The roads driven, `(lat, lon)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<Vec<(f32, f32)>>,
 }
 #[derive(Serialize)]
 struct StopOut {
@@ -2027,6 +2043,24 @@ struct StopOut {
 }
 #[derive(Serialize)]
 struct JobPoint { job_id: u64, lat: f32, lon: f32 }
+
+/// Up to this many stops the map gets the roads driven; beyond, straight lines.
+const MAX_STOPS_WITH_ROADS: usize = 5_000;
+
+/// The roads between the stops of every route. (The page leaves the way from
+/// and to the depot out.)
+fn draw_roads(data: &mut Dataset, svc: &dijeng::routing::RoutingService) {
+    // While the routes still change, only what takes a moment.
+    if data.total_stops > if data.is_final { MAX_STOPS_WITH_ROADS } else { MAX_STOPS_WITH_ROADS / 10 } {
+        return;
+    }
+    for v in &mut data.vehicles {
+        let places: Vec<(f32, f32)> = v.stops.iter().map(|s| (s.lat, s.lon)).collect();
+        // Leg by leg, as the matrix the plan is made from.
+        let legs: Option<Vec<_>> = places.windows(2).map(|p| svc.route(p[0].0, p[0].1, p[1].0, p[1].1)).collect();
+        v.line = legs.map(|legs| legs.into_iter().flat_map(|l| l.geometry).collect());
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn build_dataset(
@@ -2100,7 +2134,7 @@ fn build_dataset(
         let color = format!("hsl({:.0},75%,45%)", hue);
         vehicles_out.push(VehicleOut {
             id: vh.id, color, n_stops: stops.len(),
-            duration_s: route_dur, distance_m: route_dist, stops,
+            duration_s: route_dur, distance_m: route_dist, stops, line: None,
         });
     }
 

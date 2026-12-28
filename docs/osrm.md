@@ -154,7 +154,8 @@ estimate, and the estimates differ a little.
   [`.profile` file](profiles/), measured speeds in `--segment-speed-file`.
 - `weight` is the duration, and `weight_name` says `duration`.
 - Directions follow simpler rules, so some steps are split or worded otherwise.
-- Conditional restrictions (`:conditional`) are not used.
+- Conditional restrictions (`:conditional`) count only with a `.profile` file that
+  says when: `at = Tu 08:00`. `--parse-conditional-restrictions` does nothing.
 - `match` can report other `alternatives_count`s and `confidence`s.
 - Hints are only good for the map and the program that made them.
 

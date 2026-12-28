@@ -12,7 +12,7 @@ on:
         description: Where to draw places from (lon,lat,lon,lat)
         default: "-0.45,51.32,0.2,51.66"
   pull_request:
-    paths: [benchmarks/osrm/**, .github/workflows/benchmark.yml]
+    paths: [benchmarks/osrm/**, crates/dijeng/src/bin/bench_matrix.rs, .github/workflows/benchmark.yml]
 
 permissions:
   contents: read
@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p mpee-osrm
+      - run: cargo build --release --locked -p mpee-osrm -p dijeng --bins
       - name: OSRM, as its makers build it
         run: |
           sudo apt-get update -q && sudo apt-get install -yq libtbb12 libtbbmalloc2
@@ -53,3 +53,14 @@ jobs:
           python3 benchmarks/osrm/compare.py work/*.osm.pbf --osrm "$osrm/lib/binding_napi_v8" \
             --profile "$osrm/profiles/car.lua" --mpee target/release --work work --bbox="$BBOX" --rounds 60 |
             tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Large matrices
+        shell: bash
+        run: |
+          { echo "### Matrices of time and distance between random junctions, within 500 MB"
+            echo '```'
+            for n in 5000 10000 50000; do
+              /usr/bin/time -f '    %U s of processor time, %M kB at most' \
+                target/release/bench_matrix work/mpee/map.osrm car $n 0 random "" f32 "" 500 2>&1 | grep -E "service|processor"
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

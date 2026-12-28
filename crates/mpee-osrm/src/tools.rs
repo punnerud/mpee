@@ -185,7 +185,7 @@ fn extract(args: Vec<String>) -> Outcome {
         ("threads", 't', true, "Number of threads to use"),
         ("small-component-size", ' ', true, "Accepted, has no effect"),
         ("with-osm-metadata", ' ', false, "Accepted, has no effect"),
-        ("parse-conditional-restrictions", ' ', false, "Accepted; conditional restrictions are not used"),
+        ("parse-conditional-restrictions", ' ', false, "Accepted, has no effect: put `at = Tu 08:00` in a .profile file"),
         ("location-dependent-data", ' ', true, "Accepted, has no effect: the side of the road is found in the map"),
         ("disable-location-cache", ' ', false, "Accepted, has no effect"),
     ];
