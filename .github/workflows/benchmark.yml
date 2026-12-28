@@ -1,4 +1,4 @@
-# MPEE and OSRM side by side on a machine that is nobody's: the tables are in
+# MPEE beside OSRM, and beside PyVRP, on a machine that is nobody's: the tables are in
 # the summary of every run. Start one under Actions, or change what is here.
 name: Benchmark
 
@@ -12,12 +12,31 @@ on:
         description: Where to draw places from (lon,lat,lon,lat)
         default: "-0.45,51.32,0.2,51.66"
   pull_request:
-    paths: [benchmarks/osrm/**, crates/dijeng/src/bin/bench_matrix.rs, .github/workflows/benchmark.yml]
+    paths: [benchmarks/osrm/**, benchmarks/vrp/**, crates/dijeng/src/bin/bench_matrix.rs, .github/workflows/benchmark.yml]
 
 permissions:
   contents: read
 
 jobs:
+  pyvrp:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: c1 r1 rc1, seconds: 10 }
+          - { what: c2 r2 rc2, seconds: 10 }
+          - { what: 1000x5, seconds: 60 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p brooom
+      - run: pip install pyvrp==0.14.1
+      - name: Compare
+        shell: bash
+        run: |
+          python3 benchmarks/vrp/compare.py --brooom target/release/brooom --seconds ${{ matrix.seconds }} ${{ matrix.what }} |
+            tee -a "$GITHUB_STEP_SUMMARY"
   osrm:
     runs-on: ubuntu-latest
     env:
@@ -59,8 +78,18 @@ jobs:
           { echo "### Matrices of time and distance between random junctions, within 500 MB"
             echo '```'
             for n in 5000 10000 50000; do
-              /usr/bin/time -f '    %U s of processor time, %M kB at most' \
-                target/release/bench_matrix work/mpee/map.osrm car $n 0 random "" f32 "" 500 2>&1 | grep -E "service|processor"
+              /usr/bin/time -f '    %U s of processor time, %M kB at most, map files included' \
+                target/release/bench_matrix work/mpee/map.osrm car $n 0 random "" f32 "" 500 > matrix.log 2>&1 &
+              # Pages of the map files can be dropped at any time; the rest can't.
+              most=0
+              while kill -0 $! 2>/dev/null; do
+                pid=$(pgrep -x bench_matrix) && now=$(awk '/RssAnon/ {print $2}' /proc/$pid/status 2>/dev/null) || now=
+                [ "${now:-0}" -gt $most ] && most=$now
+                sleep 0.05
+              done
+              wait $!
+              grep -E "service|processor" matrix.log
+              echo "    $most kB at most without them"
             done
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
