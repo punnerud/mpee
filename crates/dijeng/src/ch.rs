@@ -112,8 +112,20 @@ const REGION_PRIORITY: i32 = 4;
 /// in a region, everything upwards is in that region or in the top. Returns
 /// the size of the top; its nodes come first (ids `0..top`).
 pub fn build_in_regions(g: &CsrGraph, edge_dist: &[f32], region: &[u32]) -> (ContractionHierarchy, usize) {
+    build_in_regions_kept(g, edge_dist, region, None)
+}
+
+/// The same, with what the inside of the regions comes to kept in the file
+/// `kept`, made if there is none. Next time only regions with other roads or
+/// speeds are contracted again, and the top.
+pub fn build_in_regions_kept(
+    g: &CsrGraph,
+    edge_dist: &[f32],
+    region: &[u32],
+    kept: Option<&std::path::Path>,
+) -> (ContractionHierarchy, usize) {
     assert_eq!(region.len(), g.n);
-    build_ordered(g, edge_dist, Some(region))
+    build_ordered(g, edge_dist, Some((region, kept)))
 }
 
 /// `(other end, seconds, metres, node a shortcut goes past)`; the last is
@@ -252,29 +264,149 @@ impl Work {
 }
 
 /// What the inside of a region came to: its part of the hierarchy, and the
-/// nodes left for the top with the edges between them.
+/// nodes left for the top, with how many neighbours of each are gone, and the
+/// edges between them. Nodes are called by their place in the region until
+/// `rename`d.
+#[derive(Default)]
 struct Inside {
     shell: Shell,
     left: Vec<(u32, u32)>,
     edges: Vec<(u32, Edge)>,
 }
 
-/// Contract the inside of the region made up of `nodes`. `at` is each node's
-/// place among the nodes of its region.
-fn inside(g: &CsrGraph, dist: &[f32], region: &[u32], nodes: &[u32], at: &[u32], border: &[bool]) -> Inside {
-    let own = region[nodes[0] as usize];
-    let edges = nodes.iter().enumerate().flat_map(|(i, &u)| {
-        roads(g, dist, u).filter(|e| region[e.0 as usize] == own).map(move |(v, w, d, via)| (i as u32, (at[v as usize], w, d, via)))
-    });
-    let mut work = Work::new(nodes.to_vec(), vec![0; nodes.len()], edges);
-    let wait: Vec<bool> = nodes.iter().map(|&v| border[v as usize]).collect();
-    let shell = work.contract(&wait, REGION_PRIORITY, false);
+/// Contract the inside of a region with these roads, but for the nodes that
+/// `wait`.
+fn inside(edges: &[(u32, Edge)], wait: &[bool]) -> Inside {
+    let n = wait.len();
+    let mut work = Work::new((0..n as u32).collect(), vec![0; n], edges.iter().copied());
+    let shell = work.contract(wait, REGION_PRIORITY, false);
     let (mut left, mut edges) = (Vec::new(), Vec::new());
     for (i, &u) in work.name.iter().enumerate().filter(|x| *x.1 != NONE) {
         left.push((u, work.gone[i]));
-        edges.extend(work.fwd[i].iter().map(|&(v, w, d, via)| (u, (work.name[v as usize], w, d, via))));
+        edges.extend(work.fwd[i].iter().map(|&e| (u, e)));
     }
     Inside { shell, left, edges }
+}
+
+/// Tells whether a region is as it was.
+fn key(edges: &[(u32, Edge)], wait: &[bool]) -> u64 {
+    use std::hash::Hasher;
+    #[allow(deprecated)] // the same in every version, which `DefaultHasher` need not be
+    let mut h = std::hash::SipHasher::new();
+    h.write(b"1");
+    h.write_u8(use_edge_diff_order() as u8);
+    h.write_usize(wait.len());
+    wait.iter().for_each(|&w| h.write_u8(w as u8));
+    for (u, e) in edges {
+        h.write_u64((*u as u64) << 32 | e.0 as u64);
+        h.write_u64((e.1.to_bits() as u64) << 32 | e.2.to_bits() as u64);
+    }
+    h.finish()
+}
+
+impl Inside {
+    fn rename(&mut self, nodes: &[u32]) {
+        let to = |v: &mut u32| *v = if *v == NONE { NONE } else { nodes[*v as usize] };
+        self.shell.nodes.iter_mut().for_each(to);
+        self.left.iter_mut().for_each(|x| to(&mut x.0));
+        let edges = self.edges.iter_mut().map(|(u, e)| {
+            to(u);
+            e
+        });
+        for e in edges.chain(&mut self.shell.out.edges).chain(&mut self.shell.into.edges) {
+            to(&mut e.0);
+            to(&mut e.3);
+        }
+    }
+
+    /// As little-endian words: key, how many of each, then those.
+    fn write(&self, key: u64, to: &mut Vec<u8>) {
+        let s = &self.shell;
+        let counts = [s.nodes.len(), s.out.edges.len(), s.into.edges.len(), self.left.len(), self.edges.len(), s.shortcuts];
+        let mut put = |x: u32| to.extend_from_slice(&x.to_le_bytes());
+        put(key as u32);
+        put((key >> 32) as u32);
+        counts.iter().for_each(|&c| put(c as u32));
+        s.nodes.iter().for_each(|&v| put(v));
+        for f in [&s.out, &s.into] {
+            f.ends.iter().for_each(|&e| put(e as u32));
+            f.edges.iter().for_each(|e| [e.0, e.1.to_bits(), e.2.to_bits(), e.3].into_iter().for_each(&mut put));
+        }
+        self.left.iter().for_each(|x| [x.0, x.1].into_iter().for_each(&mut put));
+        for (u, e) in &self.edges {
+            [*u, e.0, e.1.to_bits(), e.2.to_bits(), e.3].into_iter().for_each(&mut put);
+        }
+    }
+
+    /// The words an `Inside` with these counts takes, those before included.
+    fn words(c: &[usize]) -> usize {
+        8 + 3 * c[0] + 4 * (c[1] + c[2]) + 2 * c[3] + 5 * c[4]
+    }
+
+    fn read(from: &[u8]) -> Self {
+        let mut words = from.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        let mut next = || words.next().unwrap_or(0);
+        next();
+        next();
+        let c: Vec<usize> = (0..6).map(|_| next() as usize).collect();
+        let mut done = Inside::default();
+        let f = f32::from_bits;
+        done.shell.shortcuts = c[5];
+        done.shell.nodes = (0..c[0]).map(|_| next()).collect();
+        for (fans, m) in [(&mut done.shell.out, c[1]), (&mut done.shell.into, c[2])] {
+            fans.ends = (0..c[0]).map(|_| next() as usize).collect();
+            fans.edges = (0..m).map(|_| (next(), f(next()), f(next()), next())).collect();
+        }
+        done.left = (0..c[3]).map(|_| (next(), next())).collect();
+        done.edges = (0..c[4]).map(|_| (next(), (next(), f(next()), f(next()), next()))).collect();
+        done
+    }
+}
+
+/// Regions contracted before, by `key`.
+#[derive(Default)]
+struct Kept {
+    #[cfg(feature = "native")]
+    file: Option<memmap2::Mmap>,
+    at: std::collections::HashMap<u64, std::ops::Range<usize>>,
+}
+
+impl Kept {
+    fn bytes(&self) -> &[u8] {
+        #[cfg(feature = "native")]
+        return self.file.as_deref().unwrap_or(&[]);
+        #[cfg(not(feature = "native"))]
+        &[]
+    }
+
+    fn open(path: &std::path::Path) -> Self {
+        #[allow(unused_mut)]
+        let mut kept = Kept::default();
+        #[cfg(feature = "native")]
+        {
+            kept.file = std::fs::File::open(path).ok().and_then(|f| unsafe { memmap2::Mmap::map(&f) }.ok());
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = path;
+        let mut at = std::collections::HashMap::new();
+        let mut from = 0;
+        while let Some(h) = kept.bytes().get(from..from + 32) {
+            let w: Vec<usize> =
+                h.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect();
+            let to = from + 4 * Inside::words(&w[2..]);
+            if to > kept.bytes().len() {
+                break;
+            }
+            at.insert(w[0] as u64 | (w[1] as u64) << 32, from..to);
+            from = to;
+        }
+        kept.at = at;
+        kept
+    }
+
+    fn get(&self, key: u64) -> Option<Inside> {
+        self.at.get(&key).map(|r| Inside::read(&self.bytes()[r.clone()]))
+    }
 }
 
 fn roads<'a>(g: &'a CsrGraph, dist: &'a [f32], u: u32) -> impl Iterator<Item = Edge> + 'a {
@@ -286,13 +418,16 @@ fn roads<'a>(g: &'a CsrGraph, dist: &'a [f32], u: u32) -> impl Iterator<Item = E
 /// Each takes some hundred bytes.
 const AT_ONCE: usize = 8_000_000;
 
-fn build_ordered(g: &CsrGraph, edge_dist: &[f32], region: Option<&[u32]>) -> (ContractionHierarchy, usize) {
+fn build_ordered(g: &CsrGraph, edge_dist: &[f32], region: Option<(&[u32], Option<&std::path::Path>)>) -> (ContractionHierarchy, usize) {
     let n = g.n;
     let t = Instant::now();
     let has_dist = edge_dist.len() == g.m();
     let dist = if has_dist { edge_dist } else { &[] };
     let mut shells: Vec<Shell> = Vec::new();
-    let top = if let Some(region) = region {
+    let top = if let Some((region, kept)) = region {
+        let known = kept.map(Kept::open).unwrap_or_default();
+        let mut new = kept.filter(|_| known.at.is_empty()).map(|_| Vec::new());
+        let same = std::sync::atomic::AtomicUsize::new(0);
         // Nodes with a road to another region wait for the top.
         let mut border = vec![false; n];
         for u in 0..n {
@@ -320,20 +455,48 @@ fn build_ordered(g: &CsrGraph, edge_dist: &[f32], region: Option<&[u32]>) -> (Co
             };
             let batch = &parts[from..from + parts[from..].iter().take_while(fit).count().max(1)];
             from += batch.len();
-            let work = |part: &&[u32]| inside(g, dist, region, part, &at, &border);
+            let work = |part: &&[u32]| {
+                let mut edges = Vec::new();
+                for (i, &u) in part.iter().enumerate() {
+                    let own = roads(g, dist, u).filter(|e| region[e.0 as usize] == region[u as usize]);
+                    edges.extend(own.map(|(v, w, d, via)| (i as u32, (at[v as usize], w, d, via))));
+                }
+                let wait: Vec<bool> = part.iter().map(|&v| border[v as usize]).collect();
+                let key = key(&edges, &wait);
+                let mut done = known.get(key).unwrap_or_default();
+                if done.left.is_empty() && done.shell.nodes.is_empty() {
+                    done = inside(&edges, &wait);
+                } else {
+                    same.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (key, done)
+            };
             #[cfg(feature = "native")]
-            let done: Vec<Inside> = {
+            let done: Vec<(u64, Inside)> = {
                 use rayon::prelude::*;
                 batch.par_iter().map(work).collect()
             };
             #[cfg(not(feature = "native"))]
-            let done: Vec<Inside> = batch.iter().map(work).collect();
-            for part in done {
+            let done: Vec<(u64, Inside)> = batch.iter().map(work).collect();
+            for ((key, mut part), nodes) in done.into_iter().zip(batch) {
+                if let Some(new) = &mut new {
+                    part.write(key, new);
+                }
+                part.rename(nodes);
                 left.extend(part.left);
                 edges.extend(part.edges);
                 shells.push(part.shell);
             }
             println!("[ch] {from} of {} regions, {} nodes left for the top", parts.len(), left.len());
+        }
+        if let Some((path, new)) = kept.zip(new) {
+            // Only saves time later, so not worth failing for.
+            let beside = path.with_extension("kept.new");
+            if let Err(e) = std::fs::write(&beside, new).and_then(|_| std::fs::rename(&beside, path)) {
+                eprintln!("[ch] {}: {e}", path.display());
+            }
+        } else if kept.is_some() {
+            println!("[ch] {} regions as before", same.into_inner());
         }
         // `at` now is the place in the top.
         left.iter().enumerate().for_each(|(i, x)| at[x.0 as usize] = i as u32);

@@ -453,6 +453,18 @@ pub struct Parsed {
     pub data_version: String,
 }
 
+/// Where in a file the travel times are.
+#[cfg(feature = "native")]
+pub(crate) fn secs_at(path: &std::path::Path) -> std::io::Result<usize> {
+    use std::io::Read;
+    /// Which of the parts, as `save` writes them.
+    const SECS: usize = 5;
+    let mut head = vec![0; MAGIC.len() + 8 * PARTS];
+    std::fs::File::open(path)?.read_exact(&mut head)?;
+    let lens = head[MAGIC.len()..].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize);
+    Ok(head.len() + lens.take(SECS).map(|n| n.next_multiple_of(8)).sum::<usize>())
+}
+
 impl Parsed {
     /// Turn into the stored form. `new_id` is the node renumbering of `net`.
     pub fn finish(mut self, new_id: &[u32], net: &Net) -> Streets {

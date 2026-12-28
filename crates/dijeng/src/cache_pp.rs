@@ -57,6 +57,13 @@ pub struct PpFull {
 }
 
 #[cfg(feature = "native")]
+/// Where in a file the weights are, forwards and backwards.
+pub(crate) fn weights_at(n: usize, m: usize) -> (usize, usize) {
+    let forth = HEADER_BYTES + 4 * (n + 1) + 4 * m;
+    (forth, forth + 4 * m + 16 * n + 4 * (n + 1) + 4 * m)
+}
+
+#[cfg(feature = "native")]
 pub fn save<P: AsRef<Path>>(
     path: P,
     g: &CsrGraph,

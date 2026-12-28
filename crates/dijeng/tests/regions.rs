@@ -65,4 +65,27 @@ fn regions_share_a_top_and_change_no_answer() {
     };
     // Whole seconds, so sums are exact.
     assert_eq!(table(&whole), table(&parts));
+
+    // One region gets other speeds: the rest is taken from before.
+    let kept = std::env::temp_dir().join(format!("mpee-kept-{}", std::process::id()));
+    let _ = std::fs::remove_file(&kept);
+    let (first, _) = ch::build_in_regions_kept(&g, &[], &region, Some(&kept));
+    assert_eq!(table(&whole), table(&first));
+    let mut slow = town(SIDE);
+    let mut w = slow.edge_w.to_vec();
+    for u in (0..g.n).filter(|&u| region[u] == 2) {
+        w[slow.head[u] as usize..slow.head[u + 1] as usize].iter_mut().for_each(|w| *w *= 3.0);
+    }
+    slow.edge_w = w.into();
+    for _ in 0..2 {
+        let (new, _) = ch::build_in_regions_kept(&slow, &[], &region, Some(&kept));
+        assert_eq!(table(&ch::build(&slow)), table(&new));
+    }
+    assert_ne!(table(&whole), table(&ch::build(&slow)));
+    // A file cut short is no use, and no harm.
+    let half = std::fs::read(&kept).unwrap();
+    std::fs::write(&kept, &half[..half.len() / 2]).unwrap();
+    let (new, _) = ch::build_in_regions_kept(&g, &[], &region, Some(&kept));
+    assert_eq!(table(&whole), table(&new));
+    std::fs::remove_file(&kept).unwrap();
 }
