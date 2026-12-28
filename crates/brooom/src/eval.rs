@@ -615,7 +615,8 @@ pub fn try_insert_pair(
     };
     if arrival_next > precomp.pos[pos_d].latest_arrival { return None; }
 
-    // Capacity: shipment amount on board across original positions pos_p..=pos_d - 1.
+    // Capacity: the shipment comes on board with the load there is after
+    // position pos_p - 1, and stays until after pos_d - 1.
     let amt: &[i64] = {
         let s_idx = match pickup {
             TaskRef::Pickup(i) => i,
@@ -624,11 +625,11 @@ pub fn try_insert_pair(
         let s = &problem.shipments[s_idx];
         if !s.amount.is_empty() { &s.amount } else { &s.pickup.pickup }
     };
-    if !vehicle.capacity.is_empty() && pos_d >= 1 {
+    if !vehicle.capacity.is_empty() {
         for i in 0..vehicle.capacity.len() {
             let add = amt.get(i).copied().unwrap_or(0);
             let cap = vehicle.capacity[i];
-            for k in pos_p..=pos_d - 1 {
+            for k in pos_p - 1..=pos_d - 1 {
                 if precomp.load(k, i) + add > cap { return None; }
             }
         }

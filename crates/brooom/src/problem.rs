@@ -225,7 +225,7 @@ pub struct Shipment {
 }
 
 /// Vehicle endpoint (start or end depot).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VehicleStep {
     pub location: Location,
     /// Earliest the vehicle may depart its start (or arrive at its end).
@@ -236,7 +236,7 @@ pub struct VehicleStep {
 /// A mandatory driver break (rest/lunch). The break must be taken somewhere in
 /// the route such that it starts within one of its `time_windows`. Mirrors
 /// Vroom's per-vehicle `breaks`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Break {
     pub id: u64,
     /// Break duration in seconds.
@@ -249,7 +249,7 @@ pub struct Break {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Vehicle {
     pub id: u64,
     #[serde(default)]

@@ -121,6 +121,11 @@ pub struct SolverConfig {
     /// feasible-only result. Structural constraints (skills, precedence, …) stay
     /// hard regardless. See [`crate::solution::set_soft_penalties`].
     pub soft_search: Option<bool>,
+    /// Split a large problem into this many clusters, solve them side by side
+    /// and polish the whole. 0 (default) decides by size: one per 100 stops
+    /// from 500 stops. 1 solves it in one piece, as is any problem with rules
+    /// that reach across clusters ([`crate::cluster_decompose::can_split`]).
+    pub clusters: usize,
 }
 
 /// Selects scalar (default) vs. N-level lexicographic optimisation.
@@ -309,6 +314,7 @@ impl Default for SolverConfig {
             objective_weights: None,
             objective_mode: ObjectiveMode::Scalar,
             soft_search: None,
+            clusters: 0,
         }
     }
 }
@@ -374,8 +380,10 @@ pub fn solve_full(
 /// within priority class to give LS distinct starting points.
 pub fn solve_with_matrix(problem: &Problem, matrix: &Matrix, config: &SolverConfig) -> Solution {
     match &config.objective_mode {
-        // Default path: byte-identical to the historical single-scalar solver.
-        ObjectiveMode::Scalar => solve_scalar(problem, matrix, config),
+        ObjectiveMode::Scalar => match crate::cluster_decompose::cluster_count(problem, config) {
+            1 => solve_scalar(problem, matrix, config),
+            k => crate::cluster_decompose::solve_clusters(problem, matrix, config, k),
+        },
         ObjectiveMode::Lexicographic { levels } => {
             solve_lexicographic(problem, matrix, config, levels)
         }
@@ -1628,7 +1636,7 @@ fn enforce_groups(sol: &mut Solution, problem: &Problem, matrix: &Matrix, max_pe
 /// the ILS from stranding jobs in spare vehicles. A placement that would
 /// need an unreachable (sentinel-distance) leg is rejected, so a job with no
 /// real path stays unassigned rather than getting an absurd 100 000-km route.
-fn repair_unassigned(sol: &mut Solution, problem: &Problem, matrix: &Matrix) {
+pub(crate) fn repair_unassigned(sol: &mut Solution, problem: &Problem, matrix: &Matrix) {
     use crate::solution::{eval_cache_invalidate, evaluate_route, Route, RouteMetrics};
     // 100 000 km — far beyond any real road leg; flags the sentinel value
     // mpee uses for "no path" without rejecting legitimately long routes.

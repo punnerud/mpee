@@ -23,9 +23,9 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 
 use crate::matrix::Matrix;
-use crate::problem::{Job, Problem, Vehicle};
+use crate::problem::{Problem, Vehicle};
 use crate::solution::{Route, Solution, TaskRef};
-use crate::solver::{solve_with_matrix, SolverConfig};
+use crate::solver::{solve_with_matrix, ObjectiveMode, SolverConfig};
 
 /// Result of a clustering pass: each job is assigned to a cluster index.
 pub struct ClusterAssignment {
@@ -127,84 +127,109 @@ pub fn kmedoids(matrix: &Matrix, customer_locs: &[usize], k: usize, max_iter: us
 /// Build a sub-`Problem` containing only the given jobs and a fair share of
 /// vehicles. The shared `Matrix` is unchanged — sub-problems index it via
 /// the original location indices.
-fn subproblem(parent: &Problem, jobs: &[Job], vehicles: &[Vehicle]) -> Problem {
+fn subproblem(parent: &Problem, jobs: &[usize], vehicles: &[usize]) -> Problem {
     Problem {
-        jobs: jobs.to_vec(),
-        vehicles: vehicles.to_vec(),
+        jobs: jobs.iter().map(|&j| parent.jobs[j].clone()).collect(),
+        vehicles: vehicles.iter().map(|&v| parent.vehicles[v].clone()).collect(),
         shipments: Vec::new(),
         matrices: HashMap::new(),
-        precedence: parent.precedence.clone(),
+        precedence: Vec::new(),
         description: parent.description.clone(),
     }
 }
 
-/// Solve via cluster-first decomposition. Caller decides `k` (commonly
-/// `ceil(N / 50)`); 1 disables decomposition (falls back to flat solve).
+/// Whether splitting the problem leaves every rule intact. A cluster knows
+/// only its own stops and vehicles, so nothing may reach across: no shipments,
+/// client groups or precedence, no rule about the plan as a whole, and any
+/// vehicle must do for any stop. Only capacity may differ between vehicles.
+pub fn can_split(problem: &Problem, config: &SolverConfig) -> bool {
+    let plain = |v: &Vehicle| Vehicle { id: 0, description: None, capacity: Vec::new(), ..v.clone() };
+    let Some(first) = problem.vehicles.first().map(plain) else { return false };
+    problem.shipments.is_empty()
+        && problem.precedence.is_empty()
+        && problem.jobs.iter().all(|j| j.group.is_none() && j.allowed_vehicles.is_none() && j.location.index.is_some())
+        && problem.vehicles.iter().all(|v| plain(v) == first)
+        && config.warm_start.is_none()
+        && config.max_vehicles.is_none()
+        && config.fairness_weight == 0.0
+        && config.balance_spread.is_none()
+        && config.group_cardinality.is_none()
+        && config.objective_weights.is_none()
+        && config.objective_mode == ObjectiveMode::Scalar
+        && !crate::global_constraint::has_global()
+        && !crate::constraint::has_constraints()
+        && !crate::dimension::has_dimensions()
+}
+
+/// How many clusters to use: `config.clusters`, or by size when that is 0.
+/// 1 when the problem can't be split.
+pub(crate) fn cluster_count(problem: &Problem, config: &SolverConfig) -> usize {
+    let k = match config.clusters {
+        0 if config.use_gpu || problem.jobs.len() < 500 => 1,
+        0 => problem.jobs.len() / 100,
+        k => k,
+    };
+    if k > 1 && k <= problem.vehicles.len() && can_split(problem, config) { k } else { 1 }
+}
+
+/// Deal the vehicles out by each cluster's share of the stops or of the load,
+/// whichever is larger. Every size is spread over all clusters. Returns the
+/// vehicles' indices per cluster; at least one where there are stops.
+fn deal_vehicles(problem: &Problem, jobs: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let load = |j: usize, d: usize| {
+        let job = &problem.jobs[j];
+        let of = |c: &[i64]| c.get(d).copied().unwrap_or(0);
+        of(&job.delivery).max(of(&job.pickup)) as f64
+    };
+    let dims = problem.vehicles.iter().map(|v| v.capacity.len()).max().unwrap_or(0);
+    let mut need: Vec<f64> = jobs.iter().map(|js| js.len() as f64 / problem.jobs.len() as f64).collect();
+    for d in 0..dims {
+        let total: f64 = (0..problem.jobs.len()).map(|j| load(j, d)).sum();
+        if total > 0.0 {
+            for (n, js) in need.iter_mut().zip(jobs) {
+                *n = n.max(js.iter().map(|&j| load(j, d)).sum::<f64>() / total);
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..problem.vehicles.len()).collect();
+    order.sort_by(|&a, &b| problem.vehicles[b].capacity.cmp(&problem.vehicles[a].capacity));
+    let mut dealt = vec![Vec::new(); jobs.len()];
+    for v in order {
+        // The one with the fewest vehicles for its need, so first those with none.
+        let short = |c: &usize| dealt[*c].len() as f64 / need[*c];
+        let to = (0..jobs.len())
+            .filter(|&c| !jobs[c].is_empty())
+            .min_by(|a, b| short(a).total_cmp(&short(b)).then(need[*b].total_cmp(&need[*a])));
+        if let Some(c) = to {
+            dealt[c].push(v);
+        }
+    }
+    dealt
+}
+
+/// Solve via cluster-first decomposition into `k` clusters (commonly
+/// `ceil(N / 50)`). Solved in one piece if `k` is 1 or it can't be split.
 pub fn solve_decomposed(
     problem: &Problem,
     matrix: &Matrix,
     config: &SolverConfig,
     k: usize,
 ) -> Solution {
-    if k <= 1 {
-        return solve_with_matrix(problem, matrix, config);
-    }
+    solve_with_matrix(problem, matrix, &SolverConfig { clusters: k.max(1), ..config.clone() })
+}
+
+pub(crate) fn solve_clusters(problem: &Problem, matrix: &Matrix, config: &SolverConfig, k: usize) -> Solution {
     // web_time = std::time on native, browser-safe on wasm32 (set_ls_deadline
     // takes web_time::Instant).
     let t0 = web_time::Instant::now();
 
-    // Customer-side location indices (skip the depot at 0 if it's the only
-    // shared start; we take all jobs' locations).
-    let customer_locs: Vec<usize> = problem
-        .jobs
-        .iter()
-        .filter_map(|j| j.location.index)
-        .collect();
-    if customer_locs.is_empty() {
-        return solve_with_matrix(problem, matrix, config);
-    }
-
+    let customer_locs: Vec<usize> = problem.jobs.iter().filter_map(|j| j.location.index).collect();
     let assn = kmedoids(matrix, &customer_locs, k, 20);
-
-    // Group jobs by cluster.
-    let mut jobs_by_cluster: Vec<Vec<Job>> = vec![Vec::new(); assn.k];
-    for (j, &c) in problem.jobs.iter().zip(assn.cluster_of.iter()) {
-        jobs_by_cluster[c].push(j.clone());
+    let mut jobs_of: Vec<Vec<usize>> = vec![Vec::new(); assn.k];
+    for (j, &c) in assn.cluster_of.iter().enumerate() {
+        jobs_of[c].push(j);
     }
-
-    // Allocate vehicles proportional to cluster demand (simple share).
-    // Always give each cluster at least one vehicle.
-    let n_veh = problem.vehicles.len();
-    let mut veh_by_cluster: Vec<Vec<Vehicle>> = vec![Vec::new(); assn.k];
-    let total_jobs: usize = problem.jobs.len();
-    let mut allocated = 0usize;
-    for c in 0..assn.k {
-        let cluster_jobs = jobs_by_cluster[c].len();
-        if cluster_jobs == 0 {
-            continue;
-        }
-        let share = ((cluster_jobs as f64 / total_jobs as f64) * n_veh as f64).round() as usize;
-        let share = share.max(1);
-        let take = share.min(n_veh.saturating_sub(allocated));
-        for v in &problem.vehicles[allocated..allocated + take] {
-            // Re-id within the sub-problem so warm_start / output stays clean.
-            let mut vc = v.clone();
-            vc.id = veh_by_cluster[c].len() as u64; // local id; rewritten on assemble
-            veh_by_cluster[c].push(vc);
-        }
-        allocated += take;
-    }
-    // If any cluster has no vehicles (shouldn't happen with n_veh ≥ k),
-    // give it the last available.
-    for c in 0..assn.k {
-        if jobs_by_cluster[c].is_empty() { continue; }
-        if veh_by_cluster[c].is_empty() && allocated < n_veh {
-            let mut vc = problem.vehicles[allocated].clone();
-            vc.id = 0;
-            veh_by_cluster[c].push(vc);
-            allocated += 1;
-        }
-    }
+    let vehicles_of = deal_vehicles(problem, &jobs_of);
 
     // Solve clusters in parallel (native) or serially (wasm, no rayon).
     // Disable the small-N LAHC boost for cluster sub-solves: a decomposed large-N
@@ -212,6 +237,7 @@ pub fn solve_decomposed(
     // so clusters use the greedy path exactly as before.
     let mut sub_cfg = config.clone();
     sub_cfg.allow_lahc = false;
+    sub_cfg.clusters = 1;
     // Budget split: the sub-solves and the merged cross-cluster polish (which
     // recovers 1-20% on assembled large-N solutions) share ONE wall clock
     // anchored at entry. Reserve a polish slice up front. A sub-solve measures
@@ -229,7 +255,7 @@ pub fn solve_decomposed(
     // gives no benefit here and would only perturb tie-breaks). Restored after.
     let prev_fast_ls = crate::local_search::set_fast_ls_global(false);
     let solve_cluster = |c: usize| -> Solution {
-        let sub = subproblem(problem, &jobs_by_cluster[c], &veh_by_cluster[c]);
+        let sub = subproblem(problem, &jobs_of[c], &vehicles_of[c]);
         let left = waiting.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let mut cfg = sub_cfg.clone();
         cfg.time_limit_ms = clusters_ms.map(|ms| {
@@ -246,64 +272,23 @@ pub fn solve_decomposed(
     let sub_solutions: Vec<Solution> = (0..assn.k).map(solve_cluster).collect();
     crate::local_search::set_fast_ls_global(prev_fast_ls);
 
-    // Reassemble. Each sub-route's TaskRef::Job(idx) is local to its
-    // sub-problem; re-map to parent indices.
+    // Reassemble: indices in a sub-problem back to those of the whole.
     let mut routes: Vec<Route> = Vec::new();
     let mut unassigned: Vec<TaskRef> = Vec::new();
-    let mut veh_offset = 0usize;
     for (c, sol) in sub_solutions.iter().enumerate() {
-        // Map local job idx → parent job idx by id lookup.
-        let local_to_parent: HashMap<u64, usize> = jobs_by_cluster[c]
-            .iter()
-            .map(|j| j.id)
-            .enumerate()
-            .map(|(local_idx, id)| {
-                let parent_idx = problem
-                    .jobs
-                    .iter()
-                    .position(|pj| pj.id == id)
-                    .unwrap_or(local_idx);
-                (id, parent_idx)
-            })
-            .collect();
-
+        let whole = |t: &TaskRef| match t {
+            TaskRef::Job(j) => TaskRef::Job(jobs_of[c][*j]),
+            other => *other, // a reload; there are no shipments here
+        };
         for r in &sol.routes {
-            let parent_steps: Vec<TaskRef> = r
-                .steps
-                .iter()
-                .filter_map(|s| match s {
-                    TaskRef::Job(local) => {
-                        let local_id = jobs_by_cluster[c].get(*local)?.id;
-                        local_to_parent.get(&local_id).copied().map(TaskRef::Job)
-                    }
-                    other => Some(*other), // shipments unsupported here
-                })
-                .collect();
-            let parent_veh_idx = veh_offset + r.vehicle_idx;
-            // Re-evaluate against parent problem so metrics align.
-            let metrics = crate::solution::evaluate_route(
-                problem,
-                matrix,
-                &problem.vehicles[parent_veh_idx],
-                &parent_steps,
-            )
-            .unwrap_or_default();
-            routes.push(Route {
-                vehicle_idx: parent_veh_idx,
-                steps: parent_steps,
-                metrics,
-            });
-        }
-        for u in &sol.unassigned {
-            if let TaskRef::Job(local) = *u {
-                if let Some(j) = jobs_by_cluster[c].get(local) {
-                    if let Some(&pidx) = local_to_parent.get(&j.id) {
-                        unassigned.push(TaskRef::Job(pidx));
-                    }
-                }
+            let steps: Vec<TaskRef> = r.steps.iter().map(whole).collect();
+            let vehicle_idx = vehicles_of[c][r.vehicle_idx];
+            match crate::solution::evaluate_route(problem, matrix, &problem.vehicles[vehicle_idx], &steps) {
+                Ok(metrics) => routes.push(Route { vehicle_idx, steps, metrics }),
+                Err(_) => unassigned.extend(steps.into_iter().filter(|s| matches!(s, TaskRef::Job(_)))),
             }
         }
-        veh_offset += veh_by_cluster[c].len();
+        unassigned.extend(sol.unassigned.iter().map(whole));
     }
 
     let mut combined = Solution {
@@ -312,6 +297,11 @@ pub fn solve_decomposed(
         summary: Default::default(),
     };
     combined.recompute_summary(problem);
+    // A cluster may be short of vehicles while others have some to spare.
+    if !combined.unassigned.is_empty() {
+        crate::solver::repair_unassigned(&mut combined, problem, matrix);
+        combined.recompute_summary(problem);
+    }
 
     // Polish pass: cross-cluster moves were forbidden during the parallel
     // sub-solves; recover them now with a full-LS pass on the assembled
@@ -340,6 +330,22 @@ pub fn solve_decomposed(
         config.max_local_search_passes, granular.as_ref(),
     );
     crate::local_search::set_ls_deadline(None);
+    if !combined.unassigned.is_empty() {
+        // Tight on vehicles: what time is left goes to the plan as a whole.
+        let left = polish_deadline.map(|d| d.saturating_duration_since(web_time::Instant::now()).as_millis() as u64);
+        if left != Some(0) {
+            let whole = SolverConfig {
+                warm_start: Some(combined.clone()),
+                time_limit_ms: left,
+                clusters: 1,
+                ..config.clone()
+            };
+            let again = solve_with_matrix(problem, matrix, &whole);
+            if again.summary.cost < combined.summary.cost {
+                combined = again;
+            }
+        }
+    }
     if config.verbose && combined.summary.cost + 1e-9 < pre_polish_cost {
         eprintln!(
             "brooom: cluster-decompose polish: {:.2} → {:.2} (Δ={:.2})",
