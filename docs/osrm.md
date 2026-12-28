@@ -107,6 +107,27 @@ the processor time: take differences below 20 % for a draw.
 | `table` 1000 × 1000 | 1135 | **58** | 515 | 128 |
 
 Alternatives, stops far apart and short traces are draws; the rest is faster.
+
+The same comparison on one of GitHub's machines (Linux x86-64, 4 processors,
+nothing else running), as anyone can
+[repeat](../.github/workflows/benchmark.yml):
+
+| Request | OSRM | MPEE | OSRM, CPU | MPEE, CPU |
+|---|--:|--:|--:|--:|
+| `nearest` | 0.28 | **0.15** | 0.20 | 0.02 |
+| `route`, no geometry | 0.88 | **0.44** | 0.78 | 0.33 |
+| `route`, default | 1.12 | **0.53** | 1.02 | 0.40 |
+| `route`, steps and full geometry | 3.61 | **2.78** | 2.55 | 1.58 |
+| `route`, 3 alternatives | 1.77 | **1.25** | 1.93 | 1.17 |
+| `route`, 10 stops far apart | **6.31** | 7.69 | 6.13 | 7.70 |
+| `route`, 10 stops near each other | 2.87 | **1.83** | 2.83 | 1.73 |
+| `trip`, 9 places | 11.76 | **6.55** | 11.60 | 6.43 |
+| `table` 10 × 10 | 3.48 | **2.16** | 3.33 | 2.20 |
+| `table` 100 × 100 | 37.70 | **8.59** | 35.25 | 14.33 |
+
+Making the map took 128 s and 868 MB with OSRM, 20 s and 1004 MB with MPEE.
+
+About the traces in the first table:
 The traces follow real routes, a fix every 25 to 40 m with 5 m of noise. Both
 servers matched every one in one piece; the lengths agree within 1 % for 274 of
 the 300 short ones, and within 5 % for 296.

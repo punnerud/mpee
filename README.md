@@ -84,7 +84,7 @@ OSRM's ~37 s. ([full table](crates/dijeng/README.md#comparison-with-osrm))</sub>
 
 <sub>End-to-end on this machine: 2,000 jobs / 50 vehicles solved in ~2 min (matrix 0.32 s); 5,000 / 100 in ~9 min (matrix 4.10 s), both ≥99 % assigned. ([full benchmarks](crates/brooom/README.md))</sub>
 
-> **Self-reported — independent validation welcome.** All numbers above are
+> **Self-reported — independent validation welcome** ([how](CONTRIBUTING.md)). All numbers above are
 > measured on one machine (Apple M3 Pro) and have not been independently verified.
 > On raw solution quality we now **edge ahead of PyVRP** (HGS-class SOTA) on small-N
 > R2/RC2 (mean −0.14 %, at-or-below on 15/19) and beat the field at N≥1000; our
@@ -98,7 +98,7 @@ OSRM's ~37 s. ([full table](crates/dijeng/README.md#comparison-with-osrm))</sub>
 > scales with them (a city ≈ tens of MB, a whole country ≈ GBs). Countries are
 > built one by one and joined with `mpee join`, see
 > [Several countries](#several-countries). The largest map measured so far is
-> Norway + Sweden; the whole planet has not been built this way.
+> five countries, 118 million nodes; the whole planet has not been built this way.
 
 ## Where MPEE fits
 
@@ -202,12 +202,10 @@ lexicographic objective**, and **custom accumulator dimensions** (OR-Tools-style
 MPEE covers the full standard VRP feature set plus code-defined constraints and
 objectives — in one streaming Rust process with no separate matrix step. Every
 row above is reachable from **Rust, Python, an HTTP API, the CLI, and pure JSON**
-(see [Choosing a surface](#choosing-a-surface)). The one genuine remaining edge —
-**CP-SAT-class general constraint *programming*** (bidirectional domain
-propagation) — is structurally outside a local-search solver; MPEE ships an
-honest [interop bridge](tools/cpsat_bridge/) that exports a propagation-hard
-instance to OR-Tools CP-SAT and feeds the answer back as a warm start, rather
-than pretending to reimplement it.</sub>
+(see [Choosing a surface](#choosing-a-surface)). Tight windows and full vehicles
+are solved natively ([measured against CP-SAT](crates/brooom/docs/cpsat-boundary.md));
+what remains with OR-Tools CP-SAT is deduction over arbitrary rules and proofs of
+optimality, for which there is an [export](tools/cpsat_bridge/).</sub>
 
 ### Custom constraints in code
 
@@ -343,7 +341,10 @@ inside its window (or that would overload a vehicle, or overrun the shift), serv
 it and charge `λ × violation`. Turn it on with `soft_tw` (Python
 `router.solve(..., soft_tw=True)`, CLI `--soft-tw`, JSON
 `"options": {"soft_time_windows": true}`). It **auto-enables** whenever a problem
-has job time windows, and `--no-soft-tw` forces it off.
+has job time windows, but then only for lateness and shift length: vehicles are
+never loaded beyond capacity unless you ask for `soft_tw`. `--no-soft-tw` forces
+it off. What was bent is in the answer: `late`, and `overload` and `overtime` in
+the summary and per route.
 
 λ is fixed and high (≈1000× the per-second travel cost, far below the drop prize),
 so the behaviour is a strict improvement:
@@ -417,13 +418,12 @@ closure, or compile the same expression with `brooom::pyspell`.
 
 #### When you actually need constraint *programming* (CP-SAT bridge)
 
-A few instances are propagation-hard — tightly-coupled time windows where greedy
-+ local-search gets stuck and you need a solver that reasons *bidirectionally*
-over the constraint store. That is structurally outside a local-search VRP
-engine. Rather than fake it, MPEE ships an honest **interop bridge**
-([`tools/cpsat_bridge/`](tools/cpsat_bridge/)): export the brooom problem to an
-OR-Tools CP-SAT model, solve the hard sub-instance, and round-trip the exact tour
-back as a `--warm-start` for brooom to polish with the full constraint set.
+Rarely. Narrow windows with every vehicle full used to be such a case; now an
+ejection search handles them, and found a valid plan in all of 60 problems built
+to be hard, within 0.1 % of CP-SAT's cost or below it
+([measurements](crates/brooom/docs/cpsat-boundary.md)). For a proof of optimality,
+or rules that need real deduction, the [bridge](tools/cpsat_bridge/) exports the
+problem to an OR-Tools CP-SAT model, and its tour can come back as `--warm-start`.
 Covers multi-depot, multi-dimensional capacity, skills, multiple time windows,
 pickup & delivery, priority and groups; refuses anything outside that subset
 loudly. It stays offline tooling — never wired into the hot path.
@@ -508,6 +508,31 @@ engine, which can also hand a table over compressed (`osrm-matrix`, or `Matrix`
 in Python): it never exists unpacked. **[Guide, measurements against OSRM 6.0 and
 differences →](docs/osrm.md)**
 
+**Small problems too.** Nothing to set up but `pip install mpee` and a map: that
+of London opens in 5 ms, and the solver stops when it has settled instead of
+using up its time. Five stops take 0.15 s, ten 0.8 s, twenty 2.3 s, with the
+same plans as five seconds gave.
+
+**On a machine that is nobody's.** GitHub's runners compare the two on every
+change to the benchmark, and anyone can start a run
+([workflow](.github/workflows/benchmark.yml), tables in the summary of each).
+Greater London, one request at a time, 4 processors:
+
+| | OSRM 6.0 | MPEE |
+|---|--:|--:|
+| Making the map | 128 s | **20 s** |
+| `route` | 1.12 ms | **0.53 ms** |
+| `trip`, 9 places | 11.8 ms | **6.6 ms** |
+| `table` 100 × 100 | 37.7 ms | **8.6 ms** |
+| `route`, 10 stops far apart | **6.3 ms** | 7.7 ms |
+| Map on disk | **261 MB** | 392 MB |
+
+**Traffic.** MPEE has no traffic data of its own, but routes, tables and plans
+all follow what you give it: measured speeds per road (`--segment-speed-file`),
+or your own vehicles' positions, sent to a running `osrm-routed --live 60`. Only
+the regions where something changed are worked out again: new speeds in Oslo cost
+5 seconds of processor time on the map of Norway. [How →](docs/osrm.md)
+
 ## Several countries
 
 ```bash
@@ -527,20 +552,25 @@ country and the roads that matter across borders. The detours through a
 neighbour are already worked out, so its files stay on disk until a stop or a
 drawn route is there.
 
-Measured on Norway + Sweden (31.3 million nodes, 5.5 GB on disk):
+Measured on Norway, Sweden, Denmark, Finland and Germany as one map (118 million
+nodes, 21 GB on disk), 1000 × 1000 stops:
 
-| | Norway alone | Norway + Sweden |
-|---|---|---|
-| Peak memory, 1000 × 1000 Norwegian stops | 452 MB | 451–459 MB |
-| Processor time for that table | 0.40 s | 0.24–0.36 s |
-| Peak memory, 1000 × 1000 stops in both countries | – | 844 MB |
+| Stops in | Map | Peak memory | Processor time |
+|---|---|--:|--:|
+| Norway | Norway | 347 MB | 0.38–0.42 s |
+| Norway | all five | 367 MB | 0.25–0.29 s |
+| Germany | Germany | 871 MB | 0.35–0.47 s |
+| Germany | all five | 901 MB | 0.34–0.47 s |
+| all five | all five | 1181 MB | 0.50–0.57 s |
 
-Among 1.5 million Norwegian pairs with the same start and end in both maps, none
-got slower, and 52,775 got more than a minute faster through Sweden (at most 97
-minutes). A map contracted in one piece gives the same times to within 0.02 s.
-<sub>Self-reported, one machine (Apple M3 Pro) under other load. Building a
-country is what takes memory: about 7.5 GB for Norway; joining the two took
-6 GB.</sub>
+Oslo–Munich, 1542 km, takes 1.2 ms; Kirkenes–Freiburg, 3265 km, 2.7 ms. Among
+590,000 pairs inside Norway, Denmark, Finland and Germany with the same start and
+end in both maps, none got slower and none was lost; 59,000 Norwegian ones got
+more than a minute faster, through Sweden or Finland.
+<sub>Self-reported, one machine (Apple M3 Pro) under other load. Building takes
+the memory: 5.5 GB for Norway, and joining these five peaked at 29 GB, of
+which 13 GB at a time in memory, and took 33 minutes. A continent
+needs a bigger machine than that; the planet has not been tried.</sub>
 
 ## Install (Python / CLI)
 

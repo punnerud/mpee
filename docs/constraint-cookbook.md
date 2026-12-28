@@ -213,7 +213,8 @@ All per-vehicle / per-job fields. Proof: `tests/constraints.rs`, `tests/multi_tr
 
 ## Soft time windows
 Serve a stop late (or over capacity/duration) for a penalty instead of dropping
-it. Auto-on when there are time windows. Proof: `tests/soft_penalty.rs`.
+it. Lateness is auto-on when there are time windows; overloading a vehicle only
+happens when asked for. The answer lists `late`, `overload` and `overtime`. Proof: `tests/soft_penalty.rs`.
 ```python
 plan = router.solve(problem_json, soft_tw=True)
 ```

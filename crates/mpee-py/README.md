@@ -58,8 +58,10 @@ address on them, never to cut through), and barriers such as bollards. It turns
 round only at dead ends and closed barriers, not in the middle of a road or at a
 stop, unless there is no other way on. Travel times assume 80 % of the
 speed limit plus a short wait at signals, like OSRM's car profile. **Not
-modelled:** time-dependent (`:conditional`) rules, delay per turn, live traffic,
-ferries, and vehicle height/weight limits.
+modelled:** time-dependent (`:conditional`) rules, delay per turn, ferries, and vehicle height/weight limits. **Traffic** has to come from
+you: MPEE has no source of its own, but takes measured speeds
+(`mpee osrm-contract --segment-speed-file`) and learns from your vehicles'
+positions while running (`mpee osrm-routed --live 60`).
 
 > **Download the area you operate in — not the whole world.** The cache scales
 > with map area: a city ≈ tens of MB, a whole country ≈ gigabytes (Norway ≈ 3
@@ -204,7 +206,7 @@ print(f"{trip['distance_km']:.2f} km", [leg["duration_min"] for leg in trip["leg
 
 # Optimize 50 deliveries across 5 vehicles.
 stops = [(51.51, -0.12), (51.49, -0.10), ...]   # your (lat, lon) list
-plan = r.optimize(stops, vehicles=5, capacity=20, time_limit_s=5.0)
+plan = r.optimize(stops, vehicles=5, capacity=20, time_limit_s=5.0)  # at most: 5 stops take 0.2 s
 print(plan["total_distance_km"], "km over", plan["vehicles_used"], "vehicles")
 for route in plan["routes"]:
     for stop in route["stops"]:
