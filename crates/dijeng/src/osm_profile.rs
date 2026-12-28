@@ -485,6 +485,11 @@ impl ProfileSpec {
     /// Resolve a CLI/API profile argument: builtin name, or a path to a
     /// `.profile` file (recognised by extension or path separator).
     pub fn from_arg(arg: &str) -> Result<Self, String> {
+        // Comes with the program: the larger roads, for a map of the world.
+        if arg == "main_roads" {
+            let text = include_str!("../profiles/main_roads.profile");
+            return CustomProfile::parse(text, arg).map(Into::into);
+        }
         if let Some(p) = Profile::from_name(arg) {
             return Ok(ProfileSpec::Builtin(p));
         }
@@ -492,7 +497,7 @@ impl ProfileSpec {
             return CustomProfile::load(std::path::Path::new(arg)).map(Into::into);
         }
         Err(format!(
-            "unknown profile '{arg}' (builtins: car, motorcycle, bicycle, foot — or a path to a .profile file)"
+            "unknown profile '{arg}' (builtins: car, motorcycle, bicycle, foot, main_roads — or a path to a .profile file)"
         ))
     }
 
@@ -692,5 +697,7 @@ mod tests {
             Ok(ProfileSpec::Builtin(Profile::Car))
         ));
         assert!(ProfileSpec::from_arg("warpdrive").is_err());
+        let main = ProfileSpec::from_arg("main_roads").unwrap();
+        assert!(main.name() == "main_roads" && main.accepts("trunk") && !main.accepts("residential"));
     }
 }
