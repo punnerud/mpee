@@ -52,8 +52,9 @@ London (2.10 M nodes, turn restrictions and access rules included):
 busy with other work: times varied by a factor of two (50k × 50k at 500 MB took 46,
 59 and 112 s), so more memory being slower may be chance. Peak RAM is the whole
 process; the budget is in MiB. They replace figures from before 0.5.0, measured
-on a map without turn restrictions. The same measurement on a neutral machine, and
-MPEE next to OSRM on the same map and requests, is in the summary of every run of
+on a map without turn restrictions. On a neutral machine, one of GitHub's, 50k × 50k
+took 38 s, 145 s of processor time. That measurement, and MPEE next to OSRM on the
+same map and requests, is in the summary of every run of
 the [Benchmark workflow](.github/workflows/benchmark.yml); see also
 [docs/osrm.md](docs/osrm.md).</sub>
 
@@ -553,10 +554,15 @@ Oslo–Munich, 1542 km, takes 1.2 ms; Kirkenes–Freiburg, 3265 km, 2.7 ms. Amon
 590,000 pairs inside Norway, Denmark, Finland and Germany with the same start and
 end in both maps, none got slower and none was lost; 59,000 Norwegian ones got
 more than a minute faster, through Sweden or Finland.
-<sub>Self-reported, one machine (Apple M3 Pro) under other load. Building takes
-the memory: 5.5 GB for Norway, and joining these five peaked at 19 GB, of
-which 18 GB in memory at once, and took 19 minutes. A continent with every
-street needs a bigger machine than that.</sub>
+<sub>Self-reported, one machine (Apple M3 Pro) under other load.</sub>
+
+Building a country takes memory, 5.5 GB for Norway, but only one is built at a
+time. Joining doesn't need the maps in memory: what would take more than half of
+the machine's memory is worked on in temporary files next to the new map, if the
+disk has room (two and a half times the maps' `.pp` and `.streets` files, the new
+map included). Norway, Denmark and Finland took 1.6 GB that way against 5.4 GB
+before, and the files came out the same byte for byte. `MPEE_MEMORY_MB` says how
+much memory to count on. On Windows all of it is done in memory.
 
 ## The whole world
 
@@ -604,9 +610,8 @@ An area can change by itself: with new speeds around Munich, 53 of the world
 map's 56 regions and areas were used as they were, and those took 6 seconds.
 The top they share is made again, 2–5 minutes.
 <sub>Self-reported, one machine (Apple M3 Pro) under other load. Making the
-parts took 40 s (Central America) to 20 minutes and 23 GB of memory (Asia), and
-joining them 28 minutes
-and 23 GB; its last step, 17 of those minutes, has since come down to 3–5.</sub>
+parts took 40 s (Central America) to 20 minutes and 23 GB of memory (Asia);
+joining them takes 29 minutes and 5.1 GB.</sub>
 
 ## Lorries, and rules that depend on the time
 

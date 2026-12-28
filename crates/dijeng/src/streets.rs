@@ -6,6 +6,7 @@
 //! Written once at build time and memory-mapped, so opening it is instant and
 //! only the parts a query touches are ever read.
 
+use crate::big::Big;
 use crate::buffer::Buffer;
 use crate::graph::CsrGraph;
 use crate::search::NONE;
@@ -438,13 +439,13 @@ impl Streets {
 /// What the OSM parser hands over, in parse order.
 #[derive(Default)]
 pub struct Parsed {
-    pub base: Vec<u32>,
-    pub pos: Vec<(i32, i32)>,
-    pub osm_id: Vec<i64>,
-    pub ends: Vec<(u32, u32)>,
-    pub secs: Vec<(f32, f32)>,
-    pub metres: Vec<f32>,
-    pub way: Vec<u32>,
+    pub base: Big<u32>,
+    pub pos: Big<(i32, i32)>,
+    pub osm_id: Big<i64>,
+    pub ends: Big<(u32, u32)>,
+    pub secs: Big<(f32, f32)>,
+    pub metres: Big<f32>,
+    pub way: Big<u32>,
     pub way_id: Vec<i64>,
     /// Numbers of texts in `texts`.
     pub way_text: Vec<[u32; TEXTS]>,
@@ -497,9 +498,9 @@ impl Parsed {
     /// Turn into the stored form. `new_id` is the node renumbering of `net`.
     pub fn finish(mut self, new_id: &[u32], net: &Net) -> Streets {
         let n = new_id.len();
-        let mut base = vec![0u32; n];
-        let mut pos = vec![(0, 0); n];
-        let mut osm_id = vec![0i64; n];
+        let mut base = Big::filled(0u32, n);
+        let mut pos = Big::filled((0, 0), n);
+        let mut osm_id = Big::filled(0i64, n);
         for old in 0..n {
             let (new, b) = (new_id[old] as usize, self.base[old] as usize);
             base[new] = new_id[b];
@@ -510,7 +511,7 @@ impl Parsed {
         self.ends.iter_mut().for_each(|e| *e = (new_id[e.0 as usize], new_id[e.1 as usize]));
         let nets = networks(&net.graph);
         let (up, down) = core_reach(net, &nets);
-        let mut sink: Vec<u32> = (0..n as u32).collect();
+        let mut sink: Big<u32> = (0..n as u32).collect();
         for v in 0..n {
             for (to, _, d) in net.out(v as u32) {
                 if d == 0.0 && base[v] == v as u32 {
@@ -531,9 +532,9 @@ impl Parsed {
             })
         };
         let m = self.ends.len();
-        let mut flags = vec![0u8; m];
+        let mut flags = Big::filled(0u8, m);
         let (mut small, mut small_net) = (Vec::new(), Vec::new());
-        let mut adj_head = vec![0u32; n + 1];
+        let mut adj_head = Big::filled(0u32, n + 1);
         for (s, &(x, y)) in self.ends.iter().enumerate() {
             if plain(x, y) {
                 flags[s] |= seg::PLAIN_B;
@@ -587,8 +588,8 @@ impl Parsed {
         for i in 0..n {
             adj_head[i + 1] += adj_head[i];
         }
-        let mut cur = adj_head.clone();
-        let mut adj = vec![0u32; 2 * m];
+        let mut cur = Big::copy(&adj_head);
+        let mut adj = Big::filled(0u32, 2 * m);
         for (s, &(x, y)) in self.ends.iter().enumerate() {
             for (v, bit) in [(x, 0), (y, 1)] {
                 adj[cur[v as usize] as usize] = (s as u32) << 1 | bit;
@@ -719,16 +720,16 @@ impl Net {
         let ids: Vec<u32> = (0..n as u32).collect();
         Parsed {
             pos: coords.iter().map(|&(la, lo)| (micro(la), micro(lo))).collect(),
-            osm_id: vec![0; n],
+            osm_id: vec![0; n].into(),
             ends: roads.iter().map(|r| r.0).collect(),
             secs: roads.iter().map(|r| (r.1.0, r.1.1)).collect(),
             metres: roads.iter().map(|r| r.1.2).collect(),
-            way: vec![0; roads.len()],
+            way: vec![0; roads.len()].into(),
             way_id: vec![0],
             way_text: vec![Default::default()],
             way_flags: vec![0],
             way_class: vec![5],
-            base,
+            base: base.into(),
             ..Default::default()
         }
         .finish(&ids, self)
@@ -737,9 +738,9 @@ impl Net {
 
 /// Strongly connected component of every node (Tarjan's algorithm, without
 /// recursion): inside one, every place can be reached from every other.
-pub(crate) fn networks(g: &CsrGraph) -> Vec<u32> {
-    let mut comp = vec![NONE; g.n];
-    let (mut order, mut low) = (vec![NONE; g.n], vec![0u32; g.n]);
+pub(crate) fn networks(g: &CsrGraph) -> Big<u32> {
+    let mut comp = Big::filled(NONE, g.n);
+    let (mut order, mut low) = (Big::filled(NONE, g.n), Big::filled(0u32, g.n));
     let (mut time, mut found) = (0, 0);
     let mut open: Vec<u32> = Vec::new();
     let mut stack: Vec<(u32, u32)> = Vec::new();

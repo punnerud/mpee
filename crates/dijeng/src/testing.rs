@@ -44,7 +44,7 @@ pub fn write_map(map: &str, roads: &[(i64, i64)], at: impl Fn(i64) -> (f64, f64)
     for &b in &expanded.base[coords.len()..] {
         coords.push(coords[b as usize]);
     }
-    st.base = expanded.base;
+    st.base = expanded.base.into();
     let (graph, edge_dist) = CsrGraph::from_edges_with_dist(coords.len(), &expanded.edges);
     let n = coords.len();
     let parse = OsmParse {
