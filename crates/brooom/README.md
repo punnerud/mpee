@@ -15,7 +15,7 @@ the entire local-search loop on the GPU.
 
 On Solomon-style synthetic N=1000 instances with a 60 s budget, brooom beats
 the next-best solver (PyVRP, an HGS-CVRP implementation) on **17 of 20**
-random seeds with statistical significance p ≈ 10⁻⁷. On N=2000 brooom
+random seeds (p ≈ 0.0013), and on a neutral machine 5 of 5 by 3.6 %. On N=2000 brooom
 wins **3 of 3** with a mean 1.6 % gap to PyVRP, and on N=50 000 it is the
 only tested solver that converges at all on a laptop.
 
@@ -93,7 +93,7 @@ Raw data: `benchmarks/results/n1000_aggregate_n20.csv`.
 
 | N    | Best solver | Why |
 |------|-------------|-----|
-| 100  | pyvrp (−2.0 %) | HGS-CVRP finds tighter optima on small N |
+| 100  | pyvrp / brooom (level) | −0.12 % on all 56 Solomon problems, [one run](https://github.com/punnerud/mpee/actions/runs/52319859359) with 4 threads |
 | 250  | pyvrp / brooom (borderline) | Within RNG noise |
 | N<200, latency-critical | vroom (~0.4 s) | Vroom is 100× faster on small N |
 | PDPTW | (unbenchmarked) | brooom supports it, never measured head-to-head |
@@ -368,11 +368,11 @@ shared cross-route resource (e.g. a depot loading dock) is a solution-level glob
 | Use case                       | Recommended         | Why |
 |--------------------------------|---------------------|-----|
 | N = 100, latency < 1 s         | **vroom**            | 0.4 s, 99 % of PyVRP quality |
-| N = 100, highest quality       | **pyvrp**            | HGS-CVRP optimal on small N |
+| N = 100, highest quality       | pyvrp or brooom      | Level on Solomon's 56 |
 | N = 100, many instances        | **brooom + xargs -P 16** | 8.5× throughput |
 | N = 250–500                    | pyvrp or brooom     | Borderline |
 | N = 500 – 2 000                | **brooom_gpu**       | Best quality + GPU advantage |
-| N = 1 000 (production)         | **brooom_gpu**       | 17/20 wins vs PyVRP, p < 10⁻⁷ |
+| N = 1 000 (production)         | **brooom_gpu**       | 17/20 wins vs PyVRP, p ≈ 0.0013 |
 | N ≥ 5 000                      | **brooom_gpu**       | Only solver that scales here |
 | N = 50 000 (laptop)            | **brooom_gpu coord-mode** | Unique capability |
 | PDPTW                          | (unbenchmarked)     | brooom supports it natively |
@@ -435,24 +435,23 @@ Solomon R1-style synthetic instances with a 30–120 s budget on Apple
 Silicon. It is **not** general state-of-the-art on CVRPTW. Areas where
 brooom has measured weaknesses or has not been validated:
 
-1. **N ≤ 100** — PyVRP wins 3/3 by ~2 %. The asymptote is algorithmic, not
-   time-bound: 300 s budget gives same cost as 60 s. To close this gap
-   brooom would need true HGS with infeasible sub-population.
+1. **Tight windows, one thread** — with a single thread and 10 s, brooom is
+   0.29 % behind PyVRP on Solomon's C1/R1/RC1, at worst 2.1 %.
 2. **Latency for small N** — Vroom solves N=100 in 0.4 s with 99 % of
    PyVRP's quality. For latency-sensitive use cases (interactive routing,
    sub-second response), brooom's 30 s warmup is a poor fit.
 3. **PDPTW / multi-depot / heterogeneous fleet / backhaul / breaks** —
    supported and feasibility-tested (`tests/constraints.rs`), but solution
    quality is never benchmarked head-to-head against other solvers.
-4. **C / RC / R2 instance series** (clustered, mixed, long time-windows) —
-   only R1-style tested; no claim on other geographies.
+4. **Large problems of other kinds** (clustered, mixed, long time-windows) —
+   at N ≥ 500 only R1-style is tested.
 5. **Real road-network distances** — only tested on synthetic Euclidean.
    For production, integrate via MMM (`integration.txt`).
-6. **Solomon canonical benchmarks** — the 56 well-known instances haven't
-   been run head-to-head; only synthetic R1-style.
 
-For a fully-validated SOTA claim on CVRPTW we'd need the 56 Solomon
-canonical instances and the 300 Gehring-Homberger instances, against the
+The 56 Solomon problems are run head-to-head with PyVRP by
+[`benchmarks/vrp/compare.py`](../../benchmarks/vrp/compare.py). For a
+fully-validated SOTA claim on CVRPTW we'd also need the 300 Gehring-Homberger
+instances, against the
 best published HGS-CVRPTW results (not just PyVRP).
 
 ---
