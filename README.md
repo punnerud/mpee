@@ -603,6 +603,11 @@ there is no road and no car ferry in OpenStreetMap; such pairs come back empty.
 
 With all of Norway added to the main roads of Europe, none of 348,100 pairs inside
 Norway got slower and none was lost, and 73,500 got more than a minute faster.
+The same holds with the whole world: all of Norway joined with every continent (213
+million nodes, 32 GB, 25 minutes), 23 pairs of cities as far apart as Oslo–Cape Town
+took as long as before, and of 800,000 pairs between places on the same road in both
+maps none was lost. The 208 that got slower involve a place on a road in Russia that
+the map of Norway has only a loose end of.
 Abroad, small roads that would have been shorter are missing: Oslo–Munich
 takes 1190 minutes against 1180 with every street, and Norwegian routes through
 Sweden or Finland up to 38 minutes more.
