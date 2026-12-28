@@ -97,8 +97,9 @@ OSRM's ~37 s. ([full table](crates/dijeng/README.md#comparison-with-osrm))</sub>
 > **Scope:** pick the OSM extracts that match where you operate; the cache
 > scales with them (a city ≈ tens of MB, a whole country ≈ GBs). Countries are
 > built one by one and joined with `mpee join`, see
-> [Several countries](#several-countries). The largest map measured so far is
-> five countries, 118 million nodes; the whole planet has not been built this way.
+> [Several countries](#several-countries). The larger roads of the
+> [whole world](#the-whole-world) fit in one map of 28 GB, made on a laptop;
+> every street of the whole world has not been built this way.
 
 ## Where MPEE fits
 
@@ -569,8 +570,26 @@ end in both maps, none got slower and none was lost; 59,000 Norwegian ones got
 more than a minute faster, through Sweden or Finland.
 <sub>Self-reported, one machine (Apple M3 Pro) under other load. Building takes
 the memory: 5.5 GB for Norway, and joining these five peaked at 19 GB, of
-which 18 GB in memory at once, and took 19 minutes. A continent
-needs a bigger machine than that; the planet has not been tried.</sub>
+which 18 GB in memory at once, and took 19 minutes. A continent with every
+street needs a bigger machine than that.</sub>
+
+## The whole world
+
+[`main_roads.profile`](docs/profiles/main_roads.profile) keeps motorways to
+secondary roads, and the small roads that lead to a ferry. Build every continent
+with it, one at a time, and join them:
+
+```bash
+mpee build europe-latest.osm.pbf docs/profiles/main_roads.profile
+mpee build africa-latest.osm.pbf docs/profiles/main_roads.profile     # …and so on
+mpee join world europe-latest.osm.pbf.main_roads africa-latest.osm.pbf.main_roads …
+```
+
+Add a full map of the country you drive in to the same `join`, and that country
+has every street and house number while the rest of the world has its main roads.
+Of a junction in both, the map that knows the most roads there counts.
+
+@@WORLD@@
 
 ## Install (Python / CLI)
 

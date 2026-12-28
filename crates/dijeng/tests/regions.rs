@@ -89,3 +89,32 @@ fn regions_share_a_top_and_change_no_answer() {
     assert_eq!(table(&whole), table(&new));
     std::fs::remove_file(&kept).unwrap();
 }
+
+#[test]
+fn areas_of_regions_change_no_answer() {
+    const SIDE: usize = 60;
+    let mut g = town(SIDE);
+    let region: Vec<u32> = (0..g.n).map(|v| (v / SIDE * 5 / SIDE * 4 + v % SIDE * 4 / SIDE) as u32).collect();
+    let table = |h: &ch::ContractionHierarchy| {
+        let ends = mmm::Ends::nodes(&(0..h.perm.len()).step_by(11).map(|v| h.perm[v]).collect::<Vec<_>>());
+        let n = ends.len();
+        let (mut secs, mut metres) = (vec![0f32; n * n], vec![0f32; n * n]);
+        mmm::Plan::new(h, &ends, &ends).fill(0, &mut secs, &mut metres);
+        secs
+    };
+    let kept = std::env::temp_dir().join(format!("mpee-areas-{}", std::process::id()));
+    // One left by another version is replaced.
+    std::fs::write(&kept, [7u8; 100]).unwrap();
+    for round in 0..3 {
+        let (parts, top) = ch::build_in_regions_kept(&g, &[], &region, Some(&kept));
+        assert!(top > 0 && top < g.n / 4, "top of {top}");
+        assert_eq!(table(&ch::build(&g)), table(&parts), "round {round}");
+        assert!(std::fs::metadata(&kept).unwrap().len() > 1000);
+        let mut w = g.edge_w.to_vec();
+        for u in (0..g.n).filter(|&u| region[u] == 9) {
+            w[g.head[u] as usize..g.head[u + 1] as usize].iter_mut().for_each(|w| *w *= 2.0);
+        }
+        g.edge_w = w.into();
+    }
+    std::fs::remove_file(&kept).unwrap();
+}
