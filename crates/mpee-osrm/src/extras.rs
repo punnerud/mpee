@@ -47,9 +47,8 @@ impl MatrixSource for Roads<'_> {
         let mut distances = vec![NO_WAY; n * n];
         let table = svc.table(&places, &places).ok_or_else(|| invalid("the map has no hierarchy".into()))?;
         table.stream(MEMORY, |from, to, secs, metres| {
-            let whole = |v: &f32| if v.is_finite() { v.round() as i32 } else { NO_WAY };
             for (out, block) in [(&mut durations, secs), (&mut distances, metres)] {
-                out[from * n..to * n].iter_mut().zip(block).for_each(|(o, v)| *o = whole(v));
+                out[from * n..to * n].iter_mut().zip(block).for_each(|(o, &v)| *o = brooom::matrix::whole(v));
             }
         });
         Ok(Matrix { n, durations, distances: Some(distances) })

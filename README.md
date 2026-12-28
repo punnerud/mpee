@@ -24,7 +24,8 @@ It all runs on the **CPU**; a **GPU**, if there is one, makes the search faster.
 > matrix broker** that buys only the cells the solver reads from a paid API,
 > derives the rest, caches them so the same cell is never bought twice, and learns
 > one day of live traffic to **replay offline** — turning a recurring per-call
-> matrix bill into a one-time skeleton (often **≈ $0 per later run**). You assemble
+> matrix bill into a one-time skeleton (often **≈ $0 per later run**, where the
+> provider allows keeping the times; Google doesn't). You assemble
 > an optimizer for *your* problem.
 
 > 🌐 **[Live demo → punnerud.github.io/mpee/demo](https://punnerud.github.io/mpee/demo/)** —
@@ -117,7 +118,8 @@ the [Benchmark workflow](.github/workflows/benchmark.yml); see also
 - **Paid matrix? Buy almost none of it.** If your travel times come from a
   per-call API (Google with traffic, a metered OSRM), the **cost-aware matrix
   broker** buys only the thin skeleton the solver actually reads, derives the
-  long-range rest, and reuses a local DB so the same cell is never bought twice
+  long-range rest, and, where the provider's terms allow it (Google's don't),
+  reuses a local DB so the same cell is never bought twice
   (warm DB → zero buys next run). Temporal profiles take it further: **learn one
   representative day of live traffic, then replay it offline** for every similar
   day — congestion and uncertainty baked into the matrix so the solver routes
@@ -407,8 +409,9 @@ closure, or compile the same expression with `brooom::pyspell`.
 #### When you actually need constraint *programming* (CP-SAT bridge)
 
 Rarely. Narrow windows with every vehicle full used to be such a case; now an
-ejection search handles them, and found a valid plan in all of 60 problems built
-to be hard, within 0.1 % of CP-SAT's cost or below it
+ejection search handles them, with shipments too, and found a valid plan in all of
+120 problems built to be hard, on average at most 0.6 % above CP-SAT's cost and
+often below it
 ([measurements](crates/brooom/docs/cpsat-boundary.md)). For a proof of optimality,
 or rules that need real deduction, the [bridge](tools/cpsat_bridge/) exports the
 problem to an OR-Tools CP-SAT model, and its tour can come back as `--warm-start`.
@@ -444,7 +447,7 @@ zero feature difference between them:
 | **JSON config** | You drive the solver from any language or a pipeline — no code. | a VROOM-style problem with an `"options"` block (objective, dimensions, caps) |
 | **CLI** | Scripts, batch jobs, CI. | `brooom -i problem.json --objective lexicographic …` (build `crates/brooom`) |
 | **HTTP API** | A service for other apps — sync or async. | `brooom --serve 8088` → `POST /solve` (add a `"webhook"` field for an async callback; poll `GET /jobs/<id>`) |
-| **Python** (`mpee`) | Notebooks, glue code, the quickest start. | `pip install mpee` → `Router.optimize(...)` / `.solve(...)` |
+| **Python** (`mpee`) | Notebooks, glue code, the quickest start. | `pip install mpee` → `Router.optimize(...)` / `.solve(...)`, or `mpee.solve(...)` with travel times from elsewhere |
 
 The Python package is **PyO3 bindings compiled from the Rust crate** — it runs the
 exact same native solver, not a reimplementation. The same is true of the
@@ -712,11 +715,11 @@ See [`crates/mpee-py/`](crates/mpee-py/) for the full Python API, and
 [pypi.org/project/mpee](https://pypi.org/project/mpee/).
 
 > **Heads-up: `mpee` and `mpee-cli` are two programs.** The commands above are
-> `mpee`, from the **pip package** (`pip install mpee` → verbs `route` / `optimize` /
-> `reverse` / `geocode` / `crossing` / `download` / `build`). The Rust workspace
+> `mpee`, from the **pip package** (`pip install mpee` → verbs `route` / `optimize` / `solve` /
+> `reverse` / `geocode` / `crossing` / `download` / `build` / `join`). The Rust workspace
 > binary `mpee-cli` (`cargo run -p mpee-cli`) is another, with VRP-focused verbs (`gen` / `route` / `reverse` /
 > `geocode` / `crossing` / `download` / `build` / `solve` / `pipeline`). They take different inputs (e.g. `mpee-cli solve` reads VROOM
-> JSON; the pip CLI takes `--stops`). Use the pip package for the examples on
+> JSON and a map; the pip CLI's takes the travel times from a service). Use the pip package for the examples on
 > this page.
 
 ## The Rust workbench
@@ -841,7 +844,8 @@ matcodec validate   matrix.json          # warns on anomalies; exits non-zero on
 > typical per-element API price (~$5 / 1,000 elements, illustrative) that's **~$800
 > bought naively — every solve**. Re-plan daily and it's **~$24,000/quarter**. The
 > broker buys only the skeleton the solver reads (**<50 %**, often far less), so the
-> first run is a fraction of that, and **every later run is ≈ $0**: a warm local DB
+> first run is a fraction of that, and, with a provider that allows keeping the
+> times, **every later run is ≈ $0**: a warm local DB
 > never buys the same cell twice, and a temporal profile learned on one workday is
 > **replayed offline** for every similar day. You pay once; you reuse forever.
 
@@ -875,6 +879,9 @@ brooom -i fleet.json --routing osrm --osrm-host "$URL" --broker \
        --matrix-db ./fleet.cells --departure workday:08 \
        --uncertainty-weight 1.0 --offline-reuse
 ```
+
+From Python, `mpee.solve` does the same with Google, an OSRM server or [any function of
+your own](crates/mpee-py/README.md#travel-times-from-another-service), without a local DB.
 
 Google's terms [don't allow keeping travel times](crates/brooom/docs/matrix-broker.md#google-traffic-yes-keeping-it-no).
 
