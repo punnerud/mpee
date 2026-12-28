@@ -252,14 +252,26 @@ impl RoutingService {
         if out.len() == from {
             // A road through routes stay off altogether: no turn onto it is
             // known to be banned.
-            out.push(seed(sink, secs, metres));
+            self.at_node(u, secs, metres, out);
         }
+    }
+
+    /// Everywhere that is at node `v`: itself and its copies. Their sink stands
+    /// for the same, but only old hierarchies have it.
+    fn at_node(&self, v: u32, secs: f32, metres: f32, out: &mut Vec<Seed>) {
+        let sink = self.streets.sink[v as usize] as usize;
+        if sink == v as usize {
+            return out.push(seed(v, secs, metres));
+        }
+        let r = &self.net.reverse;
+        let copies = &r.edge_to[r.head[sink] as usize..r.head[sink + 1] as usize];
+        out.extend(copies.iter().map(|&x| seed(x, secs, metres)));
     }
 
     fn arrivals(&self, p: &Snap) -> Vec<Seed> {
         let mut out = Vec::new();
         match p.node {
-            Some(v) => out.push(seed(self.streets.sink[v as usize], 0.0, 0.0)),
+            Some(v) => self.at_node(v, 0.0, 0.0, &mut out),
             None => [true, false].iter().for_each(|&d| self.arrive(p, d, &mut out)),
         }
         out

@@ -112,367 +112,482 @@ const REGION_PRIORITY: i32 = 4;
 /// in a region, everything upwards is in that region or in the top. Returns
 /// the size of the top; its nodes come first (ids `0..top`).
 pub fn build_in_regions(g: &CsrGraph, edge_dist: &[f32], region: &[u32]) -> (ContractionHierarchy, usize) {
-    assert_eq!(region.len(), g.n);
-    build_ordered(g, edge_dist, Some(region))
+    build_in_regions_kept(g, edge_dist, region, None)
 }
 
-fn build_ordered(g: &CsrGraph, edge_dist: &[f32], region: Option<&[u32]>) -> (ContractionHierarchy, usize) {
+/// The same, with what the inside of the regions comes to kept in the file
+/// `kept`, made if there is none. Next time only regions with other roads or
+/// speeds are contracted again, and the top.
+pub fn build_in_regions_kept(
+    g: &CsrGraph,
+    edge_dist: &[f32],
+    region: &[u32],
+    kept: Option<&std::path::Path>,
+) -> (ContractionHierarchy, usize) {
+    assert_eq!(region.len(), g.n);
+    build_ordered(g, edge_dist, Some((region, kept)))
+}
+
+/// `(other end, seconds, metres, node a shortcut goes past)`; the last is
+/// `NONE` for a road.
+type Edge = (u32, f32, f32, u32);
+
+/// Lists of edges, one after the other.
+#[derive(Default)]
+struct Fans {
+    ends: Vec<usize>,
+    edges: Vec<Edge>,
+}
+
+impl Fans {
+    fn push(&mut self, edges: &[Edge], id: impl Fn(u32) -> u32) {
+        self.edges.extend(edges.iter().map(|&(v, w, d, via)| (id(v), w, d, via)));
+        self.ends.push(self.edges.len());
+    }
+
+    fn of(&self, i: usize) -> &[Edge] {
+        &self.edges[i.checked_sub(1).map_or(0, |i| self.ends[i])..self.ends[i]]
+    }
+}
+
+/// Contracted nodes in order, with their edges to those contracted later.
+#[derive(Default)]
+struct Shell {
+    nodes: Vec<u32>,
+    out: Fans,
+    into: Fans,
+    shortcuts: usize,
+}
+
+/// A graph being contracted. Its nodes are numbered from 0; `name` is what
+/// they are called outside. Contracted nodes are taken out of all lists.
+struct Work {
+    name: Vec<u32>,
+    fwd: Vec<Vec<Edge>>,
+    bwd: Vec<Vec<Edge>>,
+    /// Neighbours already contracted, per node.
+    gone: Vec<u32>,
+}
+
+impl Work {
+    fn new(name: Vec<u32>, gone: Vec<u32>, edges: impl Iterator<Item = (u32, Edge)>) -> Self {
+        let n = name.len();
+        let mut w = Work { name, fwd: vec![Vec::new(); n], bwd: vec![Vec::new(); n], gone };
+        for (u, (v, secs, metres, via)) in edges.filter(|e| e.0 != e.1.0) {
+            w.fwd[u as usize].push((v, secs, metres, via));
+            w.bwd[v as usize].push((u, secs, metres, via));
+        }
+        w
+    }
+
+    fn priorities(&self) -> Vec<i32> {
+        let n = self.name.len();
+        if !use_edge_diff_order() {
+            return (0..n as u32).map(|v| degree_priority(&self.fwd, &self.bwd, v)).collect();
+        }
+        let of = |ws: &mut WitnessState, v: usize| edge_diff_priority(&self.fwd, &self.bwd, &self.gone, v as u32, ws);
+        // One small search per node over a graph that stands still. (Without
+        // `native` there are no threads.)
+        #[cfg(feature = "native")]
+        {
+            use rayon::prelude::*;
+            (0..n).into_par_iter().map_init(|| WitnessState::new(n), of).collect()
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            let mut ws = WitnessState::new(n);
+            (0..n).map(|v| of(&mut ws, v)).collect()
+        }
+    }
+
+    /// Contract everything, or what is not to `wait` and no harder than
+    /// `limit`.
+    fn contract(&mut self, wait: &[bool], limit: i32, progress: bool) -> Shell {
+        let n = self.name.len();
+        let mut priority = self.priorities();
+        let waits = |v: u32| wait.get(v as usize).is_some_and(|&w| w);
+        let mut queue: BinaryHeap<(Reverse<i32>, u32)> =
+            (0..n as u32).filter(|&v| !waits(v)).map(|v| (Reverse(priority[v as usize]), v)).collect();
+        let edge_diff = use_edge_diff_order();
+        let mut done = vec![false; n];
+        let mut witness = WitnessState::new(n);
+        let mut shell = Shell::default();
+        let mut around: Vec<u32> = Vec::with_capacity(64);
+        let mut last = Instant::now();
+        while let Some((Reverse(p), v)) = queue.pop() {
+            if p > limit {
+                break;
+            }
+            if done[v as usize] || p != priority[v as usize] {
+                continue;
+            }
+            shell.shortcuts += contract_vertex(&mut self.fwd, &mut self.bwd, v, self.name[v as usize], &mut witness);
+            done[v as usize] = true;
+            let (out, into) = (std::mem::take(&mut self.fwd[v as usize]), std::mem::take(&mut self.bwd[v as usize]));
+            around.clear();
+            for e in &out {
+                self.bwd[e.0 as usize].retain(|x| x.0 != v);
+                around.push(e.0);
+            }
+            for e in &into {
+                self.fwd[e.0 as usize].retain(|x| x.0 != v);
+                around.push(e.0);
+            }
+            shell.nodes.push(self.name[v as usize]);
+            shell.out.push(&out, |x| self.name[x as usize]);
+            shell.into.push(&into, |x| self.name[x as usize]);
+
+            around.sort_unstable();
+            around.dedup();
+            for &u in &around {
+                self.gone[u as usize] += 1;
+                let p = if edge_diff {
+                    edge_diff_priority(&self.fwd, &self.bwd, &self.gone, u, &mut witness)
+                } else {
+                    degree_priority(&self.fwd, &self.bwd, u)
+                };
+                priority[u as usize] = p;
+                if !waits(u) {
+                    queue.push((Reverse(p), u));
+                }
+            }
+            if progress && last.elapsed().as_secs_f64() > 3.0 {
+                let share = shell.nodes.len() as f64 / n as f64 * 100.0;
+                println!("[ch] {share:.1}% of {n}  shortcuts={}", shell.shortcuts);
+                last = Instant::now();
+            }
+        }
+        // What is left keeps its place in the lists.
+        self.name.iter_mut().zip(&done).filter(|x| *x.1).for_each(|x| *x.0 = NONE);
+        shell
+    }
+}
+
+/// What the inside of a region came to: its part of the hierarchy, and the
+/// nodes left for the top, with how many neighbours of each are gone, and the
+/// edges between them. Nodes are called by their place in the region until
+/// `rename`d.
+#[derive(Default)]
+struct Inside {
+    shell: Shell,
+    left: Vec<(u32, u32)>,
+    edges: Vec<(u32, Edge)>,
+}
+
+/// Contract the inside of a region with these roads, but for the nodes that
+/// `wait`.
+fn inside(edges: &[(u32, Edge)], wait: &[bool]) -> Inside {
+    let n = wait.len();
+    let mut work = Work::new((0..n as u32).collect(), vec![0; n], edges.iter().copied());
+    let shell = work.contract(wait, REGION_PRIORITY, false);
+    let (mut left, mut edges) = (Vec::new(), Vec::new());
+    for (i, &u) in work.name.iter().enumerate().filter(|x| *x.1 != NONE) {
+        left.push((u, work.gone[i]));
+        edges.extend(work.fwd[i].iter().map(|&e| (u, e)));
+    }
+    Inside { shell, left, edges }
+}
+
+/// Tells whether a region is as it was.
+fn key(edges: &[(u32, Edge)], wait: &[bool]) -> u64 {
+    use std::hash::Hasher;
+    #[allow(deprecated)] // the same in every version, which `DefaultHasher` need not be
+    let mut h = std::hash::SipHasher::new();
+    h.write(b"1");
+    h.write_u8(use_edge_diff_order() as u8);
+    h.write_usize(wait.len());
+    wait.iter().for_each(|&w| h.write_u8(w as u8));
+    for (u, e) in edges {
+        h.write_u64((*u as u64) << 32 | e.0 as u64);
+        h.write_u64((e.1.to_bits() as u64) << 32 | e.2.to_bits() as u64);
+    }
+    h.finish()
+}
+
+impl Inside {
+    fn rename(&mut self, nodes: &[u32]) {
+        let to = |v: &mut u32| *v = if *v == NONE { NONE } else { nodes[*v as usize] };
+        self.shell.nodes.iter_mut().for_each(to);
+        self.left.iter_mut().for_each(|x| to(&mut x.0));
+        let edges = self.edges.iter_mut().map(|(u, e)| {
+            to(u);
+            e
+        });
+        for e in edges.chain(&mut self.shell.out.edges).chain(&mut self.shell.into.edges) {
+            to(&mut e.0);
+            to(&mut e.3);
+        }
+    }
+
+    /// As little-endian words: key, how many of each, then those.
+    fn write(&self, key: u64, to: &mut Vec<u8>) {
+        let s = &self.shell;
+        let counts = [s.nodes.len(), s.out.edges.len(), s.into.edges.len(), self.left.len(), self.edges.len(), s.shortcuts];
+        let mut put = |x: u32| to.extend_from_slice(&x.to_le_bytes());
+        put(key as u32);
+        put((key >> 32) as u32);
+        counts.iter().for_each(|&c| put(c as u32));
+        s.nodes.iter().for_each(|&v| put(v));
+        for f in [&s.out, &s.into] {
+            f.ends.iter().for_each(|&e| put(e as u32));
+            f.edges.iter().for_each(|e| [e.0, e.1.to_bits(), e.2.to_bits(), e.3].into_iter().for_each(&mut put));
+        }
+        self.left.iter().for_each(|x| [x.0, x.1].into_iter().for_each(&mut put));
+        for (u, e) in &self.edges {
+            [*u, e.0, e.1.to_bits(), e.2.to_bits(), e.3].into_iter().for_each(&mut put);
+        }
+    }
+
+    /// The words an `Inside` with these counts takes, those before included.
+    fn words(c: &[usize]) -> usize {
+        8 + 3 * c[0] + 4 * (c[1] + c[2]) + 2 * c[3] + 5 * c[4]
+    }
+
+    fn read(from: &[u8]) -> Self {
+        let mut words = from.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        let mut next = || words.next().unwrap_or(0);
+        next();
+        next();
+        let c: Vec<usize> = (0..6).map(|_| next() as usize).collect();
+        let mut done = Inside::default();
+        let f = f32::from_bits;
+        done.shell.shortcuts = c[5];
+        done.shell.nodes = (0..c[0]).map(|_| next()).collect();
+        for (fans, m) in [(&mut done.shell.out, c[1]), (&mut done.shell.into, c[2])] {
+            fans.ends = (0..c[0]).map(|_| next() as usize).collect();
+            fans.edges = (0..m).map(|_| (next(), f(next()), f(next()), next())).collect();
+        }
+        done.left = (0..c[3]).map(|_| (next(), next())).collect();
+        done.edges = (0..c[4]).map(|_| (next(), (next(), f(next()), f(next()), next()))).collect();
+        done
+    }
+}
+
+/// Regions contracted before, by `key`.
+#[derive(Default)]
+struct Kept {
+    #[cfg(feature = "native")]
+    file: Option<memmap2::Mmap>,
+    at: std::collections::HashMap<u64, std::ops::Range<usize>>,
+}
+
+impl Kept {
+    fn bytes(&self) -> &[u8] {
+        #[cfg(feature = "native")]
+        return self.file.as_deref().unwrap_or(&[]);
+        #[cfg(not(feature = "native"))]
+        &[]
+    }
+
+    fn open(path: &std::path::Path) -> Self {
+        #[allow(unused_mut)]
+        let mut kept = Kept::default();
+        #[cfg(feature = "native")]
+        {
+            kept.file = std::fs::File::open(path).ok().and_then(|f| unsafe { memmap2::Mmap::map(&f) }.ok());
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = path;
+        let mut at = std::collections::HashMap::new();
+        let mut from = 0;
+        while let Some(h) = kept.bytes().get(from..from + 32) {
+            let w: Vec<usize> =
+                h.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect();
+            let to = from + 4 * Inside::words(&w[2..]);
+            if to > kept.bytes().len() {
+                break;
+            }
+            at.insert(w[0] as u64 | (w[1] as u64) << 32, from..to);
+            from = to;
+        }
+        kept.at = at;
+        kept
+    }
+
+    fn get(&self, key: u64) -> Option<Inside> {
+        self.at.get(&key).map(|r| Inside::read(&self.bytes()[r.clone()]))
+    }
+}
+
+fn roads<'a>(g: &'a CsrGraph, dist: &'a [f32], u: u32) -> impl Iterator<Item = Edge> + 'a {
+    let r = g.head[u as usize] as usize..g.head[u as usize + 1] as usize;
+    r.map(move |k| (g.edge_to[k], g.edge_w[k], dist.get(k).copied().unwrap_or(0.0), NONE))
+}
+
+/// Junctions worked on at the same time, at most, unless one region has more.
+/// Each takes some hundred bytes.
+const AT_ONCE: usize = 8_000_000;
+
+fn build_ordered(g: &CsrGraph, edge_dist: &[f32], region: Option<(&[u32], Option<&std::path::Path>)>) -> (ContractionHierarchy, usize) {
     let n = g.n;
-    // Nodes with a road to another region wait for the top.
-    let mut border = vec![false; if region.is_some() { n } else { 0 }];
-    if let Some(region) = region {
+    let t = Instant::now();
+    let has_dist = edge_dist.len() == g.m();
+    let dist = if has_dist { edge_dist } else { &[] };
+    let mut shells: Vec<Shell> = Vec::new();
+    let top = if let Some((region, kept)) = region {
+        let known = kept.map(Kept::open).unwrap_or_default();
+        let mut new = kept.filter(|_| known.at.is_empty()).map(|_| Vec::new());
+        let same = std::sync::atomic::AtomicUsize::new(0);
+        // Nodes with a road to another region wait for the top.
+        let mut border = vec![false; n];
         for u in 0..n {
-            for &v in &g.edge_to[g.head[u] as usize..g.head[u + 1] as usize] {
+            for (v, ..) in roads(g, dist, u as u32) {
                 if region[u] != region[v as usize] {
                     border[u] = true;
                     border[v as usize] = true;
                 }
             }
         }
-    }
-    let mut inside = region.is_some();
-    let mut top = n;
-    let t_total = Instant::now();
-    let has_dist = edge_dist.len() == g.m();
-
-    // Internal working graphs. Tuple = (target, weight=duration, dist, via).
-    // `dist` is meaningful iff has_dist; otherwise it's left at 0.
-    let mut fwd: Vec<Vec<(u32, f32, f32, u32)>> = vec![Vec::new(); n];
-    let mut bwd: Vec<Vec<(u32, f32, f32, u32)>> = vec![Vec::new(); n];
-    for u in 0..n {
-        let s = g.head[u] as usize;
-        let e = g.head[u + 1] as usize;
-        for k in s..e {
-            let v = g.edge_to[k];
-            let w = g.edge_w[k];
-            let d = if has_dist { edge_dist[k] } else { 0.0 };
-            fwd[u].push((v, w, d, u32::MAX));
-            bwd[v as usize].push((u as u32, w, d, u32::MAX));
+        let mut nodes: Vec<u32> = (0..n as u32).collect();
+        nodes.sort_by_key(|&v| region[v as usize]);
+        let parts: Vec<&[u32]> = nodes.chunk_by(|&a, &b| region[a as usize] == region[b as usize]).collect();
+        let mut at = vec![0u32; n];
+        for part in &parts {
+            part.iter().enumerate().for_each(|(i, &v)| at[v as usize] = i as u32);
         }
-    }
-    let mut contracted: Vec<bool> = vec![false; n];
-    let mut rank = vec![0u32; n];
-
-    let mut wstate = WitnessState::new(n);
-
-    let edge_diff = use_edge_diff_order();
-    let mut deleted_neighbors: Vec<u32> = vec![0; n];
-
-    let mut pq: BinaryHeap<(Reverse<i32>, u32)> = BinaryHeap::with_capacity(n);
-    let t_init = Instant::now();
-    let mut current_priority = vec![0i32; n];
-    if edge_diff {
-        // The initial edge-difference pass runs one witness-limited simulation
-        // per vertex — embarrassingly parallel over the read-only base graph.
-        // (Serial under non-native builds: wasm never builds a CH in practice,
-        // but the path must compile without rayon.)
-        #[cfg(feature = "native")]
-        {
-            use rayon::prelude::*;
-            let contracted_ro = &contracted;
-            let fwd_ro = &fwd;
-            let bwd_ro = &bwd;
-            let dn_ro = &deleted_neighbors;
-            current_priority = (0..n)
-                .into_par_iter()
-                .map_init(
-                    || WitnessState::new(n),
-                    |ws, v| edge_diff_priority(fwd_ro, bwd_ro, contracted_ro, dn_ro, v as u32, ws),
-                )
-                .collect();
-        }
-        #[cfg(not(feature = "native"))]
-        {
-            let mut ws = WitnessState::new(n);
-            for v in 0..n {
-                current_priority[v] =
-                    edge_diff_priority(&fwd, &bwd, &contracted, &deleted_neighbors, v as u32, &mut ws);
+        let (mut left, mut edges) = (Vec::new(), Vec::new());
+        let mut from = 0;
+        while from < parts.len() {
+            let mut sum = 0;
+            let fit = |p: &&&[u32]| {
+                sum += p.len();
+                sum <= AT_ONCE
+            };
+            let batch = &parts[from..from + parts[from..].iter().take_while(fit).count().max(1)];
+            from += batch.len();
+            let work = |part: &&[u32]| {
+                let mut edges = Vec::new();
+                for (i, &u) in part.iter().enumerate() {
+                    let own = roads(g, dist, u).filter(|e| region[e.0 as usize] == region[u as usize]);
+                    edges.extend(own.map(|(v, w, d, via)| (i as u32, (at[v as usize], w, d, via))));
+                }
+                let wait: Vec<bool> = part.iter().map(|&v| border[v as usize]).collect();
+                let key = key(&edges, &wait);
+                let mut done = known.get(key).unwrap_or_default();
+                if done.left.is_empty() && done.shell.nodes.is_empty() {
+                    done = inside(&edges, &wait);
+                } else {
+                    same.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (key, done)
+            };
+            #[cfg(feature = "native")]
+            let done: Vec<(u64, Inside)> = {
+                use rayon::prelude::*;
+                batch.par_iter().map(work).collect()
+            };
+            #[cfg(not(feature = "native"))]
+            let done: Vec<(u64, Inside)> = batch.iter().map(work).collect();
+            for ((key, mut part), nodes) in done.into_iter().zip(batch) {
+                if let Some(new) = &mut new {
+                    part.write(key, new);
+                }
+                part.rename(nodes);
+                left.extend(part.left);
+                edges.extend(part.edges);
+                shells.push(part.shell);
             }
+            println!("[ch] {from} of {} regions, {} nodes left for the top", parts.len(), left.len());
         }
-        for v in 0..n {
-            pq.push((Reverse(current_priority[v]), v as u32));
+        if let Some((path, new)) = kept.zip(new) {
+            // Only saves time later, so not worth failing for.
+            let beside = path.with_extension("kept.new");
+            if let Err(e) = std::fs::write(&beside, new).and_then(|_| std::fs::rename(&beside, path)) {
+                eprintln!("[ch] {}: {e}", path.display());
+            }
+        } else if kept.is_some() {
+            println!("[ch] {} regions as before", same.into_inner());
         }
-        println!(
-            "[ch] initial edge-difference priority (parallel): {:.2} s",
-            t_init.elapsed().as_secs_f64()
-        );
+        // `at` now is the place in the top.
+        left.iter().enumerate().for_each(|(i, x)| at[x.0 as usize] = i as u32);
+        let across = left.iter().filter(|x| border[x.0 as usize]).flat_map(|&(u, _)| {
+            roads(g, dist, u).filter(move |e| region[e.0 as usize] != region[u as usize]).map(move |e| (u, e))
+        });
+        let edges = edges.iter().copied().chain(across);
+        let (names, gone): (Vec<u32>, Vec<u32>) = left.iter().copied().unzip();
+        let mut work = Work::new(names, gone, edges.map(|(u, (v, w, d, via))| (at[u as usize], (at[v as usize], w, d, via))));
+        shells.push(work.contract(&[], i32::MAX, true));
+        left.len()
     } else {
-        for v in 0..n {
-            let p = degree_priority(&fwd, &bwd, v as u32);
-            current_priority[v] = p;
-            pq.push((Reverse(p), v as u32));
-        }
-        println!(
-            "[ch] initial degree-priority: {:.2} s",
-            t_init.elapsed().as_secs_f64()
-        );
-    }
-
-    let mut next_rank: u32 = 0;
-    let mut total_shortcuts: u64 = 0;
-    let mut last_progress = Instant::now();
-    let mut last_progress_rank: u32 = 0;
-    let mut neighbor_set: Vec<u32> = Vec::with_capacity(64);
-
-    loop {
-        let next = pq.pop();
-        if inside && next.map_or(true, |(Reverse(p), _)| p > REGION_PRIORITY) {
-            inside = false;
-            top = n - next_rank as usize;
-            pq.clear();
-            pq.extend((0..n).filter(|&v| !contracted[v]).map(|v| (Reverse(current_priority[v]), v as u32)));
-            continue;
-        }
-        let Some((Reverse(p_old), v)) = next else { break };
-        if contracted[v as usize] || inside && border[v as usize] {
-            continue;
-        }
-        if p_old != current_priority[v as usize] {
-            continue;
-        }
-        let new_shortcuts = contract_vertex(&mut fwd, &mut bwd, &contracted, v, &mut wstate);
-        contracted[v as usize] = true;
-        rank[v as usize] = next_rank;
-        next_rank += 1;
-        total_shortcuts += new_shortcuts as u64;
-
-        neighbor_set.clear();
-        for &(u, _, _, _) in &bwd[v as usize] {
-            if !contracted[u as usize] {
-                neighbor_set.push(u);
-            }
-        }
-        for &(u, _, _, _) in &fwd[v as usize] {
-            if !contracted[u as usize] {
-                neighbor_set.push(u);
-            }
-        }
-        neighbor_set.sort_unstable();
-        neighbor_set.dedup();
-        for &u in &neighbor_set {
-            deleted_neighbors[u as usize] += 1;
-            let p_u = if edge_diff {
-                edge_diff_priority(&fwd, &bwd, &contracted, &deleted_neighbors, u, &mut wstate)
-            } else {
-                degree_priority(&fwd, &bwd, u)
-            };
-            current_priority[u as usize] = p_u;
-            pq.push((Reverse(p_u), u));
-        }
-
-        if last_progress.elapsed().as_secs_f64() > 3.0 {
-            let pct = next_rank as f64 / n as f64 * 100.0;
-            let rate = (next_rank - last_progress_rank) as f64
-                / last_progress.elapsed().as_secs_f64();
-            println!(
-                "[ch] {:.1}%  rank={}/{}  shortcuts={}  ({:.0} v/s)",
-                pct, next_rank, n, total_shortcuts, rate
-            );
-            last_progress = Instant::now();
-            last_progress_rank = next_rank;
-        }
-    }
-    let preprocess_secs = t_total.elapsed().as_secs_f64();
-    println!(
-        "[ch] preprocessing done: {:.1} s, {} shortcuts ({:.2}× original m)",
-        preprocess_secs,
-        total_shortcuts,
-        (total_shortcuts as f64 + g.m() as f64) / g.m() as f64
-    );
-
-    // Below the top the order between regions is free: keep each together.
-    if let Some(region) = region {
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        let key = |v: u32| {
-            let r = rank[v as usize];
-            if r as usize >= n - top { (0, 0, n as u32 - r) } else { (1, region[v as usize], n as u32 - r) }
-        };
-        order.sort_unstable_by_key(|&v| key(v));
-        for (i, &v) in order.iter().enumerate() {
-            rank[v as usize] = (n - 1 - i) as u32;
-        }
-    }
-
-    // ---- Build augmented CSR from fwd[] and bwd[] ----
-    // For each vertex sort so that upward edges (rank[target] > rank[u])
-    // come FIRST. up_count_fwd[u] = number of upward edges.
-    let m_aug: usize = fwd.iter().map(|v| v.len()).sum();
-
-    let mut head_fwd = vec![0u32; n + 1];
-    let mut head_bwd = vec![0u32; n + 1];
-    for u in 0..n {
-        head_fwd[u + 1] = fwd[u].len() as u32;
-        head_bwd[u + 1] = bwd[u].len() as u32;
-    }
-    for u in 1..=n {
-        head_fwd[u] += head_fwd[u - 1];
-        head_bwd[u] += head_bwd[u - 1];
-    }
-
-    let mut edge_to_fwd = vec![0u32; m_aug];
-    let mut edge_w_fwd = vec![0.0f32; m_aug];
-    let mut edge_dist_fwd_vec: Vec<f32> = if has_dist { vec![0.0; m_aug] } else { Vec::new() };
-    let mut via_fwd = vec![u32::MAX; m_aug];
-    let mut up_count_fwd = vec![0u32; n];
-
-    for u in 0..n {
-        let mut adj = std::mem::take(&mut fwd[u]);
-        let ru = rank[u];
-        adj.sort_by_key(|&(v, _, _, _)| !(rank[v as usize] > ru));
-        let off = head_fwd[u] as usize;
-        let mut up = 0u32;
-        for (i, &(v, w, d, via)) in adj.iter().enumerate() {
-            edge_to_fwd[off + i] = v;
-            edge_w_fwd[off + i] = w;
-            if has_dist {
-                edge_dist_fwd_vec[off + i] = d;
-            }
-            via_fwd[off + i] = via;
-            if rank[v as usize] > ru {
-                up += 1;
-            }
-        }
-        up_count_fwd[u] = up;
-    }
-
-    let mut edge_to_bwd = vec![0u32; m_aug];
-    let mut edge_w_bwd = vec![0.0f32; m_aug];
-    let mut edge_dist_bwd_vec: Vec<f32> = if has_dist { vec![0.0; m_aug] } else { Vec::new() };
-    let mut via_bwd = vec![u32::MAX; m_aug];
-    let mut up_count_bwd = vec![0u32; n];
-
-    for u in 0..n {
-        let mut adj = std::mem::take(&mut bwd[u]);
-        let ru = rank[u];
-        adj.sort_by_key(|&(v, _, _, _)| !(rank[v as usize] > ru));
-        let off = head_bwd[u] as usize;
-        let mut up = 0u32;
-        for (i, &(v, w, d, via)) in adj.iter().enumerate() {
-            edge_to_bwd[off + i] = v;
-            edge_w_bwd[off + i] = w;
-            if has_dist {
-                edge_dist_bwd_vec[off + i] = d;
-            }
-            via_bwd[off + i] = via;
-            if rank[v as usize] > ru {
-                up += 1;
-            }
-        }
-        up_count_bwd[u] = up;
-    }
-
-    // ---- Rank-ordered renumbering (SSSPCH1B layout) ----
-    //
-    // Renumber vertices so that new_id 0 has the highest rank and new_id n-1
-    // the lowest. After this, every CSR section starts with the data for
-    // the topmost vertices in the hierarchy. Since CH queries traverse
-    // upward, those bytes are touched on essentially every query — placing
-    // them at low file offsets means they cluster on the same OS pages and
-    // an LRU-bounded page cache naturally keeps them resident.
-    let t_reorder = Instant::now();
-    let mut perm: Vec<u32> = (0..n as u32).collect();
-    perm.sort_by_key(|&v| std::cmp::Reverse(rank[v as usize]));
-    // perm[new_id] = old_id;  inv[old_id] = new_id
-    let mut inv = vec![0u32; n];
-    for (new_id, &old_id) in perm.iter().enumerate() {
-        inv[old_id as usize] = new_id as u32;
-    }
-
-    let mut new_head_fwd = vec![0u32; n + 1];
-    let mut new_head_bwd = vec![0u32; n + 1];
-    let mut new_up_count_fwd = vec![0u32; n];
-    let mut new_up_count_bwd = vec![0u32; n];
-    let mut new_rank = vec![0u32; n];
-    for new_id in 0..n {
-        let old_id = perm[new_id] as usize;
-        let deg_f = head_fwd[old_id + 1] - head_fwd[old_id];
-        let deg_b = head_bwd[old_id + 1] - head_bwd[old_id];
-        new_head_fwd[new_id + 1] = deg_f;
-        new_head_bwd[new_id + 1] = deg_b;
-        new_up_count_fwd[new_id] = up_count_fwd[old_id];
-        new_up_count_bwd[new_id] = up_count_bwd[old_id];
-        new_rank[new_id] = rank[old_id];
-    }
-    for u in 1..=n {
-        new_head_fwd[u] += new_head_fwd[u - 1];
-        new_head_bwd[u] += new_head_bwd[u - 1];
-    }
-
-    let mut new_edge_to_fwd = vec![0u32; m_aug];
-    let mut new_edge_w_fwd = vec![0.0f32; m_aug];
-    let mut new_via_fwd = vec![u32::MAX; m_aug];
-    let mut new_edge_to_bwd = vec![0u32; m_aug];
-    let mut new_edge_w_bwd = vec![0.0f32; m_aug];
-    let mut new_via_bwd = vec![u32::MAX; m_aug];
-    let mut new_edge_dist_fwd: Vec<f32> = if has_dist { vec![0.0; m_aug] } else { Vec::new() };
-    let mut new_edge_dist_bwd: Vec<f32> = if has_dist { vec![0.0; m_aug] } else { Vec::new() };
-
-    for new_id in 0..n {
-        let old_id = perm[new_id] as usize;
-        let s_old = head_fwd[old_id] as usize;
-        let e_old = head_fwd[old_id + 1] as usize;
-        let s_new = new_head_fwd[new_id] as usize;
-        for (i, k) in (s_old..e_old).enumerate() {
-            new_edge_to_fwd[s_new + i] = inv[edge_to_fwd[k] as usize];
-            new_edge_w_fwd[s_new + i] = edge_w_fwd[k];
-            if has_dist {
-                new_edge_dist_fwd[s_new + i] = edge_dist_fwd_vec[k];
-            }
-            let via = via_fwd[k];
-            new_via_fwd[s_new + i] = if via == u32::MAX {
-                u32::MAX
-            } else {
-                inv[via as usize]
-            };
-        }
-
-        let s_old = head_bwd[old_id] as usize;
-        let e_old = head_bwd[old_id + 1] as usize;
-        let s_new = new_head_bwd[new_id] as usize;
-        for (i, k) in (s_old..e_old).enumerate() {
-            new_edge_to_bwd[s_new + i] = inv[edge_to_bwd[k] as usize];
-            new_edge_w_bwd[s_new + i] = edge_w_bwd[k];
-            if has_dist {
-                new_edge_dist_bwd[s_new + i] = edge_dist_bwd_vec[k];
-            }
-            let via = via_bwd[k];
-            new_via_bwd[s_new + i] = if via == u32::MAX {
-                u32::MAX
-            } else {
-                inv[via as usize]
-            };
-        }
-    }
-
-    println!(
-        "[ch] rank-ordered layout: {:.2} s",
-        t_reorder.elapsed().as_secs_f64()
-    );
-
-    let h = ContractionHierarchy {
-        graph_fwd: CsrGraph {
-            n,
-            head: new_head_fwd.into(),
-            edge_to: new_edge_to_fwd.into(),
-            edge_w: new_edge_w_fwd.into(),
-        },
-        graph_bwd: CsrGraph {
-            n,
-            head: new_head_bwd.into(),
-            edge_to: new_edge_to_bwd.into(),
-            edge_w: new_edge_w_bwd.into(),
-        },
-        up_count_fwd: new_up_count_fwd.into(),
-        up_count_bwd: new_up_count_bwd.into(),
-        rank: new_rank.into(),
-        via_fwd: new_via_fwd.into(),
-        via_bwd: new_via_bwd.into(),
-        edge_dist_fwd: new_edge_dist_fwd.into(),
-        edge_dist_bwd: new_edge_dist_bwd.into(),
-        perm: inv.into(),
-        back: Vec::new().into(),
+        let edges = (0..n as u32).flat_map(|u| roads(g, dist, u).map(move |e| (u, e)));
+        let mut work = Work::new((0..n as u32).collect(), vec![0; n], edges);
+        shells.push(work.contract(&[], i32::MAX, true));
+        n
     };
+    let shortcuts: usize = shells.iter().map(|s| s.shortcuts).sum();
+    println!(
+        "[ch] preprocessing done: {:.1} s, {shortcuts} shortcuts ({:.2}× original m)",
+        t.elapsed().as_secs_f64(),
+        (shortcuts + g.m()) as f64 / g.m() as f64
+    );
+    let t = Instant::now();
+    let h = layout(n, &shells, has_dist);
+    println!("[ch] rank-ordered layout: {:.2} s", t.elapsed().as_secs_f64());
     (h, top)
+}
+
+/// Put shells together, the last one topmost. Node 0 is the very top: every
+/// search passes there, so what most searches read is together at the start
+/// of the file. Below the top each region keeps together.
+fn layout(n: usize, shells: &[Shell], has_dist: bool) -> ContractionHierarchy {
+    let mut perm = vec![NONE; n];
+    let last_first = || shells[shells.len() - 1..].iter().chain(&shells[..shells.len() - 1]);
+    let nodes = || last_first().flat_map(|s| (0..s.nodes.len()).rev().map(move |i| (s, i)));
+    for (new, (s, i)) in nodes().enumerate() {
+        perm[s.nodes[i] as usize] = new as u32;
+    }
+    // A node's own edges go up; those down are the others' edges to it.
+    let side = |own: fn(&Shell) -> &Fans, others: fn(&Shell) -> &Fans| {
+        let mut up_count = vec![0u32; n];
+        let mut head = vec![0u32; n + 1];
+        for (v, (s, i)) in nodes().enumerate() {
+            up_count[v] = own(s).of(i).len() as u32;
+            head[v + 1] += up_count[v];
+            others(s).of(i).iter().for_each(|e| head[perm[e.0 as usize] as usize + 1] += 1);
+        }
+        for v in 0..n {
+            head[v + 1] += head[v];
+        }
+        let m = head[n] as usize;
+        let mut next: Vec<u32> = (0..n).map(|v| head[v] + up_count[v]).collect();
+        let (mut to, mut secs, mut pass) = (vec![0u32; m], vec![0f32; m], vec![NONE; m]);
+        let mut metres = vec![0f32; if has_dist { m } else { 0 }];
+        let mut put = |k: usize, v: u32, e: &Edge| {
+            to[k] = v;
+            secs[k] = e.1;
+            if has_dist {
+                metres[k] = e.2;
+            }
+            pass[k] = if e.3 == NONE { NONE } else { perm[e.3 as usize] };
+        };
+        for (v, (s, i)) in nodes().enumerate() {
+            for (k, e) in own(s).of(i).iter().enumerate() {
+                put(head[v] as usize + k, perm[e.0 as usize], e);
+            }
+            for e in others(s).of(i) {
+                let k = &mut next[perm[e.0 as usize] as usize];
+                put(*k as usize, v as u32, e);
+                *k += 1;
+            }
+        }
+        let graph = CsrGraph { n, head: head.into(), edge_to: to.into(), edge_w: secs.into() };
+        (graph, Buffer::from(up_count), Buffer::from(pass), Buffer::from(metres))
+    };
+    let (graph_fwd, up_count_fwd, via_fwd, edge_dist_fwd) = side(|s| &s.out, |s| &s.into);
+    let (graph_bwd, up_count_bwd, via_bwd, edge_dist_bwd) = side(|s| &s.into, |s| &s.out);
+    ContractionHierarchy {
+        graph_fwd,
+        graph_bwd,
+        up_count_fwd,
+        up_count_bwd,
+        rank: (0..n as u32).rev().collect::<Vec<_>>().into(),
+        via_fwd,
+        via_bwd,
+        edge_dist_fwd,
+        edge_dist_bwd,
+        perm: perm.into(),
+        back: Vec::new().into(),
+    }
 }
 
 /// After a rank-ordered build (`SSSPCH1B`), the *internal* vertex ID for an
@@ -953,7 +1068,6 @@ pub fn matrix(ch: &ContractionHierarchy, srcs: &[u32], dsts: &[u32]) -> Vec<f32>
 /// Witness search state (reused to avoid allocation per call).
 struct WitnessState {
     dist: Vec<f32>,
-    hops: Vec<u32>,
     timestamp: Vec<u64>,
     current_ts: u64,
     heap: Vec<HItem3>,
@@ -970,8 +1084,8 @@ struct HItem3 {
 impl WitnessState {
     fn new(n: usize) -> Self {
         Self {
-            dist: vec![f32::INFINITY; n],
-            hops: vec![0; n],
+            // All zero, so that memory is only taken where a search has been.
+            dist: vec![0.0; n],
             timestamp: vec![0; n],
             current_ts: 0,
             heap: Vec::new(),
@@ -984,7 +1098,6 @@ impl WitnessState {
     fn search(
         &mut self,
         fwd: &[Vec<(u32, f32, f32, u32)>],
-        contracted: &[bool],
         src: u32,
         target: u32,
         exclude: u32,
@@ -1001,7 +1114,6 @@ impl WitnessState {
         self.heap.clear();
 
         self.dist[src as usize] = 0.0;
-        self.hops[src as usize] = 0;
         self.timestamp[src as usize] = ts;
         self.touched.push(src);
         self.heap.push(HItem3 {
@@ -1027,7 +1139,7 @@ impl WitnessState {
                 continue;
             }
             for &(w, ew, _, _via) in &fwd[top.v as usize] {
-                if w == exclude || contracted[w as usize] {
+                if w == exclude {
                     continue;
                 }
                 let nd = top.d + ew;
@@ -1041,7 +1153,6 @@ impl WitnessState {
                 };
                 if nd < prev {
                     self.dist[w as usize] = nd;
-                    self.hops[w as usize] = top.h + 1;
                     if self.timestamp[w as usize] != ts {
                         self.timestamp[w as usize] = ts;
                         self.touched.push(w);
@@ -1124,18 +1235,14 @@ fn pop_h3(h: &mut Vec<HItem3>) -> Option<HItem3> {
 fn simulate_contract(
     fwd: &[Vec<(u32, f32, f32, u32)>],
     bwd: &[Vec<(u32, f32, f32, u32)>],
-    contracted: &[bool],
     v: u32,
     wstate: &mut WitnessState,
 ) -> usize {
     let v_us = v as usize;
     let mut added = 0usize;
     for &(u, wuv, _, _) in &bwd[v_us] {
-        if u == v || contracted[u as usize] {
-            continue;
-        }
         for &(w, wvw, _, _) in &fwd[v_us] {
-            if w == v || w == u || contracted[w as usize] {
+            if w == u {
                 continue;
             }
             let shortcut_w = wuv + wvw;
@@ -1149,7 +1256,7 @@ fn simulate_contract(
             if existing_better {
                 continue;
             }
-            if wstate.search(fwd, contracted, u, w, v, shortcut_w, WITNESS_HOPS_LIMIT) {
+            if wstate.search(fwd, u, w, v, shortcut_w, WITNESS_HOPS_LIMIT) {
                 continue;
             }
             added += 1;
@@ -1170,20 +1277,12 @@ fn simulate_contract(
 fn edge_diff_priority(
     fwd: &[Vec<(u32, f32, f32, u32)>],
     bwd: &[Vec<(u32, f32, f32, u32)>],
-    contracted: &[bool],
     deleted_neighbors: &[u32],
     v: u32,
     wstate: &mut WitnessState,
 ) -> i32 {
-    let shortcuts = simulate_contract(fwd, bwd, contracted, v, wstate) as i32;
-    let din = bwd[v as usize]
-        .iter()
-        .filter(|&&(u, _, _, _)| !contracted[u as usize])
-        .count() as i32;
-    let dout = fwd[v as usize]
-        .iter()
-        .filter(|&&(u, _, _, _)| !contracted[u as usize])
-        .count() as i32;
+    let shortcuts = simulate_contract(fwd, bwd, v, wstate) as i32;
+    let (din, dout) = (bwd[v as usize].len() as i32, fwd[v as usize].len() as i32);
     4 * (2 * shortcuts - (din + dout)) + deleted_neighbors[v as usize] as i32
 }
 
@@ -1200,30 +1299,18 @@ fn use_edge_diff_order() -> bool {
 fn contract_vertex(
     fwd: &mut Vec<Vec<(u32, f32, f32, u32)>>,
     bwd: &mut Vec<Vec<(u32, f32, f32, u32)>>,
-    contracted: &[bool],
     v: u32,
+    name: u32,
     wstate: &mut WitnessState,
 ) -> usize {
     let v_us = v as usize;
     let bwd_v = bwd[v_us].clone();
     let fwd_v = fwd[v_us].clone();
 
-    let mut max_out_w: f32 = 0.0;
-    for &(_, w, _, _) in &fwd_v {
-        if w > max_out_w {
-            max_out_w = w;
-        }
-    }
-
     let mut added = 0usize;
     for &(u, wuv, duv, _) in &bwd_v {
-        if u == v || contracted[u as usize] {
-            continue;
-        }
-        let limit_global = wuv + max_out_w;
-        let _ = limit_global;
         for &(w, wvw, dvw, _) in &fwd_v {
-            if w == v || w == u || contracted[w as usize] {
+            if w == u {
                 continue;
             }
             let shortcut_w = wuv + wvw;
@@ -1240,7 +1327,6 @@ fn contract_vertex(
             }
             let has_witness = wstate.search(
                 fwd,
-                contracted,
                 u,
                 w,
                 v,
@@ -1250,8 +1336,8 @@ fn contract_vertex(
             if has_witness {
                 continue;
             }
-            update_or_add(&mut fwd[u as usize], w, shortcut_w, shortcut_d, v);
-            update_or_add(&mut bwd[w as usize], u, shortcut_w, shortcut_d, v);
+            update_or_add(&mut fwd[u as usize], w, shortcut_w, shortcut_d, name);
+            update_or_add(&mut bwd[w as usize], u, shortcut_w, shortcut_d, name);
             added += 1;
         }
     }

@@ -42,6 +42,7 @@ pub mod gpu_population;
 pub mod gpu_polish;
 #[cfg(feature = "gpu")]
 pub mod hgs;
+pub mod ejection;
 pub mod route_exact;
 pub mod population;
 pub mod genetic;

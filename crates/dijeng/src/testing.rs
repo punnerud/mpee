@@ -57,6 +57,6 @@ pub fn write_map(map: &str, roads: &[(i64, i64)], at: impl Fn(i64) -> (f64, f64)
         addresses: Vec::new(),
         streets: st,
     };
-    crate::build::write_map(parse, map, "car", None, None, false).unwrap();
+    crate::build::write_map(parse, map, "car", None, false).unwrap();
     crate::build::contract(map, 0).unwrap();
 }

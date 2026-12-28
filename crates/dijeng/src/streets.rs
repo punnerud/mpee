@@ -446,16 +446,56 @@ pub struct Parsed {
     pub metres: Vec<f32>,
     pub way: Vec<u32>,
     pub way_id: Vec<i64>,
-    pub way_text: Vec<[Option<Box<str>>; TEXTS]>,
+    /// Numbers of texts in `texts`.
+    pub way_text: Vec<[u32; TEXTS]>,
+    pub texts: Texts,
     pub way_flags: Vec<u16>,
     pub way_class: Vec<u8>,
     pub left_hand: bool,
     pub data_version: String,
 }
 
+/// Texts, every one stored once. Number 0 is none.
+pub struct Texts {
+    ids: HashMap<Box<str>, u32>,
+    off: Vec<u32>,
+    text: Vec<u8>,
+}
+
+impl Default for Texts {
+    fn default() -> Texts {
+        Texts { ids: HashMap::from([("".into(), 0)]), off: vec![0, 0], text: Vec::new() }
+    }
+}
+
+impl Texts {
+    pub fn add(&mut self, text: &str) -> u32 {
+        if let Some(&id) = self.ids.get(text) {
+            return id;
+        }
+        let id = self.ids.len() as u32;
+        self.ids.insert(text.into(), id);
+        self.text.extend_from_slice(text.as_bytes());
+        self.off.push(self.text.len() as u32);
+        id
+    }
+}
+
+/// Where in a file the travel times are.
+#[cfg(feature = "native")]
+pub(crate) fn secs_at(path: &std::path::Path) -> std::io::Result<usize> {
+    use std::io::Read;
+    /// Which of the parts, as `save` writes them.
+    const SECS: usize = 5;
+    let mut head = vec![0; MAGIC.len() + 8 * PARTS];
+    std::fs::File::open(path)?.read_exact(&mut head)?;
+    let lens = head[MAGIC.len()..].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize);
+    Ok(head.len() + lens.take(SECS).map(|n| n.next_multiple_of(8)).sum::<usize>())
+}
+
 impl Parsed {
     /// Turn into the stored form. `new_id` is the node renumbering of `net`.
-    pub fn finish(self, new_id: &[u32], net: &Net) -> Streets {
+    pub fn finish(mut self, new_id: &[u32], net: &Net) -> Streets {
         let n = new_id.len();
         let mut base = vec![0u32; n];
         let mut pos = vec![(0, 0); n];
@@ -466,6 +506,8 @@ impl Parsed {
             pos[new] = self.pos[b];
             osm_id[new] = self.osm_id[b];
         }
+        (self.base, self.pos, self.osm_id) = Default::default();
+        self.ends.iter_mut().for_each(|e| *e = (new_id[e.0 as usize], new_id[e.1 as usize]));
         let nets = networks(net);
         let (up, down) = core_reach(net, &nets);
         let mut sink: Vec<u32> = (0..n as u32).collect();
@@ -491,10 +533,8 @@ impl Parsed {
         let m = self.ends.len();
         let mut flags = vec![0u8; m];
         let (mut small, mut small_net) = (Vec::new(), Vec::new());
-        let mut ends = Vec::with_capacity(m);
         let mut adj_head = vec![0u32; n + 1];
-        for (s, &(a, b)) in self.ends.iter().enumerate() {
-            let (x, y) = (new_id[a as usize], new_id[b as usize]);
+        for (s, &(x, y)) in self.ends.iter().enumerate() {
             if plain(x, y) {
                 flags[s] |= seg::PLAIN_B;
             }
@@ -541,7 +581,6 @@ impl Parsed {
                     flags[s] |= bit;
                 }
             }
-            ends.push((x, y));
             adj_head[x as usize + 1] += 1;
             adj_head[y as usize + 1] += 1;
         }
@@ -550,37 +589,20 @@ impl Parsed {
         }
         let mut cur = adj_head.clone();
         let mut adj = vec![0u32; 2 * m];
-        for (s, &(x, y)) in ends.iter().enumerate() {
+        for (s, &(x, y)) in self.ends.iter().enumerate() {
             for (v, bit) in [(x, 0), (y, 1)] {
                 adj[cur[v as usize] as usize] = (s as u32) << 1 | bit;
                 cur[v as usize] += 1;
             }
         }
-        let (grid, cell_head, cell_segs) = index(&ends, &pos, |s| self.secs[s].0.is_finite() || self.secs[s].1.is_finite());
+        let (grid, cell_head, cell_segs) = index(&self.ends, &pos, |s| self.secs[s].0.is_finite() || self.secs[s].1.is_finite());
 
-        let mut ids: HashMap<Box<str>, u32> = HashMap::from([("".into(), 0)]);
-        let (mut text_off, mut text) = (vec![0u32, 0], Vec::new());
-        let way_text: Vec<[u32; TEXTS]> = self
-            .way_text
-            .into_iter()
-            .map(|t| {
-                t.map(|t| {
-                    t.map_or(0, |t| {
-                        *ids.entry(t).or_insert_with_key(|t| {
-                            text.extend_from_slice(t.as_bytes());
-                            text_off.push(text.len() as u32);
-                            text_off.len() as u32 - 2
-                        })
-                    })
-                })
-            })
-            .collect();
         Streets {
             base: base.into(),
             sink: sink.into(),
             pos: pos.into(),
             osm_id: osm_id.into(),
-            ends: ends.into(),
+            ends: self.ends.into(),
             secs: self.secs.into(),
             metres: self.metres.into(),
             way: self.way.into(),
@@ -591,11 +613,11 @@ impl Parsed {
             cell_segs: cell_segs.into(),
             grid,
             way_id: self.way_id.into(),
-            way_text: way_text.into(),
+            way_text: self.way_text.into(),
             way_flags: self.way_flags.into(),
             way_class: self.way_class.into(),
-            text_off: text_off.into(),
-            text: text.into(),
+            text_off: self.texts.off.into(),
+            text: self.texts.text.into(),
             left_hand: self.left_hand,
             data_version: self.data_version,
             profile: String::new(),

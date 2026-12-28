@@ -947,7 +947,8 @@ impl Default for MigrationPool {
 ///
 /// Returns the best hard-feasible solution found, or `None` if the problem is
 /// outside the v1 envelope / Split never produced a feasible partition. Runs
-/// until `deadline` (or a generation cap when no deadline is set). `seeds` may
+/// until `deadline` (or a generation cap when no deadline is set), or until
+/// `patience` generations in a row bring nothing better. `seeds` may
 /// supply warm individuals (e.g. the multi-start best) to fold into the initial
 /// population — they only help (best-of by cost).
 pub fn solve_genetic(
@@ -957,6 +958,7 @@ pub fn solve_genetic(
     max_passes: usize,
     seed: u64,
     deadline: Option<Instant>,
+    patience: usize,
     seeds: &[Solution],
     migration: Option<&MigrationPool>,
 ) -> Option<Solution> {
@@ -1174,6 +1176,7 @@ pub fn solve_genetic(
 
     let max_gens = if deadline.is_some() { usize::MAX } else { 2000 };
     let mut gens_since_improve = 0usize;
+    let mut in_vain = 0usize; // the same, but restarts don't reset it
     let mut gen_count = 0usize;
     // Share of offspring produced by SREX (whole-route exchange) instead of
     // OX+Split (ordering recombination). Both operators feed the same
@@ -1242,6 +1245,10 @@ pub fn solve_genetic(
     let esc_schedule = edu_esc_schedule();
     for gen in 0..max_gens {
         gen_count = gen;
+        if in_vain >= patience {
+            break;
+        }
+        in_vain += 1;
         if let Some(d) = deadline {
             if Instant::now() >= d {
                 break;
@@ -1335,6 +1342,7 @@ pub fn solve_genetic(
                         best_cost = winner.summary.cost;
                         best = winner;
                         gens_since_improve = 0;
+                        in_vain = 0;
                         if let Some(pool) = migration {
                             pool.publish(&best);
                         }
@@ -1419,6 +1427,7 @@ pub fn solve_genetic(
             best_cost = child.summary.cost;
             best = child.clone();
             gens_since_improve = 0;
+            in_vain = 0;
             if let Some(pool) = migration {
                 pool.publish(&best);
             }
@@ -1484,6 +1493,7 @@ pub fn solve_genetic_parallel(
     max_passes: usize,
     base_seed: u64,
     deadline: Option<Instant>,
+    patience: usize,
     n_islands: usize,
     seeds: &[Solution],
 ) -> Option<Solution> {
@@ -1512,6 +1522,7 @@ pub fn solve_genetic_parallel(
                 max_passes,
                 base_seed.wrapping_add(i.wrapping_mul(0x9E37)),
                 deadline,
+                patience,
                 isl_seeds,
                 if migrate { Some(&pool) } else { None },
             )

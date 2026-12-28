@@ -548,7 +548,7 @@ def main():
     m.Minimize(travel_cost + depot_cost - priority_reward)
 
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 30.0
+    solver.parameters.max_time_in_seconds = float(os.environ.get("CPSAT_TIME_LIMIT_S", 30))
     status = solver.Solve(m)
 
     print("status:", solver.StatusName(status))

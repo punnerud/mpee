@@ -162,6 +162,11 @@ struct Cli {
     #[arg(short = 'l', long)]
     time_limit_s: Option<f64>,
 
+    /// Stop earlier, after this many attempts per stop without finding
+    /// anything better. 0 uses all of the time limit.
+    #[arg(long, default_value_t = 100)]
+    patience: usize,
+
     /// Print progress to stderr.
     #[arg(short = 'v', long, default_value_t = false)]
     verbose: bool,
@@ -662,6 +667,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ils_iters: eff_ils_iters,
         ils_kick_size: eff_ils_kick,
         time_limit_ms: cli.time_limit_s.map(|s| (s * 1000.0).round() as u64),
+        patience: (cli.patience > 0).then_some(cli.patience),
         verbose: cli.verbose,
         warm_start: None,
         use_gpu: cli.gpu,

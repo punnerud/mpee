@@ -344,6 +344,12 @@ pub struct SummaryOut {
     /// Worst single lateness (seconds).
     #[serde(default, skip_serializing_if = "crate::solution::is_zero_time")]
     pub max_lateness: Time,
+    /// Units loaded beyond what the vehicles take, and seconds driven beyond
+    /// their shifts. Only when soft constraints allowed it.
+    #[serde(default, skip_serializing_if = "crate::solution::is_zero_time")]
+    pub overload: i64,
+    #[serde(default, skip_serializing_if = "crate::solution::is_zero_time")]
+    pub overtime: Time,
 }
 
 /// One late stop: which job, when it was reached, when it was due, and by how
@@ -384,6 +390,11 @@ pub struct RouteOut {
     /// Total soft lateness on this route (seconds); 0 when on-time.
     #[serde(default, skip_serializing_if = "crate::solution::is_zero_time")]
     pub time_warp: Time,
+    /// As in the summary, for this route.
+    #[serde(default, skip_serializing_if = "crate::solution::is_zero_time")]
+    pub overload: i64,
+    #[serde(default, skip_serializing_if = "crate::solution::is_zero_time")]
+    pub overtime: Time,
     pub steps: Vec<Step>,
 }
 
@@ -433,6 +444,8 @@ pub fn to_output(
         time_warp,
         late_jobs: late.len(),
         max_lateness,
+        overload: routes_out.iter().map(|r| r.overload).sum(),
+        overtime: routes_out.iter().map(|r| r.overtime).sum(),
     };
 
     let unassigned = sol.unassigned.iter().map(|t| {
@@ -736,6 +749,8 @@ fn route_steps(
         waiting_time: total_wait,
         distance: total_dist,
         time_warp: total_lateness,
+        overload: r.metrics.load_excess as i64,
+        overtime: r.metrics.dur_excess as Time,
         steps,
     }
 }

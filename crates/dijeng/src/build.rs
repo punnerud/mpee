@@ -21,7 +21,8 @@ use crate::streets::{Net, Streets};
 /// caches from older versions are rebuilt instead of silently reused.
 /// 2: turn restrictions, access rules, realistic car speeds, `.addr`.
 /// 3: `.streets` (snap along roads, guidance), ferries.
-const BUILD_VERSION: &str = "3";
+/// 4: same routes, but roads kept together in memory and a smaller hierarchy.
+const BUILD_VERSION: &str = "4";
 
 /// Paths written (or reused) and graph size, returned by [`build_cache`].
 pub struct BuildResult {
@@ -111,30 +112,35 @@ pub fn contract(map: &str, exclude: u16) -> Result<PathBuf, String> {
     let streets = crate::streets::Streets::load_mmap(format!("{map}.streets").as_ref(), pp.graph.n)
         .map_err(|e| format!("{map}.streets: {e}"))?;
     let (g, dist) = (&pp.graph, &pp.edge_dist);
-    let (mut head, mut to, mut w, mut d) = (vec![0u32], Vec::new(), Vec::new(), Vec::new());
-    for u in 0..g.n {
-        for k in g.head[u] as usize..g.head[u + 1] as usize {
-            let v = g.edge_to[k];
-            let off = !g.edge_w[k].is_finite()
-                || exclude != 0
-                && dist[k] != 0.0
-                && streets.between(u as u32, v).is_some_and(|(s, _)| streets.flags(s) & exclude != 0);
-            if !off {
-                to.push(v);
-                w.push(g.edge_w[k]);
-                d.push(dist[k]);
+    let j = if exclude == 0 && g.edge_w.iter().all(|w| w.is_finite()) {
+        crate::junctions::Junctions::new(g, &pp.reverse, dist)
+    } else {
+        let (mut head, mut to, mut w, mut d) = (vec![0u32], Vec::new(), Vec::new(), Vec::new());
+        for u in 0..g.n {
+            for k in g.head[u] as usize..g.head[u + 1] as usize {
+                let v = g.edge_to[k];
+                let off = !g.edge_w[k].is_finite()
+                    || exclude != 0
+                        && dist[k] != 0.0
+                        && streets.between(u as u32, v).is_some_and(|(s, _)| streets.flags(s) & exclude != 0);
+                if !off {
+                    to.push(v);
+                    w.push(g.edge_w[k]);
+                    d.push(dist[k]);
+                }
             }
+            head.push(to.len() as u32);
         }
-        head.push(to.len() as u32);
-    }
-    let graph = crate::graph::CsrGraph { n: g.n, head: head.into(), edge_to: to.into(), edge_w: w.into() };
-    let (rev, _) = crate::bidir::transpose_with_dist(&graph, &d);
-    let j = crate::junctions::Junctions::new(&graph, &rev, &d);
-    drop((graph, rev, d));
-    let first = regions(map);
-    let mut h = if first.len() > 1 {
-        let region: Vec<u32> = j.kept.iter().map(|&v| first.partition_point(|&f| f <= v) as u32 - 1).collect();
-        crate::ch::build_in_regions(&j.graph, &j.dist, &region).0
+        let graph = crate::graph::CsrGraph { n: g.n, head: head.into(), edge_to: to.into(), edge_w: w.into() };
+        let (rev, _) = crate::bidir::transpose_with_dist(&graph, &d);
+        crate::junctions::Junctions::new(&graph, &rev, &d)
+    };
+    let region = split(&j.kept, &regions(map));
+    let mut h = if region.last().is_some_and(|&r| r > 0) {
+        // Speeds that have been set once will be set again.
+        let kept = PathBuf::from(format!("{map}.kept"));
+        let again = exclude == 0 && Path::new(&format!("{map}.pp.orig")).is_file();
+        crate::ch::build_in_regions_kept(&j.graph, &j.dist, &region, again.then_some(kept.as_path())).0
     } else {
         crate::ch::build_with_dist(&j.graph, &j.dist)
     };
@@ -153,7 +159,7 @@ pub fn contract(map: &str, exclude: u16) -> Result<PathBuf, String> {
 /// shared where the file system can.
 pub fn copy_map(map: &str, to: &str) -> Result<(), String> {
     for (from, ext) in
-        [("pp", "pp.orig"), ("streets", "streets.orig"), ("pp", "pp"), ("streets", "streets"), ("names", "names"), ("addr", "addr"), ("elev", "elev")]
+        [("pp", "pp.orig"), ("streets", "streets.orig"), ("pp", "pp"), ("streets", "streets"), ("names", "names"), ("addr", "addr"), ("elev", "elev"), ("regions", "regions")]
     {
         let (from, to) = (format!("{map}.{from}"), format!("{to}.{ext}"));
         let _ = std::fs::remove_file(&to);
@@ -183,7 +189,7 @@ pub fn set_speeds(map: &str, speeds: &std::collections::HashMap<(i64, i64), f32>
         }
     }
     let pp = crate::cache_pp::load_mmap(file("pp.orig")).map_err(|e| err(&file("pp.orig"), e))?;
-    let mut st = crate::streets::Streets::load_mmap(&file("streets.orig"), pp.graph.n)
+    let st = crate::streets::Streets::load_mmap(&file("streets.orig"), pp.graph.n)
         .map_err(|e| err(&file("streets.orig"), e))?;
     let id = |v: u32| st.osm_id[st.base[v as usize] as usize];
     let measured = |u: u32, v: u32, metres: f32| {
@@ -191,38 +197,54 @@ pub fn set_speeds(map: &str, speeds: &std::collections::HashMap<(i64, i64), f32>
         Some(if kmh > 0.0 { metres / (kmh / 3.6) } else { f32::INFINITY })
     };
     let g = &pp.graph;
-    let mut w = g.edge_w.to_vec();
-    for u in 0..g.n as u32 {
+    let starts: crate::search::IdMap<u64, ()> = speeds.keys().map(|k| (k.0 as u64, ())).collect();
+    // Copies of the files, with only the numbers that change written; where
+    // the file system can, they share the rest.
+    let (new_pp, new_st) = (file("pp.new"), file("streets.new"));
+    let patch = |orig: &str, new: &Path, at: Vec<(usize, f32)>| -> std::io::Result<()> {
+        let _ = std::fs::remove_file(new);
+        std::fs::copy(file(orig), new)?;
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(new)?;
+        let mut bytes = unsafe { memmap2::MmapMut::map_mut(&f)? };
+        for (at, x) in at {
+            bytes[at..at + 4].copy_from_slice(&x.to_le_bytes());
+        }
+        bytes.flush()
+    };
+    let (forth, back) = crate::cache_pp::weights_at(g.n, g.m());
+    let secs_at = crate::streets::secs_at(&file("streets.orig")).map_err(|e| err(&file("streets.orig"), e))?;
+    let (mut w, mut secs) = (Vec::new(), Vec::new());
+    for u in (0..g.n as u32).filter(|&u| starts.contains_key(&(id(u) as u64))) {
         for k in g.head[u as usize] as usize..g.head[u as usize + 1] as usize {
-            let v = g.edge_to[k];
-            if pp.edge_dist[k] == 0.0 {
+            let (v, metres, old) = (g.edge_to[k], pp.edge_dist[k], g.edge_w[k]);
+            if metres == 0.0 {
                 continue;
             }
-            if let Some(secs) = measured(u, v, pp.edge_dist[k]) {
+            if let Some(new) = measured(u, v, metres) {
                 // Whatever is spent waiting at the end stays the same.
-                let before = st.between(u, v).map_or(w[k], |(s, f)| st.travel(s, f));
-                w[k] = secs + (w[k] - before).max(0.0);
+                let before = st.between(u, v).map_or(old, |(s, f)| st.travel(s, f));
+                let new = new + (old - before).max(0.0);
+                w.push((forth + 4 * k, new));
+                let r = &pp.reverse;
+                for i in r.head[v as usize] as usize..r.head[v as usize + 1] as usize {
+                    if r.edge_to[i] == u && r.edge_w[i] == old && pp.rev_edge_dist[i] == metres {
+                        w.push((back + 4 * i, new));
+                    }
+                }
+            }
+        }
+        if st.base[u as usize] != u {
+            continue;
+        }
+        for (s, v, forward) in st.at(u) {
+            if let Some(new) = measured(u, v, st.metres[s as usize]).filter(|_| st.travel(s, forward).is_finite()) {
+                secs.push((secs_at + 8 * s as usize + if forward { 0 } else { 4 }, new));
             }
         }
     }
-    let mut found = 0;
-    let mut secs = st.secs.to_vec();
-    for (s, &(a, b)) in st.ends.iter().enumerate() {
-        let (ab, ba) = &mut secs[s];
-        for (u, v, t) in [(a, b, ab), (b, a, ba)] {
-            if let Some(new) = measured(u, v, st.metres[s]).filter(|_| t.is_finite()) {
-                *t = new;
-                found += 1;
-            }
-        }
-    }
-    st.secs = secs.into();
-    let graph = crate::graph::CsrGraph { n: g.n, head: g.head.clone(), edge_to: g.edge_to.clone(), edge_w: w.into() };
-    let (reverse, rev_dist) = crate::bidir::transpose_with_dist(&graph, &pp.edge_dist);
-    // Beside the old files, then in their place: they may be in use.
-    let (new_pp, new_st) = (file("pp.new"), file("streets.new"));
-    crate::cache_pp::save(&new_pp, &graph, &reverse, &pp.light_count, &pp.new_id, &pp.coords, pp.delta, &pp.edge_dist, &rev_dist)
-        .and_then(|_| st.save(&new_st))
+    let found = secs.len();
+    patch("pp.orig", &new_pp, w)
+        .and_then(|_| patch("streets.orig", &new_st, secs))
         .and_then(|_| std::fs::rename(&new_pp, file("pp")))
         .and_then(|_| std::fs::rename(&new_st, file("streets")))
         .map_err(|e| err(&file("pp"), e))?;
@@ -369,12 +391,12 @@ pub fn extract(
     if !keep_csr {
         let _ = std::fs::remove_file(&csr_path);
     }
-    write_map(parse, base, profile.mode().name(), elev_old, None, progress)
+    write_map(parse, base, profile.mode().name(), elev_old, progress)
 }
 
 /// Remove what was derived from an earlier build of the map.
 fn clear(base: &str) {
-    for old in ["ch", "version", "pp.orig", "streets.orig", "regions"] {
+    for old in ["ch", "version", "pp.orig", "streets.orig", "regions", "kept"] {
         let _ = std::fs::remove_file(format!("{base}.{old}"));
     }
     for set in 1..1u16 << crate::streets::CLASSES.len() {
@@ -395,26 +417,32 @@ pub fn join(maps: &[String], base: &str, progress: bool) -> Result<(usize, usize
         return Err(format!("{base}: the joined map needs a name of its own"));
     }
     let _silencer = StdoutSilencer::new(!progress);
+    for map in maps {
+        // A joined map is as fast as its slowest part.
+        if std::fs::read_to_string(format!("{map}.version")).is_ok_and(|v| v.trim() != BUILD_VERSION) {
+            eprintln!("[join] {map} was built by another version; routes are faster if it is built anew");
+        }
+    }
     clear(base);
-    let (parse, region, joined) = crate::join::parse(maps)?;
-    println!("[join] {} maps, {} shared places, {} nodes", maps.len(), joined.shared, parse.graph.n);
-    if joined.extra > 0 {
-        println!("[join] {} roads at shared places known to one map only", joined.extra);
+    let crate::join::Joined { graph, coords, names, streets, first, shared, extra } =
+        crate::join::join(maps)?;
+    println!("[join] {} maps, {shared} shared places, {} nodes", maps.len(), graph.graph.n);
+    if extra > 0 {
+        println!("[join] {extra} roads at shared places known to one map only");
     }
     let profile = Streets::load_mmap(format!("{}.streets", maps[0]).as_ref(), nodes_in(&maps[0])?)
         .map_err(|e| format!("{}.streets: {e}", maps[0]))?
         .profile;
-    let mut first = vec![0usize; maps.len()];
-    region.iter().for_each(|&r| first[r as usize] += 1);
-    let made = write_map(parse, base, &profile, None, Some(region), progress)?;
-    let mut at = 0;
+    let made = save_map(base, &profile, graph, coords, names, streets, None, progress)?;
+    if let Err(e) = crate::join::addresses(maps, format!("{base}.addr").as_ref()) {
+        eprintln!("[join] failed to write address sidecar: {e}");
+    }
     let lines: String = first
         .iter()
         .zip(maps)
-        .map(|(count, map)| {
-            at += count;
+        .map(|(at, map)| {
             let name = Path::new(map).file_name().unwrap_or_default().to_string_lossy();
-            format!("{}\t{name}\n", at - count)
+            format!("{at}\t{name}\n")
         })
         .collect();
     std::fs::write(format!("{base}.regions"), lines).map_err(|e| format!("{base}.regions: {e}"))?;
@@ -425,6 +453,23 @@ pub fn join(maps: &[String], base: &str, progress: bool) -> Result<(usize, usize
 
 fn nodes_in(map: &str) -> Result<usize, String> {
     crate::cache_pp::load_mmap(format!("{map}.pp")).map(|p| p.graph.n).map_err(|e| format!("{map}.pp: {e}"))
+}
+
+/// Junctions in a region of the hierarchy, about. Smaller ones are quicker to
+/// do again when speeds change, but leave more to the top.
+const REGION: usize = 200_000;
+
+/// The region of every junction: the parts of the map, cut into pieces that
+/// lie together. `kept` are the junctions' nodes, in order.
+fn split(kept: &[u32], first: &[u32]) -> Vec<u32> {
+    let mut region = Vec::with_capacity(kept.len());
+    let mut next = 0;
+    for part in kept.chunk_by(|a, b| first.partition_point(|f| f <= a) == first.partition_point(|f| f <= b)) {
+        let pieces = part.len().div_ceil(REGION);
+        region.extend((0..part.len()).map(|i| next + (i * pieces / part.len()) as u32));
+        next += pieces as u32;
+    }
+    region
 }
 
 /// The first node of every part of a joined map; empty for others.
@@ -438,12 +483,9 @@ pub(crate) fn write_map(
     base: &str,
     profile: &str,
     elev_old: Option<Vec<f32>>,
-    region: Option<Vec<u32>>,
     progress: bool,
 ) -> Result<(usize, usize), String> {
-    use crate::{cache_pp, names, osm, preprocess::relabel};
-    let file = |ext: &str| PathBuf::from(format!("{base}.{ext}"));
-    let (pp_path, names_path, addr_path) = (file("pp"), file("names"), file("addr"));
+    use crate::{names, osm, preprocess::relabel};
     let osm::OsmParse { graph, coords, edge_dist, node_name, name_pool, street_nodes, addresses, streets } = parse;
 
     // delta = average edge weight / average degree (matches bench_pp / iOS).
@@ -464,19 +506,65 @@ pub(crate) fn write_map(
 
     let new_id = {
         let (rev, _) = crate::bidir::transpose_with_dist(&graph, edge_dist.as_slice());
-        crate::junctions::order(&graph, &rev, edge_dist.as_slice(), &coords, region.as_deref())
+        crate::junctions::order(&graph, &rev, edge_dist.as_slice(), &coords)
     };
     let pre = relabel(&graph, Some(delta), edge_dist.as_slice(), new_id);
-    let (reverse, rev_edge_dist) =
-        crate::bidir::transpose_with_dist(&pre.graph, pre.edge_dist.as_slice());
-    let mut new_coords = vec![(0.0f32, 0.0f32); graph.n];
+    drop((graph, edge_dist));
+    let n = pre.graph.n;
+    let mut new_coords = vec![(0.0f32, 0.0f32); n];
     // Street names follow the same node permutation as coords, so the sidecar
     // stays aligned with the `.pp` coords (and hence the snap grid).
-    let mut new_name_id = vec![names::NO_NAME; graph.n];
-    for old in 0..graph.n {
+    let mut new_name_id = vec![names::NO_NAME; n];
+    for old in 0..n {
         new_coords[pre.new_id[old] as usize] = coords[old];
         new_name_id[pre.new_id[old] as usize] = node_name[old];
     }
+    drop((coords, node_name));
+    let elev = elev_old.map(|old| {
+        let mut new = vec![f32::NAN; n];
+        old.iter().zip(&pre.new_id[..]).for_each(|(&e, &v)| new[v as usize] = e);
+        new
+    });
+    let names = Names { of_node: new_name_id, pool: name_pool, nodes: street_nodes };
+    let made = save_map(base, profile, pre, new_coords, names, streets, elev, progress)?;
+    // House numbers have coordinates and a grid of their own, so the order of
+    // the nodes doesn't matter. Deletable like .names.
+    let path = PathBuf::from(format!("{base}.addr"));
+    match crate::addresses::save(&path, &addresses) {
+        Ok(n) if progress => println!("[build] address sidecar: {n} points → {}", path.display()),
+        Ok(_) => {}
+        Err(e) => eprintln!("[build] failed to write address sidecar: {e}"),
+    }
+    Ok(made)
+}
+
+pub(crate) struct Names {
+    /// By new node id.
+    pub of_node: Vec<u32>,
+    pub pool: Vec<String>,
+    /// The nodes of every street, by old id.
+    pub nodes: Vec<Vec<u32>>,
+}
+
+/// Write all files of a map but the hierarchy and the addresses. What is by node is in the new
+/// order already, except in `streets` and `names.nodes`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_map(
+    base: &str,
+    profile: &str,
+    pre: crate::preprocess::Preprocessed,
+    coords: Vec<(f32, f32)>,
+    names: Names,
+    streets: crate::streets::Parsed,
+    elev: Option<Vec<f32>>,
+    progress: bool,
+) -> Result<(usize, usize), String> {
+    use crate::{cache_pp, names};
+    let file = |ext: &str| PathBuf::from(format!("{base}.{ext}"));
+    let (pp_path, names_path) = (file("pp"), file("names"));
+    let Names { of_node, pool: name_pool, nodes: street_nodes } = names;
+    let (reverse, rev_edge_dist) =
+        crate::bidir::transpose_with_dist(&pre.graph, pre.edge_dist.as_slice());
 
     // Per-street node lists for intersection search → a CSR keyed by street id.
     // Remap each node to the new order, sort + dedup so two streets' lists can
@@ -492,20 +580,25 @@ pub(crate) fn write_map(
         street_node_flat.extend_from_slice(&remapped);
     }
     street_offsets[k] = street_node_flat.len() as u32;
+    drop(street_nodes);
 
-    let net = Net { graph: pre.graph, reverse, dist: pre.edge_dist };
     cache_pp::save(
         pp_path.as_path(),
-        &net.graph,
-        &net.reverse,
+        &pre.graph,
+        &reverse,
         &pre.light_count,
         &pre.new_id,
-        &new_coords,
-        delta,
-        &net.dist,
+        &coords,
+        pre.delta_used,
+        &pre.edge_dist,
         &rev_edge_dist,
     )
     .map_err(|e| format!("pp save: {e}"))?;
+    drop((rev_edge_dist, coords, pre.light_count, reverse, pre.graph, pre.edge_dist));
+    // From here on it is read from the file, which can leave memory again.
+    let cache_pp::PpFull { graph, reverse, edge_dist, .. } =
+        cache_pp::load_mmap(&pp_path).map_err(|e| format!("{}: {e}", pp_path.display()))?;
+    let net = Net { graph, reverse, dist: edge_dist };
 
     let mut streets = streets.finish(&pre.new_id, &net);
     streets.profile = profile.to_owned();
@@ -513,30 +606,18 @@ pub(crate) fn write_map(
 
     // Street-name + intersection sidecar for offline geocoding (deletable when
     // only routing is needed — it never affects route/solve).
-    if let Err(e) = names::save(&names_path, &new_name_id, &name_pool, &street_offsets, &street_node_flat) {
+    if let Err(e) = names::save(&names_path, &of_node, &name_pool, &street_offsets, &street_node_flat) {
         eprintln!("[build] failed to write names sidecar: {e}");
     }
 
     // Elevation sidecar, permuted to the same node order as coords/.pp.
-    if let Some(elev) = &elev_old {
-        let mut new_elev = vec![f32::NAN; graph.n];
-        for old in 0..graph.n {
-            new_elev[pre.new_id[old] as usize] = elev[old];
-        }
+    if let Some(elev) = &elev {
         let elev_path = file("elev");
-        if let Err(e) = crate::elevation::save_elev(&elev_path, &new_elev) {
+        if let Err(e) = crate::elevation::save_elev(&elev_path, elev) {
             eprintln!("[build] failed to write elevation sidecar: {e}");
         } else if progress {
             println!("[build] elevation sidecar: {}", elev_path.display());
         }
-    }
-
-    // House-number address sidecar (independent of the routing graph — its own
-    // coords + grid, so no node permutation applies). Deletable like .names.
-    match crate::addresses::save(&addr_path, &addresses) {
-        Ok(n) if progress => println!("[build] address sidecar: {n} points → {}", addr_path.display()),
-        Ok(_) => {}
-        Err(e) => eprintln!("[build] failed to write address sidecar: {e}"),
     }
 
     Ok((net.graph.n, net.graph.m()))
