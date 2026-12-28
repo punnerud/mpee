@@ -58,12 +58,12 @@ def cost(problem, routes):
     return total
 
 
-def brooom(program, file, seconds, threads, flat):
+def brooom(program, file, seconds, threads, python):
     env = dict(os.environ, **({"RAYON_NUM_THREADS": str(threads)} if threads else {}))
     start = time.monotonic()
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "out.json"
-        subprocess.run([program, "-i", file, "-o", out, "-l", str(seconds), *(["-m", "4", "--decompose", "1"] if flat else ["-m", "16"])], env=env, check=True, capture_output=True)
+        subprocess.run([program, "-i", file, "-o", out, "-l", str(seconds), *(["-m", "4", "-k", "40"] if python else ["-m", "16"])], env=env, check=True, capture_output=True)
         plan = json.loads(out.read_text())
     return [[s["job_id"] for s in r["steps"] if s["type"] == "job"] for r in plan["routes"]], time.monotonic() - start
 
@@ -100,7 +100,7 @@ def main():
     p.add_argument("what", nargs="+")
     p.add_argument("--brooom", required=True)
     p.add_argument("--seconds", type=int, default=10)
-    p.add_argument("--flat", action="store_true", help="MPEE as from Python: large problems in one piece, not in clusters")
+    p.add_argument("--python", action="store_true", help="MPEE with the settings it has from Python")
     a = p.parse_args()
 
     problems = []
@@ -113,7 +113,7 @@ def main():
             assert files, f"no problems called {w}"
             problems += [(f.stem, json.loads(f.read_text())) for f in files]
 
-    print(f"### {' '.join(a.what)}, {a.seconds} s each{', MPEE as from Python' if a.flat else ''}\n")
+    print(f"### {' '.join(a.what)}, {a.seconds} s each{', MPEE as from Python' if a.python else ''}\n")
     print(f"PyVRP {importlib.metadata.version('pyvrp')}, {platform.system()} {platform.machine()}, {os.cpu_count()} processors. "
           "Travel time of the plan; per cent is against PyVRP's, below 0 is better.\n")
     print("| Problem | PyVRP | MPEE, one thread | MPEE, all threads |\n|---|--:|--:|--:|", flush=True)
@@ -122,7 +122,7 @@ def main():
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
             json.dump(problem, f)
             f.flush()
-            runs = [pyvrp(problem, a.seconds), *(brooom(a.brooom, f.name, a.seconds, t, a.flat) for t in (1, 0))]
+            runs = [pyvrp(problem, a.seconds), *(brooom(a.brooom, f.name, a.seconds, t, a.python) for t in (1, 0))]
         base, *ours = [cost(problem, routes) for routes, _ in runs]
         for t, (_, secs) in zip(times, runs):
             t.append(secs)

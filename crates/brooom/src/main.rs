@@ -684,6 +684,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         // Native structured propagation pre-pass — on unless --no-propagate.
         propagate: !cli.no_propagate,
+        // Set below, when the size is known.
+        clusters: 1,
         ..Default::default()
     };
 

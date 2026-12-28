@@ -27,8 +27,8 @@ jobs:
           - { what: c1 r1 rc1, seconds: 10 }
           - { what: c2 r2 rc2, seconds: 10 }
           - { what: 1000x5, seconds: 60 }
-          - { what: 1000x5 --flat, seconds: 60 }
-          - { what: 1000x5 --flat, seconds: 10 }
+          - { what: 1000x5 --python, seconds: 60 }
+          - { what: 1000x5 --python, seconds: 10 }
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
