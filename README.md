@@ -540,7 +540,7 @@ got slower, and 52,775 got more than a minute faster through Sweden (at most 97
 minutes). A map contracted in one piece gives the same times to within 0.02 s.
 <sub>Self-reported, one machine (Apple M3 Pro) under other load. Building a
 country is what takes memory: about 7.5 GB for Norway; joining the two took
-10 GB.</sub>
+6 GB.</sub>
 
 ## Install (Python / CLI)
 

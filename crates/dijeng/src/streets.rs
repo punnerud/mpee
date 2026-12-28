@@ -455,7 +455,7 @@ pub struct Parsed {
 
 impl Parsed {
     /// Turn into the stored form. `new_id` is the node renumbering of `net`.
-    pub fn finish(self, new_id: &[u32], net: &Net) -> Streets {
+    pub fn finish(mut self, new_id: &[u32], net: &Net) -> Streets {
         let n = new_id.len();
         let mut base = vec![0u32; n];
         let mut pos = vec![(0, 0); n];
@@ -466,6 +466,8 @@ impl Parsed {
             pos[new] = self.pos[b];
             osm_id[new] = self.osm_id[b];
         }
+        (self.base, self.pos, self.osm_id) = Default::default();
+        self.ends.iter_mut().for_each(|e| *e = (new_id[e.0 as usize], new_id[e.1 as usize]));
         let nets = networks(net);
         let (up, down) = core_reach(net, &nets);
         let mut sink: Vec<u32> = (0..n as u32).collect();
@@ -491,10 +493,8 @@ impl Parsed {
         let m = self.ends.len();
         let mut flags = vec![0u8; m];
         let (mut small, mut small_net) = (Vec::new(), Vec::new());
-        let mut ends = Vec::with_capacity(m);
         let mut adj_head = vec![0u32; n + 1];
-        for (s, &(a, b)) in self.ends.iter().enumerate() {
-            let (x, y) = (new_id[a as usize], new_id[b as usize]);
+        for (s, &(x, y)) in self.ends.iter().enumerate() {
             if plain(x, y) {
                 flags[s] |= seg::PLAIN_B;
             }
@@ -541,7 +541,6 @@ impl Parsed {
                     flags[s] |= bit;
                 }
             }
-            ends.push((x, y));
             adj_head[x as usize + 1] += 1;
             adj_head[y as usize + 1] += 1;
         }
@@ -550,13 +549,13 @@ impl Parsed {
         }
         let mut cur = adj_head.clone();
         let mut adj = vec![0u32; 2 * m];
-        for (s, &(x, y)) in ends.iter().enumerate() {
+        for (s, &(x, y)) in self.ends.iter().enumerate() {
             for (v, bit) in [(x, 0), (y, 1)] {
                 adj[cur[v as usize] as usize] = (s as u32) << 1 | bit;
                 cur[v as usize] += 1;
             }
         }
-        let (grid, cell_head, cell_segs) = index(&ends, &pos, |s| self.secs[s].0.is_finite() || self.secs[s].1.is_finite());
+        let (grid, cell_head, cell_segs) = index(&self.ends, &pos, |s| self.secs[s].0.is_finite() || self.secs[s].1.is_finite());
 
         let mut ids: HashMap<Box<str>, u32> = HashMap::from([("".into(), 0)]);
         let (mut text_off, mut text) = (vec![0u32, 0], Vec::new());
@@ -580,7 +579,7 @@ impl Parsed {
             sink: sink.into(),
             pos: pos.into(),
             osm_id: osm_id.into(),
-            ends: ends.into(),
+            ends: self.ends.into(),
             secs: self.secs.into(),
             metres: self.metres.into(),
             way: self.way.into(),

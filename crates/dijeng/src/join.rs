@@ -9,10 +9,11 @@
 //! on disk.
 
 use crate::addresses::{AddrRec, AddressIndex};
+use crate::build::Names;
 use crate::cache_pp::{self, PpFull};
 use crate::graph::CsrGraph;
 use crate::names::{NameTable, NO_NAME};
-use crate::osm::OsmParse;
+use crate::preprocess::Preprocessed;
 use crate::search::{IdMap, NONE};
 use crate::streets::{flag, Net, Parsed, Streets, Text};
 use std::collections::{HashMap, HashSet};
@@ -36,23 +37,33 @@ impl Shared {
     }
 }
 
-/// What joining came to.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Joined {
+/// The parts of a joined map, ready to be written.
+pub(crate) struct Joined {
+    pub graph: Preprocessed,
+    pub coords: Vec<(f32, f32)>,
+    pub names: Names,
+    pub addresses: Vec<AddrRec>,
+    pub streets: Parsed,
+    /// The first node of every map.
+    pub first: Vec<u32>,
+    /// How many places several maps have.
     pub shared: usize,
     /// Roads known at a shared place only by a map that doesn't count there.
     pub extra: usize,
 }
 
-/// Read `maps` and put them together; also gives the part of every node.
-pub(crate) fn parse(maps: &[String]) -> Result<(OsmParse, Vec<u32>, Joined), String> {
+/// Read `maps` and put them together. Every map keeps the order it has its
+/// nodes in, so what was near stays near.
+pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
     let mut parts = Vec::with_capacity(maps.len());
+    let mut delta = f32::INFINITY;
     for m in maps {
-        let PpFull { graph, reverse, edge_dist, coords, .. } =
+        let PpFull { graph, reverse, edge_dist, coords, delta: d, .. } =
             cache_pp::load_mmap(format!("{m}.pp")).map_err(|e| format!("{m}.pp: {e}"))?;
         let n = graph.n;
         let st = Streets::load_mmap(format!("{m}.streets").as_ref(), n).map_err(|e| format!("{m}.streets: {e}"))?;
         let names = NameTable::load_mmap(format!("{m}.names"), n).ok();
+        delta = delta.min(d);
         parts.push(Part { net: Net { graph, reverse, dist: edge_dist }, coords, st, names });
     }
     if let Some(p) = parts.iter().find(|p| p.st.profile != parts[0].st.profile) {
@@ -60,7 +71,7 @@ pub(crate) fn parse(maps: &[String]) -> Result<(OsmParse, Vec<u32>, Joined), Str
     }
 
     // Which road nodes are in several maps.
-    let mut all: Vec<(i64, u32, u32)> = Vec::new();
+    let mut all: Vec<(i64, u32, u32)> = Vec::with_capacity(parts.iter().map(|p| p.net.graph.n).sum());
     for (m, p) in parts.iter().enumerate() {
         let road = (0..p.net.graph.n).filter(|&v| p.st.base[v] as usize == v);
         all.extend(road.map(|v| (p.st.osm_id[v], m as u32, v as u32)));
@@ -83,8 +94,10 @@ pub(crate) fn parse(maps: &[String]) -> Result<(OsmParse, Vec<u32>, Joined), Str
 
     // New ids: every map's own nodes, with their copies.
     let mut id: Vec<Vec<u32>> = Vec::with_capacity(parts.len());
-    let (mut coords, mut region) = (Vec::new(), Vec::new());
+    let (mut coords, mut first) = (Vec::new(), Vec::new());
     for (m, p) in parts.iter().enumerate() {
+        first.push(coords.len() as u32);
+        coords.reserve_exact(p.net.graph.n);
         id.push(
             (0..p.net.graph.n as u32)
                 .map(|v| {
@@ -92,7 +105,6 @@ pub(crate) fn parse(maps: &[String]) -> Result<(OsmParse, Vec<u32>, Joined), Str
                         return NONE;
                     }
                     coords.push(p.coords[v as usize]);
-                    region.push(m as u32);
                     coords.len() as u32 - 1
                 })
                 .collect(),
@@ -104,19 +116,45 @@ pub(crate) fn parse(maps: &[String]) -> Result<(OsmParse, Vec<u32>, Joined), Str
     };
 
     let n = coords.len();
-    let mut edges: Vec<(u32, u32, f32, f32)> = Vec::new();
+    // A road between two shared places, as the map `o` has it.
+    let known = |m: usize, o: u32, a: u32, b: u32| {
+        let (a, b) = (twin(m, a)?.within(o)?, twin(m, b)?.within(o)?);
+        let st = &parts[o as usize].st;
+        st.between(a, b).or_else(|| st.between(b, a)).map(|_| (a, b))
+    };
+    // Roads from a shared place that the map that counts there doesn't have.
+    let mut extra: Vec<(u32, u32, f32, f32)> = Vec::new();
+    let mut extra_roads = 0;
+    let missing = |m: usize, a: u32, b: u32| {
+        let o = owner(m, a).0;
+        o != m as u32 && known(m, o, a, b).is_none()
+    };
+    for (m, p) in parts.iter().enumerate() {
+        for (i, &(a, b)) in p.st.ends.iter().enumerate().filter(|(_, e)| missing(m, e.0, e.1)) {
+            extra_roads += 1;
+            let ((x, y), (ab, ba), d) = ((place(m, a), place(m, b)), p.st.secs[i], p.st.metres[i]);
+            if ab.is_finite() {
+                extra.push((x, y, ab, d));
+            }
+            if ba.is_finite() && owner(m, b).0 != m as u32 {
+                extra.push((y, x, ba, d));
+            }
+        }
+    }
+    extra.sort_by_key(|e| e.0);
+    let mut extra = extra.into_iter().peekable();
+    let most = parts.iter().map(|p| p.net.graph.m()).sum::<usize>() + extra.len();
+    let (mut head, mut light) = (Vec::with_capacity(n + 1), Vec::with_capacity(n));
+    head.push(0u32);
+    let (mut to, mut secs, mut metres) =
+        (Vec::with_capacity(most), Vec::with_capacity(most), Vec::with_capacity(most));
+    let mut edges: Vec<(u32, f32, f32)> = Vec::new();
     let mut st = Parsed { base: vec![0; n], pos: vec![(0, 0); n], osm_id: vec![0; n], ..Default::default() };
     let mut node_name = vec![NO_NAME; n];
     let (mut name_pool, mut street_nodes): (Vec<String>, Vec<Vec<u32>>) = (Vec::new(), Vec::new());
     let mut name_ids: HashMap<String, u32> = HashMap::new();
-    let mut joined = Joined { shared: shared.len(), extra: 0 };
     for (m, p) in parts.iter().enumerate() {
         let s = &p.st;
-        // A road between two shared places, as the map `o` has it.
-        let known = |o: u32, a: u32, b: u32| {
-            let (a, b) = (twin(m, a)?.within(o)?, twin(m, b)?.within(o)?);
-            parts[o as usize].st.between(a, b).or_else(|| parts[o as usize].st.between(b, a)).map(|_| (a, b))
-        };
         for v in 0..p.net.graph.n as u32 {
             let u = id[m][v as usize];
             if u == NONE {
@@ -126,25 +164,37 @@ pub(crate) fn parse(maps: &[String]) -> Result<(OsmParse, Vec<u32>, Joined), Str
             st.base[u as usize] = id[m][from as usize];
             st.pos[u as usize] = s.pos[v as usize];
             st.osm_id[u as usize] = s.osm_id[v as usize];
-            for (to, secs, metres) in p.net.out(v) {
-                let there = id[m][to as usize];
+            edges.clear();
+            for (head, secs, metres) in p.net.out(v) {
+                let there = id[m][head as usize];
                 if there != NONE {
-                    edges.push((u, there, secs, metres));
+                    edges.push((there, secs, metres));
                     continue;
                 }
                 // Over to another map: arrive as its rules have it.
-                let b = s.base[to as usize];
+                let b = s.base[head as usize];
                 let o = owner(m, b).0;
-                match known(o, from, b) {
+                match known(m, o, from, b) {
                     Some((x, y)) => {
                         let other = &parts[o as usize];
                         if let Some((head, secs)) = other.net.head_of(x, y, &other.st.base) {
-                            edges.push((u, id[o as usize][head as usize], secs, metres));
+                            edges.push((id[o as usize][head as usize], secs, metres));
                         }
                     }
-                    None => edges.push((u, place(m, b), secs, metres)),
+                    None => edges.push((place(m, b), secs, metres)),
                 }
             }
+            while let Some(e) = extra.next_if(|e| e.0 == u) {
+                edges.push((e.1, e.2, e.3));
+            }
+            edges.sort_by_key(|e| e.1 > delta);
+            light.push(edges.iter().filter(|e| e.1 <= delta).count() as u32);
+            for e in &edges {
+                to.push(e.0);
+                secs.push(e.1);
+                metres.push(e.2);
+            }
+            head.push(to.len() as u32);
         }
         let first_way = st.way_id.len() as u32;
         for w in 0..s.way_id.len() as u32 {
@@ -163,20 +213,8 @@ pub(crate) fn parse(maps: &[String]) -> Result<(OsmParse, Vec<u32>, Joined), Str
             ]);
         }
         for (i, &(a, b)) in s.ends.iter().enumerate() {
-            let o = owner(m, a).0;
-            if o != m as u32 {
-                if known(o, a, b).is_some() {
-                    continue;
-                }
-                joined.extra += 1;
-                let (x, y) = (place(m, a), place(m, b));
-                let (ab, ba) = s.secs[i];
-                if ab.is_finite() {
-                    edges.push((x, y, ab, s.metres[i]));
-                }
-                if ba.is_finite() && owner(m, b).0 != m as u32 {
-                    edges.push((y, x, ba, s.metres[i]));
-                }
+            if owner(m, a).0 != m as u32 && !missing(m, a, b) {
+                continue;
             }
             st.ends.push((place(m, a), place(m, b)));
             st.secs.push(s.secs[i]);
@@ -216,7 +254,15 @@ pub(crate) fn parse(maps: &[String]) -> Result<(OsmParse, Vec<u32>, Joined), Str
         }
     }
     drop(seen);
-    let (graph, edge_dist) = CsrGraph::from_edges_with_dist(n, &edges);
-    let parse = OsmParse { graph, coords, edge_dist, node_name, name_pool, street_nodes, addresses, streets: st };
-    Ok((parse, region, joined))
+    let shared = shared.len();
+    let graph = CsrGraph { n, head: head.into(), edge_to: to.into(), edge_w: secs.into() };
+    let graph = Preprocessed {
+        graph,
+        edge_dist: metres.into(),
+        light_count: light.into(),
+        new_id: (0..n as u32).collect::<Vec<_>>().into(),
+        delta_used: delta,
+    };
+    let names = Names { of_node: node_name, pool: name_pool, nodes: street_nodes };
+    Ok(Joined { graph, coords, names, addresses, streets: st, first, shared, extra: extra_roads })
 }

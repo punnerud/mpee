@@ -21,7 +21,8 @@ use crate::streets::{Net, Streets};
 /// caches from older versions are rebuilt instead of silently reused.
 /// 2: turn restrictions, access rules, realistic car speeds, `.addr`.
 /// 3: `.streets` (snap along roads, guidance), ferries.
-const BUILD_VERSION: &str = "3";
+/// 4: same routes, but roads kept together in memory and a smaller hierarchy.
+const BUILD_VERSION: &str = "4";
 
 /// Paths written (or reused) and graph size, returned by [`build_cache`].
 pub struct BuildResult {
@@ -372,7 +373,7 @@ pub fn extract(
     if !keep_csr {
         let _ = std::fs::remove_file(&csr_path);
     }
-    write_map(parse, base, profile.mode().name(), elev_old, None, progress)
+    write_map(parse, base, profile.mode().name(), elev_old, progress)
 }
 
 /// Remove what was derived from an earlier build of the map.
@@ -398,26 +399,29 @@ pub fn join(maps: &[String], base: &str, progress: bool) -> Result<(usize, usize
         return Err(format!("{base}: the joined map needs a name of its own"));
     }
     let _silencer = StdoutSilencer::new(!progress);
+    for map in maps {
+        // A joined map is as fast as its slowest part.
+        if std::fs::read_to_string(format!("{map}.version")).is_ok_and(|v| v.trim() != BUILD_VERSION) {
+            eprintln!("[join] {map} was built by another version; routes are faster if it is built anew");
+        }
+    }
     clear(base);
-    let (parse, region, joined) = crate::join::parse(maps)?;
-    println!("[join] {} maps, {} shared places, {} nodes", maps.len(), joined.shared, parse.graph.n);
-    if joined.extra > 0 {
-        println!("[join] {} roads at shared places known to one map only", joined.extra);
+    let crate::join::Joined { graph, coords, names, addresses, streets, first, shared, extra } =
+        crate::join::join(maps)?;
+    println!("[join] {} maps, {shared} shared places, {} nodes", maps.len(), graph.graph.n);
+    if extra > 0 {
+        println!("[join] {extra} roads at shared places known to one map only");
     }
     let profile = Streets::load_mmap(format!("{}.streets", maps[0]).as_ref(), nodes_in(&maps[0])?)
         .map_err(|e| format!("{}.streets: {e}", maps[0]))?
         .profile;
-    let mut first = vec![0usize; maps.len()];
-    region.iter().for_each(|&r| first[r as usize] += 1);
-    let made = write_map(parse, base, &profile, None, Some(region), progress)?;
-    let mut at = 0;
+    let made = save_map(base, &profile, graph, coords, names, addresses, streets, None, progress)?;
     let lines: String = first
         .iter()
         .zip(maps)
-        .map(|(count, map)| {
-            at += count;
+        .map(|(at, map)| {
             let name = Path::new(map).file_name().unwrap_or_default().to_string_lossy();
-            format!("{}\t{name}\n", at - count)
+            format!("{at}\t{name}\n")
         })
         .collect();
     std::fs::write(format!("{base}.regions"), lines).map_err(|e| format!("{base}.regions: {e}"))?;
@@ -441,12 +445,9 @@ pub(crate) fn write_map(
     base: &str,
     profile: &str,
     elev_old: Option<Vec<f32>>,
-    region: Option<Vec<u32>>,
     progress: bool,
 ) -> Result<(usize, usize), String> {
-    use crate::{cache_pp, names, osm, preprocess::relabel};
-    let file = |ext: &str| PathBuf::from(format!("{base}.{ext}"));
-    let (pp_path, names_path, addr_path) = (file("pp"), file("names"), file("addr"));
+    use crate::{names, osm, preprocess::relabel};
     let osm::OsmParse { graph, coords, edge_dist, node_name, name_pool, street_nodes, addresses, streets } = parse;
 
     // delta = average edge weight / average degree (matches bench_pp / iOS).
@@ -467,19 +468,57 @@ pub(crate) fn write_map(
 
     let new_id = {
         let (rev, _) = crate::bidir::transpose_with_dist(&graph, edge_dist.as_slice());
-        crate::junctions::order(&graph, &rev, edge_dist.as_slice(), &coords, region.as_deref())
+        crate::junctions::order(&graph, &rev, edge_dist.as_slice(), &coords)
     };
     let pre = relabel(&graph, Some(delta), edge_dist.as_slice(), new_id);
-    let (reverse, rev_edge_dist) =
-        crate::bidir::transpose_with_dist(&pre.graph, pre.edge_dist.as_slice());
-    let mut new_coords = vec![(0.0f32, 0.0f32); graph.n];
+    drop((graph, edge_dist));
+    let n = pre.graph.n;
+    let mut new_coords = vec![(0.0f32, 0.0f32); n];
     // Street names follow the same node permutation as coords, so the sidecar
     // stays aligned with the `.pp` coords (and hence the snap grid).
-    let mut new_name_id = vec![names::NO_NAME; graph.n];
-    for old in 0..graph.n {
+    let mut new_name_id = vec![names::NO_NAME; n];
+    for old in 0..n {
         new_coords[pre.new_id[old] as usize] = coords[old];
         new_name_id[pre.new_id[old] as usize] = node_name[old];
     }
+    drop((coords, node_name));
+    let elev = elev_old.map(|old| {
+        let mut new = vec![f32::NAN; n];
+        old.iter().zip(&pre.new_id[..]).for_each(|(&e, &v)| new[v as usize] = e);
+        new
+    });
+    let names = Names { of_node: new_name_id, pool: name_pool, nodes: street_nodes };
+    save_map(base, profile, pre, new_coords, names, addresses, streets, elev, progress)
+}
+
+pub(crate) struct Names {
+    /// By new node id.
+    pub of_node: Vec<u32>,
+    pub pool: Vec<String>,
+    /// The nodes of every street, by old id.
+    pub nodes: Vec<Vec<u32>>,
+}
+
+/// Write all files of a map but the hierarchy. What is by node is in the new
+/// order already, except in `streets` and `names.nodes`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_map(
+    base: &str,
+    profile: &str,
+    pre: crate::preprocess::Preprocessed,
+    coords: Vec<(f32, f32)>,
+    names: Names,
+    addresses: Vec<crate::addresses::AddrRec>,
+    streets: crate::streets::Parsed,
+    elev: Option<Vec<f32>>,
+    progress: bool,
+) -> Result<(usize, usize), String> {
+    use crate::{cache_pp, names};
+    let file = |ext: &str| PathBuf::from(format!("{base}.{ext}"));
+    let (pp_path, names_path, addr_path) = (file("pp"), file("names"), file("addr"));
+    let Names { of_node, pool: name_pool, nodes: street_nodes } = names;
+    let (reverse, rev_edge_dist) =
+        crate::bidir::transpose_with_dist(&pre.graph, pre.edge_dist.as_slice());
 
     // Per-street node lists for intersection search → a CSR keyed by street id.
     // Remap each node to the new order, sort + dedup so two streets' lists can
@@ -495,6 +534,7 @@ pub(crate) fn write_map(
         street_node_flat.extend_from_slice(&remapped);
     }
     street_offsets[k] = street_node_flat.len() as u32;
+    drop(street_nodes);
 
     let net = Net { graph: pre.graph, reverse, dist: pre.edge_dist };
     cache_pp::save(
@@ -503,12 +543,13 @@ pub(crate) fn write_map(
         &net.reverse,
         &pre.light_count,
         &pre.new_id,
-        &new_coords,
-        delta,
+        &coords,
+        pre.delta_used,
         &net.dist,
         &rev_edge_dist,
     )
     .map_err(|e| format!("pp save: {e}"))?;
+    drop((rev_edge_dist, coords, pre.light_count));
 
     let mut streets = streets.finish(&pre.new_id, &net);
     streets.profile = profile.to_owned();
@@ -516,18 +557,14 @@ pub(crate) fn write_map(
 
     // Street-name + intersection sidecar for offline geocoding (deletable when
     // only routing is needed — it never affects route/solve).
-    if let Err(e) = names::save(&names_path, &new_name_id, &name_pool, &street_offsets, &street_node_flat) {
+    if let Err(e) = names::save(&names_path, &of_node, &name_pool, &street_offsets, &street_node_flat) {
         eprintln!("[build] failed to write names sidecar: {e}");
     }
 
     // Elevation sidecar, permuted to the same node order as coords/.pp.
-    if let Some(elev) = &elev_old {
-        let mut new_elev = vec![f32::NAN; graph.n];
-        for old in 0..graph.n {
-            new_elev[pre.new_id[old] as usize] = elev[old];
-        }
+    if let Some(elev) = &elev {
         let elev_path = file("elev");
-        if let Err(e) = crate::elevation::save_elev(&elev_path, &new_elev) {
+        if let Err(e) = crate::elevation::save_elev(&elev_path, elev) {
             eprintln!("[build] failed to write elevation sidecar: {e}");
         } else if progress {
             println!("[build] elevation sidecar: {}", elev_path.display());
