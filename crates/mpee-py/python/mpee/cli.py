@@ -379,7 +379,8 @@ def build_parser() -> argparse.ArgumentParser:
     # Profile is an optional positional (matches bench_pp/bench_ch), so both
     # `mpee build x.osm.pbf` and `mpee build x.osm.pbf bicycle` work.
     pb.add_argument("profile", nargs="?", default="car",
-                    choices=["car", "bicycle", "foot"], help="routing profile (default: car)")
+                    help="car (default), bicycle, foot, motorcycle, main_roads (the larger roads only), "
+                         "or a .profile file")
     pb.add_argument("--quiet", "-q", action="store_true", help="suppress build progress output")
     pb.add_argument("--force", action="store_true", help="rebuild even if a cache already exists")
     pb.set_defaults(func=cmd_build)

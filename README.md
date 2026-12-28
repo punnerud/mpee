@@ -575,13 +575,13 @@ street needs a bigger machine than that.</sub>
 
 ## The whole world
 
-[`main_roads.profile`](docs/profiles/main_roads.profile) keeps motorways to
+The profile [`main_roads`](crates/dijeng/profiles/main_roads.profile) keeps motorways to
 secondary roads, and the small roads that lead to a ferry. Build every continent
 with it, one at a time, and join them:
 
 ```bash
-mpee build europe-latest.osm.pbf docs/profiles/main_roads.profile
-mpee build africa-latest.osm.pbf docs/profiles/main_roads.profile     # …and so on
+mpee build europe-latest.osm.pbf main_roads
+mpee build africa-latest.osm.pbf main_roads     # …and so on
 mpee join world europe-latest.osm.pbf.main_roads africa-latest.osm.pbf.main_roads …
 ```
 
