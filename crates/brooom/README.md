@@ -436,7 +436,7 @@ Silicon. It is **not** general state-of-the-art on CVRPTW. Areas where
 brooom has measured weaknesses or has not been validated:
 
 1. **Tight windows, one thread** — with a single thread and 10 s, brooom is
-   0.29 % behind PyVRP on Solomon's C1/R1/RC1, at worst 2.1 %.
+   0.27 % behind PyVRP on Solomon's C1/R1/RC1, at worst 2.7 %.
 2. **Latency for small N** — Vroom solves N=100 in 0.4 s with 99 % of
    PyVRP's quality. For latency-sensitive use cases (interactive routing,
    sub-second response), brooom's 30 s warmup is a poor fit.
