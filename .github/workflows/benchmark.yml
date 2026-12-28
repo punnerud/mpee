@@ -28,12 +28,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p mpee-osrm
       - name: OSRM, as its makers build it
-        run: npm install --prefix osrm @project-osrm/osrm@6.0.0
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq libtbb12 libtbbmalloc2
+          npm install --prefix osrm @project-osrm/osrm@6.0.0
       - name: Map
         run: |
           mkdir work
           curl -fsSL --retry 3 --retry-all-errors -o "work/$(basename "$REGION").osm.pbf" "https://download.geofabrik.de/$REGION-latest.osm.pbf"
       - name: Compare
+        shell: bash # so that failing isn't lost in the pipe
         run: |
           osrm=osrm/node_modules/@project-osrm/osrm
           export LD_LIBRARY_PATH=$PWD/$osrm/lib/binding_napi_v8
