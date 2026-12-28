@@ -379,6 +379,7 @@ fn evaluate_route_with_buf(
     let soft = soft_active();
     let warp = soft && SOFT_WARP.with(|c| c.get());
     let sw = if soft { soft_weights() } else { SoftWeights { tw: 0.0, load: 0.0, dur: 0.0 } };
+    let soft_load = soft && sw.load.is_finite();
     let mut tw_late: i64 = 0; // seconds of time-window lateness (time warp)
     let mut load_excess: i64 = 0; // peak units of capacity overload
     let mut dur_excess: i64 = 0; // seconds over shift / max travel time
@@ -402,7 +403,7 @@ fn evaluate_route_with_buf(
             if i < dim && load[i] > cap_i { over += load[i] - cap_i; }
         }
         if over > 0 {
-            if soft { load_excess = load_excess.max(over); }
+            if soft_load { load_excess = load_excess.max(over); }
             else { return Err("capacity exceeded at route start"); }
         }
     }
@@ -525,7 +526,7 @@ fn evaluate_route_with_buf(
                     if i < dim && load[i] > cap_i { over += load[i] - cap_i; }
                 }
                 if over > 0 {
-                    if soft { load_excess = load_excess.max(over); }
+                    if soft_load { load_excess = load_excess.max(over); }
                     else { return Err("capacity exceeded after reload"); }
                 }
             }
@@ -659,7 +660,7 @@ fn evaluate_route_with_buf(
                 if i < dim && load[i] > cap_i { over += load[i] - cap_i; }
             }
             if over > 0 {
-                if soft { load_excess = load_excess.max(over); }
+                if soft_load { load_excess = load_excess.max(over); }
                 else { return Err("capacity exceeded mid-route"); }
             }
         }
@@ -790,7 +791,7 @@ fn evaluate_route_with_buf(
     // accumulators are 0).
     if soft {
         let pen = sw.tw * tw_late as f64
-            + sw.load * load_excess as f64
+            + if soft_load { sw.load * load_excess as f64 } else { 0.0 }
             + sw.dur * dur_excess as f64;
         if pen != 0.0 {
             metrics.cost_custom += pen;
@@ -959,7 +960,8 @@ fn latest_window(tws: &[TimeWindow]) -> TimeWindow {
 // driver-break windows, and custom hard dimension/constraint bounds.
 
 /// Per-unit soft-penalty weights (cost per second of time warp, per unit of load
-/// excess, per second of duration excess).
+/// excess, per second of duration excess). An infinite `load` keeps capacity
+/// hard.
 #[derive(Clone, Copy, Debug)]
 pub struct SoftWeights {
     pub tw: f64,

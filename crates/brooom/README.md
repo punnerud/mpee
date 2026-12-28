@@ -255,7 +255,8 @@ BROOOM_GPU_REPEATS=4 BROOOM_GPU_KICK=8 BROOOM_PENALTY_LS=1 \
 | `-o, --output`          | stdout  | JSON output path |
 | `--gpu`                 | off     | Enable GPU megakernel polish |
 | `-m, --multi-start`     | 8       | Parallel starts; recommend 16 for N ≥ 1000 |
-| `-l, --time-limit-s`    | none    | Wall-clock budget |
+| `-l, --time-limit-s`    | none    | Wall-clock budget, at most |
+| `--patience`            | 100     | Stop earlier, after this many attempts per stop without anything better; 0 = never |
 | `-k, --granular-k`      | auto    | K-NN size; auto: 80 (N≥500), 40 (N≥100), 20 |
 | `--ils-iters`           | 30      | ILS iterations per restart |
 | `--decompose K`         | auto    | Cluster decomposition (K clusters) |

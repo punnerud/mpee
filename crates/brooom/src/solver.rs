@@ -40,6 +40,10 @@ pub struct SolverConfig {
     /// stops as soon as elapsed time exceeds this — useful when you want
     /// "give me the best you can in N seconds".
     pub time_limit_ms: Option<u64>,
+    /// Stop before the time limit once this many attempts per stop in a row
+    /// have found nothing better: ten stops are settled in a fraction of a
+    /// second. `None` uses all the time there is.
+    pub patience: Option<usize>,
     /// If set, print summary lines as the search progresses.
     pub verbose: bool,
     /// Pre-built warm-start solution. When provided, seed=0 skips the
@@ -266,6 +270,7 @@ impl Default for SolverConfig {
             ils_iters: 30,
             ils_kick_size: 0.4,
             time_limit_ms: None,
+            patience: Some(100),
             verbose: false,
             warm_start: None,
             use_gpu: false,
@@ -523,6 +528,8 @@ fn solve_scalar_with_extra_global(
         }
     }
 
+    let tasks = problem.jobs.len() + 2 * problem.shipments.len();
+    let patience = config.patience.map_or(usize::MAX, |p| p.saturating_mul(tasks.max(1)));
     let k = config.multi_start.max(1);
     let ils_iters = config.ils_iters;
     let ils_kick = config.ils_kick_size.max(0.0).min(1.0);
@@ -671,13 +678,31 @@ fn solve_scalar_with_extra_global(
         // prize (DEFAULT_PRIZE ≈ 1e9) so serving a stop late always beats dropping
         // it. The scale (per-second travel cost) × 1000 sits comfortably between.
         let lam = (scale * 1000.0).clamp(10.0, 1.0e5);
-        Some(crate::solution::SoftWeights { tw: lam, load: lam, dur: lam })
+        // Being late may beat not coming at all; loading more than the vehicle
+        // takes has to be asked for.
+        let load = if config.soft_search == Some(true) { lam } else { f64::INFINITY };
+        Some(crate::solution::SoftWeights { tw: lam, load, dur: lam })
     } else {
         None
     };
     if config.verbose && soft_on {
         let w = soft_weights.unwrap();
         eprintln!("brooom: penalty-managed soft constraints ON (λ≈{:.1}, time/load/duration)", w.tw);
+    }
+
+    // Where the greedy plan leaves stops out, look for one that serves them all
+    // and keeps every rule, before the search bends any.
+    let placed = if lahc_on && config.warm_start.is_none() && crate::ejection::applies(problem) {
+        let share = config.time_limit_ms.map_or(5_000, |ms| ms / 2);
+        let start = greedy_insertion(problem, matrix);
+        crate::ejection::place_all(problem, matrix, granular.as_ref(), &start, now + std::time::Duration::from_millis(share))
+    } else {
+        None
+    };
+    if config.verbose {
+        if let Some(p) = &placed {
+            eprintln!("brooom: ejection search: {} stops still out after {:.2}s", p.unassigned.len(), now.elapsed().as_secs_f64());
+        }
     }
 
     // For each of K seeds: insertion → LS → ILS-kick loop. Best across all
@@ -716,7 +741,9 @@ fn solve_scalar_with_extra_global(
         // greedy variants can't reach. Verified on N=1000 to close ~1-2% gap
         // vs Vroom by complementing the greedy seeds.
         let dbg_phase = std::env::var("BROOOM_ILS_DEBUG").is_ok();
-        let mut sol = if seed == 0 {
+        let mut sol = if let Some(p) = &placed {
+            p.clone()
+        } else if seed == 0 {
             // Warm-start (if any) replaces the deterministic greedy baseline
             // for seed=0. Other seeds keep their normal diversifying starts —
             // best-of-K then takes warm-start vs alternatives without ever
@@ -826,7 +853,10 @@ fn solve_scalar_with_extra_global(
             // BROOOM_NO_SEEDED_LS forces the old full-reset behaviour for A/B.
             let seeded_ls = std::env::var("BROOOM_NO_SEEDED_LS").is_err();
             let mut iters: u64 = 0;
+            let mut in_vain = 0;
             for _ in 0..max_iters {
+                if in_vain >= patience { break; }
+                in_vain += 1;
                 if let Some(d) = deadline {
                     if Instant::now() >= d { break; }
                 }
@@ -881,6 +911,7 @@ fn solve_scalar_with_extra_global(
                 // New global best → keep it, and (exhaustive-on-best) give it a
                 // full no-don't-look-bit polish, à la PyVRP `exhaustive_on_best`.
                 if cc < best_cost - 1e-9 {
+                    in_vain = 0;
                     best_cost = cc;
                     best_sol = perturbed.clone();
                     let mut polished = best_sol.clone();
@@ -1003,7 +1034,7 @@ fn solve_scalar_with_extra_global(
             eprintln!("HGS phase start at {:.2}s", now.elapsed().as_secs_f64());
         }
         if let Some(hgs_sol) = crate::genetic::solve_genetic_parallel(
-            problem, matrix, gran_hgs, hgs_passes, 0x00C0_FFEE, hgs_deadline, n_islands,
+            problem, matrix, gran_hgs, hgs_passes, 0x00C0_FFEE, hgs_deadline, patience, n_islands,
             std::slice::from_ref(&best),
         ) {
             if hgs_sol.summary.cost + 1e-9 < best.summary.cost {

@@ -7,10 +7,9 @@ instance. The generated script **round-trips** its answer: on a feasible solve i
 writes a brooom warm-start JSON, so the exact CP-SAT tour can be fed straight back
 to `brooom --warm-start`.
 
-This is the honest escape hatch for the rare class of VRP instances that need
-**bidirectional domain propagation / global feasibility reasoning** — constraints
-a local-search VRP solver (MPEE/brooom) structurally cannot close well. The
-*why* and a worked boundary example live in
+Use it for a proof that a plan is the best there is or that none exists, or as
+the start of a model with rules of your own. Tight windows and full vehicles
+alone are no reason: brooom solves those itself, as `compare.py` here shows. More in
 [`../../crates/brooom/docs/cpsat-boundary.md`](../../crates/brooom/docs/cpsat-boundary.md).
 
 It is a **bridge, not a re-implemented solver.** It does not embed a
@@ -78,9 +77,7 @@ installed here):
   brooom: warm-start loaded — 1 routes, cost=1047.00, unassigned=0
   ```
 
-  Note the order is dictated by the time windows, **not** by nearest-neighbour
-  distance — the case the boundary doc is about. brooom accepts the CP-SAT tour
-  byte-for-byte (cost matches) instead of having to stumble onto it.
+  brooom finds the same tour without help.
 
 * Per-feature fixtures under `fixtures/` (skills, pickup_delivery, multi_depot,
   multi_tw, multidim_group) each export `py_compile`-clean and solve to OPTIMAL;
@@ -144,7 +141,8 @@ total travel seconds minus a priority reward.
 ## Files
 
 * `export_cpsat.py` — the exporter (pure Python, no deps to generate)
-* `tw_chain.json` — propagation stress fixture used by the boundary doc
+* `compare.py` — brooom against CP-SAT on problems with a known solution
+* `tw_chain.json` — a chain of narrow time windows
 * `fixtures/` — per-feature fixtures (skills, pickup_delivery, multi_depot,
   multi_tw, multidim_group), each exports clean and solves
 * `README.md` — this file

@@ -135,7 +135,7 @@ fn hgs_quality_vs_pyvrp() {
         brooom::solution::eval_cache_invalidate();
         let t0 = Instant::now();
         let deadline = Some(t0 + Duration::from_millis(9000));
-        let sol = solve_genetic(&problem, &matrix, Some(&granular), 30, 42, deadline, &[], None)
+        let sol = solve_genetic(&problem, &matrix, Some(&granular), 30, 42, deadline, usize::MAX, &[], None)
             .expect("hgs solves");
         let routes = sol.routes.iter().filter(|r| !r.steps.is_empty()).count();
         let c = sol.summary.cost;
@@ -211,7 +211,7 @@ fn hgs_parallel_vs_pyvrp() {
             let t0 = Instant::now();
             let deadline = Some(t0 + Duration::from_millis(10000));
             // 11 islands ≈ logical cores; medium education (passes=4).
-            let sol = solve_genetic_parallel(&problem, &matrix, Some(&granular), 4, seed, deadline, 11, &[])
+            let sol = solve_genetic_parallel(&problem, &matrix, Some(&granular), 4, seed, deadline, usize::MAX, 11, &[])
                 .expect("hgs solves");
             let routes = sol.routes.iter().filter(|r| !r.steps.is_empty()).count();
             let c = sol.summary.cost;
