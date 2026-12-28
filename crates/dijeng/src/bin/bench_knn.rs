@@ -20,14 +20,12 @@ fn main() -> std::io::Result<()> {
         .unwrap_or(160);
 
     let pp_path = match dataset.as_str() {
-        "london" => "data/greater-london.osm.pbf.pp",
-        "england" => "data/england.osm.pbf.pp",
-        other => {
-            eprintln!("unknown dataset {other}");
-            std::process::exit(1);
-        }
+        "london" => "data/greater-london.osm.pbf.pp".to_string(),
+        "england" => "data/england.osm.pbf.pp".to_string(),
+        // Any other map, by the name its files start with.
+        map => format!("{map}.pp"),
     };
-    let pp = cache_pp::load_mmap(pp_path).expect("pp-cache missing — run bench_pp first");
+    let pp = cache_pp::load_mmap(&pp_path).expect("pp-cache missing — run bench_pp first");
     let g = &pp.graph;
     println!(
         "[bench_knn] dataset={dataset} graph_n={} n_customers={} k={} threads={}",

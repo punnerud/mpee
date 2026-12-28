@@ -433,11 +433,12 @@ fn solve_in_process(args: &Args, state: &Arc<RwLock<AppState>>) -> Result<()> {
         let elapsed_ms = solve_start.elapsed().as_millis() as u64;
         let is_final = elapsed_ms >= total_budget_ms;
 
-        let bundle = build_dataset(
+        let mut bundle = build_dataset(
             &problem, &sol, &matrix, &kept_jobs_latlon,
             (depot_lat, depot_lon), &dropped_job_ids, &args.region,
             iter, sol.summary.cost, solve_start.elapsed().as_secs_f64(), is_final,
         );
+        draw_roads(&mut bundle, &svc);
         let json = serde_json::to_string(&bundle)
             .map_err(|e| anyhow::anyhow!("serialise dataset: {e}"))?;
 
@@ -548,6 +549,9 @@ struct VehicleOut {
     id: u64, color: String, n_stops: usize,
     duration_s: i64, distance_m: i64,
     stops: Vec<StopOut>,
+    /// The roads driven, `(lat, lon)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<Vec<(f32, f32)>>,
 }
 #[derive(Serialize)]
 struct StopOut {
@@ -556,6 +560,25 @@ struct StopOut {
 }
 #[derive(Serialize)]
 struct JobPoint { job_id: u64, lat: f32, lon: f32 }
+
+/// Up to this many stops the map gets the roads driven; beyond, straight lines.
+const MAX_STOPS_WITH_ROADS: usize = 5_000;
+
+/// The roads of every route, from the depot and back.
+fn draw_roads(data: &mut Dataset, svc: &dijeng::routing::RoutingService) {
+    // While the routes still change, only what takes a moment.
+    if data.total_stops > if data.is_final { MAX_STOPS_WITH_ROADS } else { MAX_STOPS_WITH_ROADS / 10 } {
+        return;
+    }
+    let depot = (data.depot.lat, data.depot.lon);
+    for v in &mut data.vehicles {
+        let stops = v.stops.iter().map(|s| (s.lat, s.lon));
+        let places: Vec<(f32, f32)> = std::iter::once(depot).chain(stops).chain([depot]).collect();
+        // Leg by leg, as the matrix the plan is made from.
+        let legs: Option<Vec<_>> = places.windows(2).map(|p| svc.route(p[0].0, p[0].1, p[1].0, p[1].1)).collect();
+        v.line = legs.map(|legs| legs.into_iter().flat_map(|l| l.geometry).collect());
+    }
+}
 
 fn build_dataset(
     problem: &brooom::Problem,
@@ -625,7 +648,7 @@ fn build_dataset(
 
         vehicles_out.push(VehicleOut {
             id: vh.id, color, n_stops: stops.len(),
-            duration_s: route_dur, distance_m: route_dist, stops,
+            duration_s: route_dur, distance_m: route_dist, stops, line: None,
         });
     }
 

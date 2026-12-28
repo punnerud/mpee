@@ -260,7 +260,7 @@
       // the centre into a star. The depot is still rendered as a
       // separate yellow dot above.
       if (v.stops.length >= 2) {
-        const path = v.stops.map(s => [s.lat, s.lon]);
+        const path = v.line || v.stops.map(s => [s.lat, s.lon]);
         L.polyline(path, { color: v.color, weight: 2, opacity: 0.7 }).addTo(polylines);
       }
 

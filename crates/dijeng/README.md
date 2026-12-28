@@ -16,22 +16,23 @@ alongside a solver (e.g. brooom — a Rust implementation of VROOM) and a
 GUI, so routing data flows via direct `&Vec` references in the same
 address space instead of IPC or file exchange.
 
-## TL;DR — measured numbers, Apple M3 Pro, Greater London CH (n=1.16M, m_aug=3.5M)
+## TL;DR — measured numbers, Apple M3 Pro, Greater London (2.10 M nodes, turn restrictions included)
 
-| Operation | Time | Throughput / note |
-|---|---:|---:|
-| **Single p2p distance `ch::query_dist_into`** | **19.9 µs/call** | **50 k calls/s (1 thread)** — beats OSRM's ~30 µs |
-| Single p2p with full path `ch::query_with_path_into` | 62 µs/call | 16 k calls/s (1 thread) |
-| Single p2p in parallel (11 threads, reused scratch) | 14.6 µs effective | 68.6 k calls/s |
-| Matrix 5k × 5k dur+dist | 0.39 s | 64 M cells/s |
-| Matrix 10k × 10k dur+dist | 1.39 s | 72 M cells/s |
-| Matrix 30k × 30k dur+dist | 8.5 s | 106 M cells/s |
-| **Matrix 50k × 50k dur+dist (chunked, 500 MB cap)** | **29.5 s** | **84.8 M cells/s** |
-| Matrix 100k × 100k dur+dist | 1098 s | 9.1 M cells/s (pre-stall number, rerun pending) |
-| **K-NN 50k × K=160 (granular)** | **1.22 s** | 41 k srcs/s, 92 MB output |
-| FF-ordering 50k coords | 8.0 s | row permutation for streaming |
-| CH build (one-off, caches to disk) | **4.0 s** | 140 MB cache (edge-difference ordering; was 3–4 min) |
+| Operation | Time | Note |
+|---|---:|---|
+| Matrix 5k × 5k dur+dist, 500 MB budget | 0.23 s | 1.8 s of processor time |
+| Matrix 10k × 10k | 0.74 s | 6 s |
+| **Matrix 50k × 50k** | **46 s** | 180 s; 546 MB at most |
+| Matrix 100k × 100k | 94 s | 363 s; 572 MB at most |
+| K-NN 50k × K=160 | 3.4 s | 83 MB output |
+| Single p2p distance `ch::query_dist_into` | 57 µs | 1 thread |
+| Single p2p with full path | 132 µs | 1 thread |
+| CH build (one-off, caches to disk) | 5.5 s | 79 MB `.ch` |
 | Cache mmap-load | ~0.02 ms | regardless of size |
+
+Measured 2026-12-28 while the machine was busy with other work; the best of a few
+runs, which differed by up to a factor of two for the largest matrices and more
+for K-NN. The single queries were measured once.
 
 Query-side: classic stall-on-demand (Geisberger et al.) prunes provably
 non-tight expansions — verified exact (identical checksums with/without,
@@ -66,7 +67,7 @@ Correctness verified against full Dijeng on every benchmark (ε = 1e-3 relative)
                   │  forward + reverse edge_dist       │
                   └────────────────────┬───────────────┘
                                        │  ch::build_with_dist()
-                                       │  (~3-4 min, 11 threads)
+                                       │  (seconds)
                                        ▼
                   ┌────────────────────────────────────┐
                   │  CH cache (SSSPCH1D)               │
@@ -75,7 +76,7 @@ Correctness verified against full Dijeng on every benchmark (ε = 1e-3 relative)
                   └─┬──────────────┬───────────────┬───┘
                     │              │               │
         ch::query   │              │ knn_matrix    │ matrix_with_dist_chunked
-        (19.9 µs)   │              │ (1.22 s/50k)  │ (29.5 s/50k×50k)
+        (57 µs)     │              │ (3.4 s/50k)   │ (46 s/50k×50k)
                     ▼              ▼               ▼
               ┌─────────┐    ┌────────────┐  ┌─────────────────┐
               │ Single  │    │ Granular   │  │  Streaming      │
@@ -113,9 +114,7 @@ Naive approach: call `ch::query(src, dst)` for every (s,t) pair. For
 50k×50k = 2.5 billion calls × ~20 µs = 14 hours. Unworkable.
 
 Bucket-MMM (Knopp et al.) is O(forward_per_src + backward_per_dst +
-bucket_scans). For 50k×50k on London = **29.5 s in parallel** (stall-on-demand
-prunes both the sweeps and the bucket lists — it cut this from 94 s), ~3000×
-faster than the naive p2p loop.
+bucket_scans): 50k×50k on London takes **46 s in parallel**.
 
 The algorithm:
 1. **Forward sweep** — per src, an upward Dijeng in `graph_fwd`,
@@ -129,7 +128,7 @@ Parallelisation: forward via rayon `fold` + scatter-merge, backward via
 
 ### Chunked streaming — why and how
 
-For 50k×50k the full output is 25 GB f32. That demands chunking. Our
+For 50k×50k the full output is 20 GB f32. That demands chunking. Our
 `matrix_with_dist_chunked(ch, srcs, dsts, K, on_chunk)`:
 
 * Splits srcs into batches of size K.
@@ -138,15 +137,14 @@ For 50k×50k the full output is 25 GB f32. That demands chunking. Our
 * Cache-friendly: smaller chunk = smaller bucket state = better L3 hit
   rate.
 
-Empirical sweet spot on M3 Pro: chunk=1500 (matches the SLC size). The
-**memory budget API** (`plan_for_budget`) selects this automatically
-within a byte cap.
+`RoutingService::matrix_with_distance_budgeted` picks the number of threads and
+rows per batch that keep within a given number of megabytes.
 
 ### K-NN granular
 
 For VRP solvers that use granular neighbours (Toth-Vigo) — only the K
 nearest customers are relevant for local search. `ch::knn_matrix`
-returns this **directly in ~1 s for 50k × K=160**, and **eliminates the
+returns this **directly in ~3.4 s for 50k × K=160**, and **eliminates the
 need for a full N×N matrix** (10 GB → 96 MB).
 
 The algorithm is plain Dijeng on the uncontracted reordered graph
@@ -193,9 +191,8 @@ another area, pipe coordinate pairs through `examples/route_batch.rs`.
 Turn restrictions and access rules are compiled into the graph by duplicating
 nodes where the way you arrived matters (`src/turns.rs`), so queries need no
 special handling. It costs graph size where restrictions are dense: +6 % nodes
-for southern Norway, +82 % for Greater London, where a 10k × 10k matrix takes
-about 1.5× the CPU time. The London benchmarks in this
-repository were measured on the smaller graph without these rules.
+for southern Norway, +82 % for Greater London. A price on every turn would need
+every junction split like that, and maps several times larger; there is none.
 
 The fully
 programmable path is `CustomProfile::speed_fn` — a closure
@@ -238,89 +235,11 @@ cargo run --release --bin bench_ch -- london motorcycle
 Cache files then get `.motorcycle.pp` / `.motorcycle.ch` etc. The `car`
 profile keeps the unsuffixed names for backward compatibility.
 
-## Benchmarks in detail
+## Compared with OSRM
 
-### Memory-budget scan (50k × 50k, M3 Pro, 11 threads)
-
-(Scan ran pre-stall-on-demand; the relative budget/chunk trade-offs hold, the
-absolute times are ~3× lower now — chunk=576 re-measured at **29.5 s**.)
-
-| Budget cap | Plan | Actual peak | Time | Note |
-|---:|---|---:|---:|---|
-| 200 MB | chunk=112 | 192 MB | 296 s | tight — too-small chunks add batch overhead |
-| 500 MB | chunk=576 | 371 MB | **94 s → 29.5 s** | **sweet spot** |
-| 800 MB | chunk=1039 | 762 MB | 94 s | same perf, more headroom for other apps |
-| 1500 MB | chunk=1500 (capped) | 1057 MB | 95 s | saturated at chunk=1500 |
-
-The saturation knee at chunk≈1500 reflects the SLC size on Apple
-Silicon (~24-48 MB). On Intel/AMD parts with larger L3 (~70 MB+) the
-knee may land at 3000-5000.
-
-### Single-pair latency (`ch::query*`, edge-difference CH + stall-on-demand)
-
-| Variant | Time/call | Throughput |
-|---|---:|---:|
-| 1 thread, alloc-per-call (`ch::query`) | 101 µs | 9.9 k calls/s |
-| **1 thread, distance-only reused scratch (`query_dist_into`)** | **19.9 µs** | **50 k calls/s** |
-| 1 thread, with-path reused scratch (`query_with_path_into`) | 62 µs (~1100 nodes/path) | 16 k calls/s |
-| 11 threads, reused scratch (`map_init`) | **14.6 µs effective** | **68.6 k calls/s** |
-
-(Historical: before stall-on-demand + the ordering change these were 88 µs
-reused-scratch / 17 µs parallel — the OSRM “3× faster on single queries”
-caveat dated from then.)
-
-Lesson: per-thread `PathScratch::new(n)` is essential. Without it you
-lose 4× to allocator contention in parallel workloads.
-
-### Matrix scaling
-
-Re-measured with stall-on-demand where marked ✦; other rows are pre-stall
-(expect ~3–19× lower when rerun, the speedup grows with N).
-
-| Size | Time (random src) | Time (FF ordering) | Output | Peak |
-|---:|---:|---:|---:|---:|
-| 1k × 1k | 0.27 s | 0.27 s + 0.08 s ff | 8 MB | < 1 GB |
-| 5k × 5k | **0.39 s** ✦ | 1.21 s + 0.5 s ff | 191 MB | < 1 GB |
-| 10k × 10k | **1.39 s** ✦ | 4.3 s + 1.1 s ff | 763 MB | 1.6 GB |
-| 20k × 20k | 50 s | 50 s + ~3 s ff | 3.0 GB | 3.9 GB |
-| 30k × 30k | **8.5 s** ✦ | — | 6.8 GB | 8.2 GB |
-| **50k × 50k** | **29.5 s (chunked)** ✦ | 205 s + 8 s ff | 19 GB (or streamed) | **2.5 GB** |
-| 100k × 100k | 1098 s (chunked) | — | 76 GB (streamed) | 4.6 GB |
-
-For 50k+ chunked output is mandatory on a 36 GB machine. On a 64+ GB
-Mac Studio in-memory also works, but chunked is still faster thanks to
-cache effects.
-
-### K-NN scaling (M3 Pro, London)
-
-For granular VRP solvers: N customers × K=160 nearest, sorted by dur.
-
-| N customers | K | Time | Output | Peak | Throughput |
-|---:|---:|---:|---:|---:|---:|
-| 50 000 | 160 | **1.22 s** | 92 MB | 220 MB | 41 k srcs/s |
-
-99% of sources reach the full K=160. The remainder are in isolated
-components (<160 nodes).
-
-## Comparison with OSRM
-
-Same machine (M3 Pro), London road network:
-
-| Metric | dijeng | OSRM |
-|---|---:|---:|
-| Preprocessing time | **4.0 s** | ~37 s |
-| CH cache size | 140 MB | ~140 MB |
-| p2p distance query (internal) | **19.9 µs** | ~30 µs |
-| p2p query with full path (internal) | 62 µs | — |
-| p2p query (over HTTP) | n/a | ~780 µs |
-| /table 1000×1000 over HTTP | ~0.4 s (local, internal) | ~0.8 s |
-| /table 10k×10k dur+dist | 1.39 s | impractical (M-by-N matrix mode, no chunking) |
-| /table 50k×50k dur+dist | 29.5 s (chunked, 500 MB) | n/a (RAM OOM) |
-
-dijeng now wins the single-query race too (19.9 µs vs ~30 µs internal,
-stall-on-demand + edge-difference ordering — was 88 µs, 3× *slower*),
-preprocesses ~9× faster, and remains the only practical option for
-fleet-sized matrices (50k–100k customers) thanks to chunked many-to-many.
+[docs/osrm.md](../../docs/osrm.md) has the two side by side on the same map and
+requests, and the [Benchmark workflow](../../.github/workflows/benchmark.yml)
+repeats it on a neutral machine.
 
 ## Files / modules
 
@@ -353,7 +272,7 @@ src/
   # Many-to-many
   knn.rs              — knn_matrix + knn_matrix_flat
   farthest_first.rs   — farthest_first_order
-  budget.rs           — MatrixBudget + plan_for_budget
+  budget.rs           — the default memory budget
 
   # I/O and streaming
   binary_table.rs     — RTBL0001 row-streaming + symmetric variant + CRC32
@@ -422,7 +341,7 @@ Implemented in this session:
 - [x] Bucket MMM matrix_with_dist + chunked variant (parallel)
 - [x] K-NN granular (knn_matrix + flat)
 - [x] Farthest-first row ordering
-- [x] Memory budget API (plan_for_budget)
+- [x] Memory budget (`matrix_with_distance_budgeted`)
 - [x] Binary RTBL0001 format (Variant A + Symmetric B + pad64 + CRC32)
 - [x] Varint module (LEB128 + zig-zag)
 - [x] OSRM-compatible HTTP server (multi-profile)

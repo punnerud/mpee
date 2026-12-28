@@ -27,6 +27,7 @@ fn main() -> std::io::Result<()> {
     let ch_path = match dataset.as_str() {
         "london" => "data/greater-london.osm.pbf.ch",
         "england" => "data/england.osm.pbf.ch",
+        map if std::path::Path::new(&format!("{map}.ch")).exists() => &format!("{map}.ch"),
         other => {
             eprintln!("unknown dataset {other}");
             std::process::exit(1);

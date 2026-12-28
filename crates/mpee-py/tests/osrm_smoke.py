@@ -1,5 +1,6 @@
 """The `osrm` module on a real map: python osrm_smoke.py <monaco.osrm>"""
 
+import json
 import subprocess
 import sys
 
@@ -36,6 +37,14 @@ def main(path):
         time_limit=0.2,
     )
     assert len(plan["routes"]) == 1 and not plan["unassigned"]
+    # What is fetched is brought by the same vehicle, later.
+    pair = {"amount": [1], "pickup": {"id": 1, "location": C}, "delivery": {"id": 2, "location": B}}
+    heavy = {"amount": [9], "pickup": {"id": 3, "location": B}, "delivery": {"id": 4, "location": C}}
+    van = {"id": 1, "start": A, "end": A, "capacity": [1]}
+    problem = {"vehicles": [van], "jobs": [], "shipments": [pair, heavy]}
+    plan = Router(path + ".pp", path + ".ch").solve(json.dumps(problem), time_limit_s=0.2)
+    assert [(s["type"], s["job_id"]) for s in plan["routes"][0]["stops"]] == [("pickup", 1), ("delivery", 2)]
+    assert plan["unassigned_shipments"] == [{"pickup_id": 3, "delivery_id": 4}]
     assert engine.Isochrone(A, contours=[60])["features"]
     help_text = subprocess.run(["mpee", "osrm-routed", "--help"], capture_output=True, text=True, check=True).stdout
     assert "--max-table-size" in help_text

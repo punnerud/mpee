@@ -69,4 +69,5 @@ pub mod matching;
 pub mod streets;
 pub mod trip;
 pub mod turns;
+pub mod vehicle;
 pub mod wordladder;

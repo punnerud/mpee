@@ -221,7 +221,12 @@ fn bike_speed(highway: &str) -> f32 {
 /// block living_street         # never use this class
 /// penalty service = 1.5       # time multiplier on a class
 /// respect_maxspeed = true     # cap class speeds at the OSM maxspeed tag
+/// top_speed = 80              # km/h, whatever the road allows
 /// speed_factor = 0.9          # global realism multiplier on every speed
+/// height = 3.8                # metres; also width, length
+/// weight = 18                 # tonnes; also axleload
+/// hgv = true                  # a goods vehicle: OSM's hgv=* holds
+/// at = Tu 08:00               # `:conditional` rules as they are then
 /// ferry_access = true         # keep the blocked roads that lead to a ferry
 /// addresses = false           # leave house numbers out of the map
 /// longest_detour = 60         # seconds to look for a way round a banned turn
@@ -250,10 +255,14 @@ pub struct CustomProfile {
     pub respect_maxspeed: bool,
     /// Global multiplier applied to every resulting speed.
     pub speed_factor: f32,
+    /// km/h it never goes faster than.
+    pub top_speed: f32,
     /// How long a way round a banned turn is looked for, in seconds, and so how
     /// far on a driver is kept from turning back to undo it. Less where the
     /// side roads one would use aren't in the map.
     pub longest_detour: Option<f32>,
+    /// Size, weight and the time the map is for.
+    pub vehicle: crate::vehicle::Vehicle,
     /// Keep blocked roads that lead from a ferry to the nearest other road.
     pub ferry_access: bool,
     /// Leave house numbers out of the map.
@@ -276,7 +285,9 @@ impl std::fmt::Debug for CustomProfile {
             .field("penalties", &self.penalties)
             .field("respect_maxspeed", &self.respect_maxspeed)
             .field("speed_factor", &self.speed_factor)
+            .field("top_speed", &self.top_speed)
             .field("longest_detour", &self.longest_detour)
+            .field("vehicle", &self.vehicle)
             .field("ferry_access", &self.ferry_access)
             .field("no_addresses", &self.no_addresses)
             .field("speed_fn", &self.speed_fn.as_ref().map(|_| "<fn>"))
@@ -291,6 +302,7 @@ impl CustomProfile {
         let mut p = CustomProfile {
             name: fallback_name.to_string(),
             speed_factor: 1.0,
+            top_speed: f32::INFINITY,
             respect_maxspeed: true,
             ..Default::default()
         };
@@ -327,6 +339,28 @@ impl CustomProfile {
                     let v = value.and_then(|v| v.parse().ok()).filter(|v: &f32| *v >= 0.0);
                     p.longest_detour = Some(v.ok_or_else(|| err("longest_detour needs seconds"))?);
                 }
+                ("height" | "width" | "length" | "weight" | "axleload", None) => {
+                    let v = value.and_then(|v| v.parse().ok()).filter(|v: &f32| *v > 0.0);
+                    let v = Some(v.ok_or_else(|| err("needs a number: metres, or tonnes"))?);
+                    match key {
+                        "height" => p.vehicle.height = v,
+                        "width" => p.vehicle.width = v,
+                        "length" => p.vehicle.length = v,
+                        "weight" => p.vehicle.weight = v,
+                        _ => p.vehicle.axleload = v,
+                    }
+                }
+                ("hgv", None) => {
+                    p.vehicle.hgv = match value {
+                        Some("true") => true,
+                        Some("false") => false,
+                        _ => return Err(err("hgv is true or false")),
+                    }
+                }
+                ("at", None) => {
+                    let at = value.and_then(crate::vehicle::parse_at);
+                    p.vehicle.at = Some(at.ok_or_else(|| err("at is a day and a time: `at = Tu 08:00`"))?);
+                }
                 ("ferry_access", None) => {
                     p.ferry_access = match value {
                         Some("true") => true,
@@ -340,6 +374,10 @@ impl CustomProfile {
                         Some("false") => true,
                         _ => return Err(err("addresses is true or false")),
                     }
+                }
+                ("top_speed", None) => {
+                    let v = value.and_then(|v| v.parse().ok()).filter(|v: &f32| *v > 0.0);
+                    p.top_speed = v.ok_or_else(|| err("top_speed needs km/h"))?;
                 }
                 ("speed_factor", None) => {
                     p.speed_factor = value
@@ -411,6 +449,10 @@ impl CustomProfile {
     }
 
     pub fn speed_kmh(&self, highway: &str, maxspeed_tag: Option<f32>) -> f32 {
+        self.road_speed(highway, maxspeed_tag).min(self.top_speed)
+    }
+
+    fn road_speed(&self, highway: &str, maxspeed_tag: Option<f32>) -> f32 {
         if let Some(f) = &self.speed_fn {
             if let Some(v) = f(highway, maxspeed_tag) {
                 return v * self.speed_factor;
@@ -474,6 +516,22 @@ impl ProfileSpec {
                 Some(CustomProfile { block: Vec::new(), ..(**c).clone() }.into())
             }
             _ => None,
+        }
+    }
+
+    pub fn vehicle(&self) -> &crate::vehicle::Vehicle {
+        static ANY: crate::vehicle::Vehicle = crate::vehicle::Vehicle {
+            height: None,
+            width: None,
+            length: None,
+            weight: None,
+            axleload: None,
+            hgv: false,
+            at: None,
+        };
+        match self {
+            ProfileSpec::Custom(c) => &c.vehicle,
+            ProfileSpec::Builtin(_) => &ANY,
         }
     }
 
@@ -688,6 +746,9 @@ mod tests {
         assert!(CustomProfile::parse("sped motorway = 95", "x").is_err());
         assert!(CustomProfile::parse("base = hovercraft", "x").is_err());
         assert!(CustomProfile::parse("speed_factor = -1", "x").is_err());
+        let slow = CustomProfile::parse("base = car\ntop_speed = 80", "x").unwrap();
+        assert_eq!(slow.speed_kmh("motorway", Some(130.0)), 80.0);
+        assert_eq!(slow.speed_kmh("trunk", Some(50.0)), Profile::Car.speed_kmh("trunk", Some(50.0)));
     }
 
     #[test]

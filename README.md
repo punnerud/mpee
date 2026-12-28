@@ -10,11 +10,10 @@ Google Distance Matrix + OR-Tools router-plus-solver combos: routing *and*
 vehicle-routing optimization in a single process, sharing memory directly.
 Download one area once, then route, optimize, and geocode it **fully offline**.
 
-⚡ A 50,000-customer fleet needs a 50,000 × 50,000 distance matrix — **~10 GB**
-to hold in memory, which is exactly what OSRM + VROOM do. MPEE **never
-materialises it**: it streams that matrix through a **~500 MB** budget
-(**≈20× less**) yet still solves the whole fleet — in **29.5 s** where OSRM runs
-out of RAM, on **CPU + GPU**.
+⚡ A 50,000-customer fleet has a 50,000 × 50,000 matrix of times and distances,
+**~20 GB** if it is stored. MPEE **never has to**: it streams that matrix within a
+**~500 MB** budget, and the solver reads only the nearest neighbours of each stop.
+It all runs on the **CPU**; a **GPU**, if there is one, makes the search faster.
 
 > **More than a solver — a platform for optimization.** MPEE is programmable and
 > data-aware at every layer, not just a black-box solver you call: **constraints
@@ -35,43 +34,28 @@ out of RAM, on **CPU + GPU**.
 
 ## How it compares (measured, Apple M3 Pro)
 
-> **The Greater London routing and matrix figures below predate 0.5.0**, which
-> added turn restrictions and access rules. That graph now has 2.10 M nodes
-> instead of 1.16 M, and a 10k × 10k matrix takes about 1.5× the CPU time. Expect
-> correspondingly slower results than the tables show until they are re-measured.
+**Routing — N×N matrix of durations and distances**, streamed through
+`RoutingService` as every program here does, between random junctions in Greater
+London (2.10 M nodes, turn restrictions and access rules included):
 
-A 50,000-customer fleet implies a 50,000 × 50,000 distance matrix — **~10 GB**
-if you store it. The classic **OSRM + VROOM** split builds and ships that matrix
-between two processes; MPEE **streams it in one process and never materialises
-it**, which is where the speed and memory wins come from.
+| Matrix | Budget | Best time | Processor time | Peak RAM |
+|---|--:|--:|--:|--:|
+| 5k × 5k | 500 MB | 0.23 s | 1.8 s | 326 MB |
+| 10k × 10k | 500 MB | 0.74 s | 6 s | 536 MB |
+| 50k × 50k | 250 MB | 108 s | 203 s | 286 MB |
+| **50k × 50k** | **500 MB** | **46 s** | **180 s** | **546 MB** |
+| 50k × 50k | 1000 MB | 63 s | 227 s | 1074 MB |
+| **100k × 100k** | **500 MB** | **94 s** | **363 s** | **572 MB** |
+| 100k × 100k | 2000 MB | 118 s | 469 s | 2140 MB |
 
-**Routing — N×N duration+distance matrix** · dijeng vs OSRM, Greater London CH (n = 1.16 M)
-
-| Matrix | MPEE — time | MPEE — peak RAM | OSRM |
-|---|--:|--:|---|
-| 10k × 10k | 1.44 s | streamed | impractical — no chunked many-to-many |
-| **50k × 50k** | **27 s** | **453 MB measured (500 MB budget)** | **OOM** — the matrix alone is ~10 GB |
-
-**Streaming at fleet scale** · `bench_matrix`, Greater London car (default 500 MB budget)
-
-| Matrix | Budget | Chunk | Time | Peak RAM | Throughput | Speedup† |
-|---|--:|--:|--:|--:|--:|--:|
-| 100k × 100k | 250 MB | 97 | 286 s (~5 min) | 295 MB | 34.9M cells/s | 0.45× |
-| 100k × 100k | 500 MB | 296 | 128 s | 456 MB | 77.9M cells/s | 1.00× |
-| 100k × 100k | 1 GB | 694 | 88 s | 810 MB | 113.7M cells/s | 1.46× |
-| 100k × 100k | 2 GB | 1489 | 74 s | 1.5 GB | 135.2M cells/s | 1.73× |
-| 100k × 100k | 4 GB | 1500 | 75 s | 1.4 GB | 132.9M cells/s | 1.71× |
-| 100k × 100k | 8 GB | 1500 | 89 s | 1.4 GB | 112.3M cells/s | 1.44× |
-| 200k × 200k | 500 MB | 150 | 773 s (~13 min) | 531 MB | 51.7M cells/s | 1.00× |
-| **200k × 200k** | **1 GB** | **352** | **500 s (~8 min)** | **766 MB** | **80.1M cells/s** | **1.55×** |
-
-<sub>†Speedup vs same N at 500 MB budget. 98 % finite cells. Re-measured 2026-06-10
-on a CH rebuilt with stall-on-demand + edge-difference ordering (m_aug 3.91M →
-3.50M) — the whole table got **3–5× faster** than the previously published runs
-(100k @ 1 GB: 386 s → 88 s; 200k @ 1 GB: 32 min → 8 min). Raw logs:
-[`benchmarks/london-scale/`](benchmarks/london-scale/). Single point-to-point
-queries: MPEE ≈20 µs vs OSRM ≈30 µs internal, and the CH preprocesses in 4 s vs
-OSRM's ~37 s. ([full table](crates/dijeng/README.md#comparison-with-osrm))</sub>
+<sub>Measured 2026-12-28 with `bench_matrix`, 1–4 runs each, on a machine that was
+busy with other work: times varied by a factor of two (50k × 50k at 500 MB took 46,
+59 and 112 s), so more memory being slower may be chance. Peak RAM is the whole
+process; the budget is in MiB. They replace figures from before 0.5.0, measured
+on a map without turn restrictions. The same measurement on a neutral machine, and
+MPEE next to OSRM on the same map and requests, is in the summary of every run of
+the [Benchmark workflow](.github/workflows/benchmark.yml); see also
+[docs/osrm.md](docs/osrm.md).</sub>
 
 **Optimisation — VRP solver** · brooom vs PyVRP / VROOM / OR-Tools, Solomon-style
 
@@ -124,7 +108,7 @@ OSRM's ~37 s. ([full table](crates/dijeng/README.md#comparison-with-osrm))</sub>
   reaches PyVRP — VROOM and OR-Tools trail it (OR-Tools sometimes can't even
   find a feasible plan in budget).
 - **Wins on end-to-end time and scale.** One process does routing *and*
-  optimization, streaming the matrix instead of materialising ~10 GB — so the
+  optimization, streaming the matrix instead of materialising ~20 GB — so the
   *total* wall-clock (matrix + solve) beats the OSRM+VROOM split, and it keeps
   going where they OOM (50 k on a laptop). At N ≥ 1,000 it beats the field on
   solution quality too.
@@ -387,7 +371,8 @@ brooom -i problem.json --objective lexicographic --objective-levels vehicles,cos
 
 The default is scalar (single weighted cost) — byte-identical to before when no
 `objective` is set. It is *best-effort* lexicographic: each level's pinned value
-is the metaheuristic's best, not a proven optimum.
+is the best the search found, not a proven optimum. For proof, on problems small
+enough, there is the [CP-SAT bridge](tools/cpsat_bridge/).
 
 #### Custom accumulator dimensions (OR-Tools-style `RoutingDimension`)
 
@@ -438,10 +423,10 @@ prize well below that. Declaring any job `group` auto-enforces "exactly one per
 group" (no manual hook). When reading a `Solution` in Rust, a route exposes
 `vehicle_idx` (index into `problem.vehicles`), not the id — use
 `problem.vehicles[r.vehicle_idx].id`; per-stop arrival/waiting times come from
-`brooom::io::to_output(&problem, &solution, Some(&matrix))`. Native paired
-`shipments` (PDPTW) work in the Rust core; the Python `Router.solve` binding
-currently needs each half modelled as a job (it errors rather than dropping a
-shipment).
+`brooom::io::to_output(&problem, &solution, Some(&matrix))`. Paired `shipments`
+(PDPTW: `{"amount": [1], "pickup": {…}, "delivery": {…}}`) work everywhere, in
+Python's `Router.solve` too: each stop says whether it is a `job`, `pickup` or
+`delivery`, and pairs left out are in `unassigned_shipments`.
 
 ## Choosing a surface
 
@@ -623,6 +608,43 @@ parts took 40 s (Central America) to 20 minutes and 23 GB of memory (Asia), and
 joining them 28 minutes
 and 23 GB; its last step, 17 of those minutes, has since come down to 3–5.</sub>
 
+## Lorries, and rules that depend on the time
+
+A map is made for one kind of vehicle. Its size and weight, and the time it
+drives, go in a [`.profile` file](docs/profiles/):
+
+```text
+base = car
+height = 3.8        # metres; also width and length
+weight = 18         # tonnes; also axleload
+hgv = true          # a goods vehicle: roads closed to hgv are closed
+top_speed = 80      # km/h
+at = Tu 08:00       # rules for certain hours are as they are then
+```
+
+```bash
+mpee build norway.osm.pbf lorry.profile
+```
+
+Low bridges, weight limits and `:conditional` rules (`no @ (Mo-Fr 07:00-09:00)`,
+`no @ (weight>7.5)`) in OpenStreetMap then count, on roads, at barriers and for
+turns. Whatever the file doesn't mention isn't checked, so a plain `car` map
+ignores them all. For a day with different rules in the morning and in the
+evening, make a map for each. Rules by date, season, sunrise or public holiday
+are not understood, and the plain tag holds instead.
+
+### What is not modelled
+
+- **Live traffic** has no source of its own here. Measured speeds can be fed in
+  ([`--segment-speed-file`](docs/osrm.md)), and the
+  [matrix broker](#cost-aware-matrix-broker--pay-only-for-the-cells-you-use) can
+  learn a day of it and replay it.
+- **Turns** can be banned but have no price: a sharp left costs the same as going
+  straight on. Signals and U-turns do cost time.
+- **Between continents** without a ferry in OpenStreetMap, or across the gap
+  between Panama and Colombia, there is no route. Ferries that are mapped are
+  used, with the time OpenStreetMap gives for the crossing.
+
 ## Install (Python / CLI)
 
 The quickest way to *start* is the `mpee` Python package — but it's a thin CLI
@@ -669,11 +691,10 @@ xs   = r.intersection("Oxford Street", "Regent Street")# → [{"lat","lon"}, ...
 See [`crates/mpee-py/`](crates/mpee-py/) for the full Python API, and
 [pypi.org/project/mpee](https://pypi.org/project/mpee/).
 
-> **Heads-up: there are two CLIs, both named `mpee`.** The commands above are
-> the **pip package** (`pip install mpee` → verbs `route` / `optimize` /
+> **Heads-up: `mpee` and `mpee-cli` are two programs.** The commands above are
+> `mpee`, from the **pip package** (`pip install mpee` → verbs `route` / `optimize` /
 > `reverse` / `geocode` / `crossing` / `download` / `build`). The Rust workspace
-> binary (`cargo run -p mpee-cli`, i.e. `./target/release/mpee-cli`) is a
-> *different* tool with VRP-focused verbs (`gen` / `route` / `reverse` /
+> binary `mpee-cli` (`cargo run -p mpee-cli`) is another, with VRP-focused verbs (`gen` / `route` / `reverse` /
 > `geocode` / `crossing` / `download` / `build` / `solve` / `pipeline`). They take different inputs (e.g. `mpee-cli solve` reads VROOM
 > JSON; the pip CLI takes `--stops`). Use the pip package for the examples on
 > this page.
@@ -731,8 +752,8 @@ Both dijeng and brooom were recently optimised to compute distances
 **on the fly** rather than precomputing the entire N×N matrix:
 
 - **dijeng** has bucket-based many-to-many MMM that streams rows,
-  granular K-NN (K=160 → 92 MB instead of 20 GB for 50k customers), and
-  20 µs single-pair CH distance queries.
+  granular K-NN (K=160 → 83 MB instead of 20 GB for 50k customers), and
+  single-pair distance queries in tens of microseconds.
 - **brooom**'s local-search loop reads only K-nearest neighbours on the
   hot path and falls back to single-pair queries for route evaluation —
   so the full matrix is never required.
@@ -879,7 +900,8 @@ at the workspace root is the bird's-eye view — how the two fit together.
 
 ### Requirements
 - Stable Rust (tested with 1.76+).
-- For the brooom GPU path: a wgpu-supported GPU (Metal on Mac, Vulkan on Linux, DX12 on Windows).
+- A GPU is optional: it makes the solver's search faster, and everything works
+  without one. To use it: a wgpu-supported GPU (Metal on Mac, Vulkan on Linux, DX12 on Windows).
 
 **ONNX is not pulled by default.** brooom's experimental `neural` module (and
 its ~200 MB `ort` runtime) is opt-in — only `--features neural` / `--features
@@ -992,7 +1014,7 @@ See the [Constraints](#constraints) matrix above.
 
 ## Status
 
-- **dijeng**: production-ready routing — CH build, K-NN in 1.2 s for
+- **dijeng**: production-ready routing — CH build, K-NN in 3.4 s for
   50k customers, OSRM-compatible server and tools ([`mpee-osrm`](docs/osrm.md)),
   correctness verified against full Dijeng. See
   [crates/dijeng/README.md](crates/dijeng/README.md).

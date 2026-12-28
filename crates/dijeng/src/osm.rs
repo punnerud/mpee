@@ -129,7 +129,7 @@ impl ParseAcc {
             self.nodes.push((id, pos));
         }
         if on_way {
-            self.obstacles.extend(read_obstacle(tags, profile.mode()).map(|o| (id, o)));
+            self.obstacles.extend(read_obstacle(tags, profile).map(|o| (id, o)));
         }
         if a.has_any() {
             self.addr_nodes.push((id, a));
@@ -406,7 +406,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
                 }
             }
             for r in group.relations() {
-                acc.restrictions.extend(read_restriction(&r, profile.mode()));
+                acc.restrictions.extend(read_restriction(&r, profile));
             }
         }
         (acc, with_nodes, left_out)
@@ -818,8 +818,9 @@ struct Restriction {
 }
 
 /// Access tag keys for a mode, most specific first.
-fn access_keys(mode: Profile) -> &'static [&'static str] {
-    match mode {
+fn access_keys(profile: &ProfileSpec) -> &'static [&'static str] {
+    match profile.mode() {
+        _ if profile.vehicle().hgv => &["hgv", "motor_vehicle", "vehicle", "access"],
         Profile::Car => &["motorcar", "motor_vehicle", "vehicle", "access"],
         Profile::Motorcycle => &["motorcycle", "motor_vehicle", "vehicle", "access"],
         Profile::Bicycle => &["bicycle", "vehicle", "access"],
@@ -849,7 +850,7 @@ fn read_way<'a>(
     profile: &ProfileSpec,
 ) -> Option<WayRec> {
     let mode = profile.mode();
-    let keys = access_keys(mode);
+    let keys = access_keys(profile);
     let mut highway = None;
     let (mut limit, mut limit_fwd, mut limit_bwd) = (None, None, None);
     let (mut oneway, mut oneway_mode) = (None, None);
@@ -862,7 +863,7 @@ fn read_way<'a>(
     // `destination`, `destination:ref`, each also per direction.
     let mut dest: [[Option<&str>; 3]; 2] = Default::default();
     let mut lanes: [Option<&str>; 3] = [None; 3];
-    for (k, v) in tags {
+    for (k, v) in profile.vehicle().tags(tags)? {
         match k {
             "highway" => highway = Some(v),
             "route" => ferry = v == "ferry",
@@ -997,14 +998,18 @@ fn read_way<'a>(
 /// Barriers and signals matter to motor traffic only.
 fn read_obstacle<'a>(
     tags: impl Iterator<Item = (&'a str, &'a str)>,
-    mode: Profile,
+    profile: &ProfileSpec,
 ) -> Option<Obstacle> {
+    let mode = profile.mode();
     if !is_motor(mode) {
         return None;
     }
-    let keys = access_keys(mode);
+    let keys = access_keys(profile);
     let mut access: Option<(usize, &str)> = None;
     let (mut barrier, mut signals, mut rising, mut flat_kerb) = (None, false, false, false);
+    let Some(tags) = profile.vehicle().tags(tags) else {
+        return Some(Obstacle::Barrier);
+    };
     for (k, v) in tags {
         match k {
             "barrier" => barrier = Some(v),
@@ -1039,8 +1044,9 @@ fn read_obstacle<'a>(
     }
 }
 
-fn read_restriction(rel: &osmpbf::Relation, mode: Profile) -> Option<Restriction> {
-    let own_keys: &[&str] = match mode {
+fn read_restriction(rel: &osmpbf::Relation, profile: &ProfileSpec) -> Option<Restriction> {
+    let own_keys: &[&str] = match profile.mode() {
+        _ if profile.vehicle().hgv => &["hgv", "motor_vehicle", "vehicle"],
         Profile::Car => &["motorcar", "motor_vehicle", "vehicle"],
         Profile::Motorcycle => &["motorcycle", "motor_vehicle", "vehicle"],
         Profile::Bicycle => &["bicycle", "vehicle"],
@@ -1048,7 +1054,7 @@ fn read_restriction(rel: &osmpbf::Relation, mode: Profile) -> Option<Restriction
     };
     let mut kind = None;
     let mut is_restriction = false;
-    for (k, v) in rel.tags() {
+    for (k, v) in profile.vehicle().rules(rel.tags()) {
         match k {
             "type" => is_restriction = v == "restriction",
             "except" if v.split(';').any(|m| own_keys.contains(&m.trim())) => return None,
@@ -1232,6 +1238,22 @@ mod tests {
             Some(false)
         );
         assert!(way(&[("highway", "service"), ("motor_vehicle", "no")], Profile::Foot).is_some());
+    }
+
+    #[test]
+    fn a_lorry_in_the_morning() {
+        let p = crate::osm_profile::CustomProfile::parse("base = car\nheight = 4\nweight = 18\nhgv = true\nat = Tu 08:00", "x");
+        let p: ProfileSpec = p.unwrap().into();
+        let way = |t: &[(&'static str, &'static str)]| read_way(1, t.iter().copied(), || vec![1, 2], &p);
+        let road = ("highway", "secondary");
+        assert!(way(&[road, ("maxheight", "3.5")]).is_none());
+        assert!(way(&[road, ("hgv", "no")]).is_none());
+        assert!(way(&[road, ("motorcar", "no")]).is_some());
+        assert!(way(&[road, ("motor_vehicle:conditional", "no @ (Mo-Fr 07:00-09:00)")]).is_none());
+        assert!(way(&[road, ("motor_vehicle:conditional", "no @ (Sa,Su)")]).is_some());
+        let one = way(&[road, ("oneway", "no"), ("oneway:conditional", "yes @ (07:00-10:00)")]).unwrap();
+        assert!(matches!(one.oneway, OneWay::Forward));
+        assert!(matches!(read_obstacle([("maxheight", "2")].into_iter(), &p), Some(Obstacle::Barrier)));
     }
 
     #[test]

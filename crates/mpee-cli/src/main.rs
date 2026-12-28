@@ -782,31 +782,9 @@ fn cmd_solve(
     //    Rows stream into brooom's i32 layout; peak compute RAM is capped by
     //    `matrix_budget_mb` (default 500). The final Matrix is still O(N²)
     //    for the solver, but the bucket-MMM working set stays small.
-    if matrix_budget_mb > 0 {
-        use dijeng::budget::{fmt_bytes, plan_for_budget_with_n_src, MatrixBudget};
-        let budget = MatrixBudget {
-            max_bytes: matrix_budget_mb * 1024 * 1024,
-            graph_n: graph.n as u32,
-            bytes_per_output_cell: 8,
-        };
-        let plan = plan_for_budget_with_n_src(&budget, n_points as u32, n_points as u32);
-        eprintln!(
-            "[4/5] dijeng::matrix_with_distance_chunked ({n_points}×{n_points}, \
-             budget={matrix_budget_mb} MB → threads={} chunk={} est_peak={})",
-            plan.n_threads,
-            plan.chunk_size,
-            fmt_bytes(plan.estimated_peak_bytes),
-        );
-        if plan.estimated_peak_bytes > budget.max_bytes {
-            eprintln!(
-                "      WARN: planner could not fit {matrix_budget_mb} MB cap; \
-                 running smallest viable config"
-            );
-        }
-    } else {
-        eprintln!(
-            "[4/5] dijeng::matrix_with_distance in-memory ({n_points}×{n_points}, no budget cap)"
-        );
+    match matrix_budget_mb {
+        0 => eprintln!("[4/5] matrix {n_points}×{n_points}, no memory cap"),
+        cap => eprintln!("[4/5] matrix {n_points}×{n_points}, within {cap} MB besides the matrix itself"),
     }
     let t = std::time::Instant::now();
     let (durations, distances, snap_src, _snap_dst) = svc.matrix_with_distance_budgeted_mapped(
@@ -991,15 +969,13 @@ fn collect_coords(
         vehicle_ends.push(e);
     }
     let mut job_indices = Vec::with_capacity(problem.jobs.len());
-    for j in &problem.jobs {
+    let pairs = problem.shipments.iter().flat_map(|s| [&s.pickup, &s.delivery]);
+    for j in problem.jobs.iter().chain(pairs) {
         let c = j
             .location
             .coord
             .ok_or_else(|| anyhow::anyhow!("job {} is missing coord", j.id))?;
         job_indices.push(push(&mut coords, c));
-    }
-    if !problem.shipments.is_empty() {
-        bail!("shipments not yet wired into mpee-cli — use brooom directly for now");
     }
     Ok((coords, vehicle_starts, vehicle_ends, job_indices))
 }
@@ -1020,9 +996,11 @@ fn rebind_problem_to_indices(
             end.index = Some(idx);
         }
     }
-    for (j, job) in problem.jobs.iter_mut().enumerate() {
+    // The pairs come after the jobs, a pickup and its delivery together.
+    let pairs = problem.shipments.iter_mut().flat_map(|s| [&mut s.pickup, &mut s.delivery]);
+    for (job, &idx) in problem.jobs.iter_mut().chain(pairs).zip(job_indices) {
         job.location.coord = None;
-        job.location.index = Some(job_indices[j]);
+        job.location.index = Some(idx);
     }
 }
 
@@ -1046,7 +1024,10 @@ fn print_summary(
                 .count()
         })
         .sum();
-    let unassigned = problem.jobs.len() - assigned_jobs;
+    let mut unassigned = problem.jobs.len() - assigned_jobs;
+    let pairs = problem.shipments.len();
+    let is_pickup = |t: &&brooom::solution::TaskRef| matches!(t, brooom::solution::TaskRef::Pickup(_));
+    let served_pairs = solution.routes.iter().flat_map(|r| &r.steps).filter(is_pickup).count();
 
     // Sum each route's total duration (driving + service) via the matrix.
     let mut total_dur: i64 = 0;
@@ -1062,6 +1043,8 @@ fn print_summary(
         for task in &route.steps {
             let here = match task {
                 brooom::solution::TaskRef::Job(j) => problem.jobs[*j].location.index,
+                brooom::solution::TaskRef::Pickup(p) => problem.shipments[*p].pickup.location.index,
+                brooom::solution::TaskRef::Delivery(p) => problem.shipments[*p].delivery.location.index,
                 _ => continue,
             };
             if let (Some(p), Some(h)) = (prev, here) {
@@ -1079,6 +1062,10 @@ fn print_summary(
     eprintln!();
     eprintln!("─── mpee solve summary ─────────────────────────────────────");
     eprintln!("jobs              : {} (assigned {} / unassigned {})", problem.jobs.len(), assigned_jobs, unassigned);
+    if pairs > 0 {
+        eprintln!("shipments         : {pairs} (assigned {served_pairs} / unassigned {})", pairs - served_pairs);
+        unassigned += pairs - served_pairs;
+    }
     eprintln!("vehicles          : {} (used {})", n_routes, used);
     eprintln!("matrix MMM time   : {:.2} s", mmm_secs);
     eprintln!("solver time       : {:.2} s", solve_secs);
@@ -1098,7 +1085,8 @@ fn print_summary(
         } else {
             eprintln!(
                 "⚠ {unassigned} unassigned despite enough capacity — those stops are likely \
-                 unreachable (snapped to a disconnected road) or outside their time windows."
+                 unreachable (snapped to a disconnected road), outside their time windows, or \
+                 too large for any one vehicle."
             );
         }
     }
