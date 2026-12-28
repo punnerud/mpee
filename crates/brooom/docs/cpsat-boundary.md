@@ -58,10 +58,10 @@ longer it gets further. The CP-SAT model is the one our exporter writes; an
 expert may write a better one. Self-reported, on a busy laptop.
 
 It is used up to 500 stops, for problems without optional stops, multiple trips
-or rules across routes. It has its limits: of made-up problems with shipments
-and vehicles with a little room to spare, everyone was served up to 200 stops
-(8 problems, 10 s, 4 threads), but at 400 stops 9 to 13 were left out in each
-of the 4.
+or rules across routes. Larger problems of the same kind, with shipments, 100 to
+400 stops, 5 to 16 vehicles and windows of 30 and 240 minutes: everyone was
+served, on time, in all 12 problems (10 s, 4 threads), against 6 of 12 before
+the search knew shipments. They were not run with CP-SAT.
 
 Before the search, `crate::propagate` also draws the simple conclusions: windows
 narrowed by the way from the depot, precedence through several stops, stops no
