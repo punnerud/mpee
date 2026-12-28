@@ -424,7 +424,7 @@ pub fn join(maps: &[String], base: &str, progress: bool) -> Result<(usize, usize
         }
     }
     clear(base);
-    let crate::join::Joined { graph, coords, names, addresses, streets, first, shared, extra } =
+    let crate::join::Joined { graph, coords, names, streets, first, shared, extra } =
         crate::join::join(maps)?;
     println!("[join] {} maps, {shared} shared places, {} nodes", maps.len(), graph.graph.n);
     if extra > 0 {
@@ -433,7 +433,10 @@ pub fn join(maps: &[String], base: &str, progress: bool) -> Result<(usize, usize
     let profile = Streets::load_mmap(format!("{}.streets", maps[0]).as_ref(), nodes_in(&maps[0])?)
         .map_err(|e| format!("{}.streets: {e}", maps[0]))?
         .profile;
-    let made = save_map(base, &profile, graph, coords, names, addresses, streets, None, progress)?;
+    let made = save_map(base, &profile, graph, coords, names, streets, None, progress)?;
+    if let Err(e) = crate::join::addresses(maps, format!("{base}.addr").as_ref()) {
+        eprintln!("[join] failed to write address sidecar: {e}");
+    }
     let lines: String = first
         .iter()
         .zip(maps)
@@ -523,7 +526,16 @@ pub(crate) fn write_map(
         new
     });
     let names = Names { of_node: new_name_id, pool: name_pool, nodes: street_nodes };
-    save_map(base, profile, pre, new_coords, names, addresses, streets, elev, progress)
+    let made = save_map(base, profile, pre, new_coords, names, streets, elev, progress)?;
+    // House numbers have coordinates and a grid of their own, so the order of
+    // the nodes doesn't matter. Deletable like .names.
+    let path = PathBuf::from(format!("{base}.addr"));
+    match crate::addresses::save(&path, &addresses) {
+        Ok(n) if progress => println!("[build] address sidecar: {n} points → {}", path.display()),
+        Ok(_) => {}
+        Err(e) => eprintln!("[build] failed to write address sidecar: {e}"),
+    }
+    Ok(made)
 }
 
 pub(crate) struct Names {
@@ -534,7 +546,7 @@ pub(crate) struct Names {
     pub nodes: Vec<Vec<u32>>,
 }
 
-/// Write all files of a map but the hierarchy. What is by node is in the new
+/// Write all files of a map but the hierarchy and the addresses. What is by node is in the new
 /// order already, except in `streets` and `names.nodes`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_map(
@@ -543,14 +555,13 @@ pub(crate) fn save_map(
     pre: crate::preprocess::Preprocessed,
     coords: Vec<(f32, f32)>,
     names: Names,
-    addresses: Vec<crate::addresses::AddrRec>,
     streets: crate::streets::Parsed,
     elev: Option<Vec<f32>>,
     progress: bool,
 ) -> Result<(usize, usize), String> {
     use crate::{cache_pp, names};
     let file = |ext: &str| PathBuf::from(format!("{base}.{ext}"));
-    let (pp_path, names_path, addr_path) = (file("pp"), file("names"), file("addr"));
+    let (pp_path, names_path) = (file("pp"), file("names"));
     let Names { of_node, pool: name_pool, nodes: street_nodes } = names;
     let (reverse, rev_edge_dist) =
         crate::bidir::transpose_with_dist(&pre.graph, pre.edge_dist.as_slice());
@@ -571,20 +582,23 @@ pub(crate) fn save_map(
     street_offsets[k] = street_node_flat.len() as u32;
     drop(street_nodes);
 
-    let net = Net { graph: pre.graph, reverse, dist: pre.edge_dist };
     cache_pp::save(
         pp_path.as_path(),
-        &net.graph,
-        &net.reverse,
+        &pre.graph,
+        &reverse,
         &pre.light_count,
         &pre.new_id,
         &coords,
         pre.delta_used,
-        &net.dist,
+        &pre.edge_dist,
         &rev_edge_dist,
     )
     .map_err(|e| format!("pp save: {e}"))?;
-    drop((rev_edge_dist, coords, pre.light_count));
+    drop((rev_edge_dist, coords, pre.light_count, reverse, pre.graph, pre.edge_dist));
+    // From here on it is read from the file, which can leave memory again.
+    let cache_pp::PpFull { graph, reverse, edge_dist, .. } =
+        cache_pp::load_mmap(&pp_path).map_err(|e| format!("{}: {e}", pp_path.display()))?;
+    let net = Net { graph, reverse, dist: edge_dist };
 
     let mut streets = streets.finish(&pre.new_id, &net);
     streets.profile = profile.to_owned();
@@ -604,14 +618,6 @@ pub(crate) fn save_map(
         } else if progress {
             println!("[build] elevation sidecar: {}", elev_path.display());
         }
-    }
-
-    // House-number address sidecar (independent of the routing graph — its own
-    // coords + grid, so no node permutation applies). Deletable like .names.
-    match crate::addresses::save(&addr_path, &addresses) {
-        Ok(n) if progress => println!("[build] address sidecar: {n} points → {}", addr_path.display()),
-        Ok(_) => {}
-        Err(e) => eprintln!("[build] failed to write address sidecar: {e}"),
     }
 
     Ok((net.graph.n, net.graph.m()))

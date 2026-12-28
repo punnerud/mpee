@@ -520,7 +520,8 @@ fn finalize_csr(
         st.way_flags.push(way.flags);
         st.way_class.push(way.class);
         let [reference, dest, exits, pron, fwd, bwd] = way.texts.clone();
-        st.way_text.push([wname.clone(), reference, dest, exits, pron, fwd, bwd]);
+        let text = [&wname, &reference, &dest, &exits, &pron, &fwd, &bwd].map(|t| st.texts.add(t.as_deref().unwrap_or("")));
+        st.way_text.push(text);
         let mut speed_mps = *speed_mps;
         if let Some(secs) = way.duration_s {
             // A timetable beats any assumed speed.

@@ -168,12 +168,18 @@ impl AddressIndex {
         }
     }
 
-    /// Every address, as it was collected.
-    pub fn records(&self) -> impl Iterator<Item = AddrRec> + '_ {
-        (0..self.len()).map(|i| {
-            let AddressHit { lat, lon, street, housenumber, city, postcode, .. } = self.hit(i, false);
-            AddrRec { lat, lon, housenumber, street, city, postcode }
-        })
+    /// Record `i` as it is stored.
+    #[cfg(feature = "native")]
+    pub(crate) fn view(&self, i: usize) -> AddrView<'_> {
+        let (lat, lon) = self.coords.as_slice()[i];
+        AddrView {
+            lat,
+            lon,
+            housenumber: self.housenumber(i).unwrap_or(""),
+            street: self.street_name(self.street_id.as_slice()[i] as usize).unwrap_or(""),
+            city: self.city.as_ref().and_then(|(off, pool)| Self::pool_str(off.as_slice(), pool.as_slice(), i)).unwrap_or(""),
+            postcode: self.pc.as_ref().and_then(|(off, pool)| Self::pool_str(off.as_slice(), pool.as_slice(), i)).unwrap_or(""),
+        }
     }
 
     /// Street id by name (case-insensitive; exact wins, else first substring).
@@ -412,44 +418,73 @@ fn build_pool<'a>(strings: impl Iterator<Item = &'a str>, a: usize) -> (Vec<u32>
     (off, pool)
 }
 
-/// Write the address sidecar from collected records. Deduplicates by
-/// (lowercased street, normalized number), keeping the first occurrence.
+/// An address, wherever it is kept. Empty where a part isn't known.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy)]
+pub(crate) struct AddrView<'a> {
+    pub lat: f32,
+    pub lon: f32,
+    pub housenumber: &'a str,
+    pub street: &'a str,
+    pub city: &'a str,
+    pub postcode: &'a str,
+}
+
+/// Write the address sidecar from collected records.
 #[cfg(feature = "native")]
 pub fn save<P: AsRef<Path>>(path: P, records: &[AddrRec]) -> std::io::Result<usize> {
-    // Dedup by (street, number, city, postcode): collapses the same address
-    // mapped twice (e.g. an addr node AND a building-way centroid) while keeping
-    // genuinely distinct addresses that share a street+number across towns.
-    let mut seen: HashSet<(String, i64, String, String, String)> = HashSet::new();
-    let mut recs: Vec<&AddrRec> = Vec::with_capacity(records.len());
-    for r in records {
+    save_views(path, records.len(), |i| {
+        let r = &records[i];
+        AddrView {
+            lat: r.lat,
+            lon: r.lon,
+            housenumber: &r.housenumber,
+            street: &r.street,
+            city: r.city.as_deref().unwrap_or(""),
+            postcode: r.postcode.as_deref().unwrap_or(""),
+        }
+    })
+}
+
+/// Write the sidecar of the `n` addresses that `get` gives.
+///
+/// The same street, number, city and postcode is one address: it may be mapped
+/// twice (e.g. an addr node AND a building-way centroid), or be in two joined
+/// maps. The first occurrence counts.
+#[cfg(feature = "native")]
+pub(crate) fn save_views<'a, P: AsRef<Path>>(
+    path: P,
+    n: usize,
+    get: impl Fn(usize) -> AddrView<'a>,
+) -> std::io::Result<usize> {
+    use std::hash::{Hash, Hasher};
+    // There are millions of them: remember a number for each, not the text.
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut kept: Vec<u32> = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = get(i);
         if r.housenumber.trim().is_empty() || r.street.trim().is_empty() {
             continue;
         }
-        let (n, s) = norm_num(&r.housenumber);
-        let key = (
-            r.street.to_lowercase(),
-            n,
-            s,
-            r.city.as_deref().unwrap_or("").to_lowercase(),
-            r.postcode.as_deref().unwrap_or("").to_lowercase(),
-        );
-        if seen.insert(key) {
-            recs.push(r);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (r.street.to_lowercase(), norm_num(r.housenumber), r.city.to_lowercase(), r.postcode.to_lowercase()).hash(&mut h);
+        if seen.insert(h.finish()) {
+            kept.push(i as u32);
         }
     }
-    let a = recs.len();
+    drop(seen);
+    let recs = || kept.iter().map(|&i| get(i as usize));
+    let a = kept.len();
 
     // Distinct street pool + per-address street id.
-    let mut street_map: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    let mut street_pool: Vec<String> = Vec::new();
+    let mut street_map: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let mut street_pool: Vec<&str> = Vec::new();
     let mut street_id = vec![0u32; a];
-    for (i, r) in recs.iter().enumerate() {
-        let id = *street_map.entry(r.street.clone()).or_insert_with(|| {
-            let id = street_pool.len() as u32;
-            street_pool.push(r.street.clone());
-            id
+    for (i, r) in recs().enumerate() {
+        street_id[i] = *street_map.entry(r.street).or_insert_with(|| {
+            street_pool.push(r.street);
+            street_pool.len() as u32 - 1
         });
-        street_id[i] = id;
     }
     let s = street_pool.len();
 
@@ -459,7 +494,7 @@ pub fn save<P: AsRef<Path>>(path: P, records: &[AddrRec]) -> std::io::Result<usi
         by_street[sid as usize].push(i as u32);
     }
     for g in by_street.iter_mut() {
-        g.sort_by_key(|&ai| norm_num(&recs[ai as usize].housenumber));
+        g.sort_by_key(|&ai| norm_num(get(kept[ai as usize] as usize).housenumber));
     }
     let mut fwd_off = vec![0u32; s + 1];
     let mut fwd_idx = vec![0u32; a];
@@ -474,8 +509,8 @@ pub fn save<P: AsRef<Path>>(path: P, records: &[AddrRec]) -> std::io::Result<usi
     fwd_off[s] = acc;
 
     // Pools.
-    let coords: Vec<(f32, f32)> = recs.iter().map(|r| (r.lat, r.lon)).collect();
-    let (hn_off, hn_pool) = build_pool(recs.iter().map(|r| r.housenumber.as_str()), a);
+    let coords: Vec<(f32, f32)> = recs().map(|r| (r.lat, r.lon)).collect();
+    let (hn_off, hn_pool) = build_pool(recs().map(|r| r.housenumber), a);
     let mut st_off = vec![0u32; s + 1];
     let mut st_pool = Vec::new();
     let mut sacc = 0u32;
@@ -486,15 +521,15 @@ pub fn save<P: AsRef<Path>>(path: P, records: &[AddrRec]) -> std::io::Result<usi
     }
     st_off[s] = sacc;
 
-    let has_city = recs.iter().any(|r| r.city.is_some());
-    let has_pc = recs.iter().any(|r| r.postcode.is_some());
+    let has_city = recs().any(|r| !r.city.is_empty());
+    let has_pc = recs().any(|r| !r.postcode.is_empty());
     let (city_off, city_pool) = if has_city {
-        build_pool(recs.iter().map(|r| r.city.as_deref().unwrap_or("")), a)
+        build_pool(recs().map(|r| r.city), a)
     } else {
         (Vec::new(), Vec::new())
     };
     let (pc_off, pc_pool) = if has_pc {
-        build_pool(recs.iter().map(|r| r.postcode.as_deref().unwrap_or("")), a)
+        build_pool(recs().map(|r| r.postcode), a)
     } else {
         (Vec::new(), Vec::new())
     };

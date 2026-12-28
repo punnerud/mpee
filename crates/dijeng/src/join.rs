@@ -8,7 +8,7 @@
 //! the files (`<map>.regions`), so that work in one part leaves the others'
 //! on disk.
 
-use crate::addresses::{AddrRec, AddressIndex};
+use crate::addresses::{self, AddressIndex};
 use crate::build::Names;
 use crate::cache_pp::{self, PpFull};
 use crate::graph::CsrGraph;
@@ -16,7 +16,7 @@ use crate::names::{NameTable, NO_NAME};
 use crate::preprocess::Preprocessed;
 use crate::search::{IdMap, NONE};
 use crate::streets::{flag, Net, Parsed, Streets, Text};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 struct Part {
     net: Net,
@@ -42,7 +42,6 @@ pub(crate) struct Joined {
     pub graph: Preprocessed,
     pub coords: Vec<(f32, f32)>,
     pub names: Names,
-    pub addresses: Vec<AddrRec>,
     pub streets: Parsed,
     /// The first node of every map.
     pub first: Vec<u32>,
@@ -198,11 +197,11 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
         }
         let first_way = st.way_id.len() as u32;
         for w in 0..s.way_id.len() as u32 {
-            let text = |t| Some(s.text(w, t)).filter(|t| !t.is_empty()).map(Box::from);
+            let mut text = |t| st.texts.add(s.text(w, t));
             st.way_id.push(s.way_id[w as usize]);
             st.way_flags.push(s.way_flags[w as usize] | if s.left_hand { flag::LEFT_HAND } else { 0 });
             st.way_class.push(s.way_class[w as usize]);
-            st.way_text.push([
+            let text = [
                 text(Text::Name),
                 text(Text::Ref),
                 text(Text::Destinations),
@@ -210,7 +209,8 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
                 text(Text::Pronunciation),
                 text(Text::LanesForward),
                 text(Text::LanesBackward),
-            ]);
+            ];
+            st.way_text.push(text);
         }
         for (i, &(a, b)) in s.ends.iter().enumerate() {
             if owner(m, a).0 != m as u32 && !missing(m, a, b) {
@@ -241,19 +241,6 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
         }
     }
 
-    // House numbers near a border are in both maps, too.
-    let mut addresses: Vec<AddrRec> = Vec::new();
-    let mut seen: HashSet<(u32, u32, String)> = HashSet::new();
-    for m in maps {
-        if let Ok(index) = AddressIndex::load_mmap(format!("{m}.addr")) {
-            for a in index.records() {
-                if seen.insert((a.lat.to_bits(), a.lon.to_bits(), a.housenumber.clone())) {
-                    addresses.push(a);
-                }
-            }
-        }
-    }
-    drop(seen);
     let shared = shared.len();
     let graph = CsrGraph { n, head: head.into(), edge_to: to.into(), edge_w: secs.into() };
     let graph = Preprocessed {
@@ -264,5 +251,19 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
         delta_used: delta,
     };
     let names = Names { of_node: node_name, pool: name_pool, nodes: street_nodes };
-    Ok(Joined { graph, coords, names, addresses, streets: st, first, shared, extra: extra_roads })
+    Ok(Joined { graph, coords, names, streets: st, first, shared, extra: extra_roads })
+}
+
+/// Put the house numbers of `maps` together. Those near a border are in several.
+pub(crate) fn addresses(maps: &[String], to: &std::path::Path) -> std::io::Result<usize> {
+    let parts: Vec<AddressIndex> = maps.iter().filter_map(|m| AddressIndex::load_mmap(format!("{m}.addr")).ok()).collect();
+    let mut first = vec![0];
+    first.extend(parts.iter().scan(0, |n, p| {
+        *n += p.len();
+        Some(*n)
+    }));
+    addresses::save_views(to, first[parts.len()], |i| {
+        let p = first.partition_point(|&f| f <= i) - 1;
+        parts[p].view(i - first[p])
+    })
 }

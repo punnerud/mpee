@@ -446,11 +446,39 @@ pub struct Parsed {
     pub metres: Vec<f32>,
     pub way: Vec<u32>,
     pub way_id: Vec<i64>,
-    pub way_text: Vec<[Option<Box<str>>; TEXTS]>,
+    /// Numbers of texts in `texts`.
+    pub way_text: Vec<[u32; TEXTS]>,
+    pub texts: Texts,
     pub way_flags: Vec<u16>,
     pub way_class: Vec<u8>,
     pub left_hand: bool,
     pub data_version: String,
+}
+
+/// Texts, every one stored once. Number 0 is none.
+pub struct Texts {
+    ids: HashMap<Box<str>, u32>,
+    off: Vec<u32>,
+    text: Vec<u8>,
+}
+
+impl Default for Texts {
+    fn default() -> Texts {
+        Texts { ids: HashMap::from([("".into(), 0)]), off: vec![0, 0], text: Vec::new() }
+    }
+}
+
+impl Texts {
+    pub fn add(&mut self, text: &str) -> u32 {
+        if let Some(&id) = self.ids.get(text) {
+            return id;
+        }
+        let id = self.ids.len() as u32;
+        self.ids.insert(text.into(), id);
+        self.text.extend_from_slice(text.as_bytes());
+        self.off.push(self.text.len() as u32);
+        id
+    }
 }
 
 /// Where in a file the travel times are.
@@ -569,23 +597,6 @@ impl Parsed {
         }
         let (grid, cell_head, cell_segs) = index(&self.ends, &pos, |s| self.secs[s].0.is_finite() || self.secs[s].1.is_finite());
 
-        let mut ids: HashMap<Box<str>, u32> = HashMap::from([("".into(), 0)]);
-        let (mut text_off, mut text) = (vec![0u32, 0], Vec::new());
-        let way_text: Vec<[u32; TEXTS]> = self
-            .way_text
-            .into_iter()
-            .map(|t| {
-                t.map(|t| {
-                    t.map_or(0, |t| {
-                        *ids.entry(t).or_insert_with_key(|t| {
-                            text.extend_from_slice(t.as_bytes());
-                            text_off.push(text.len() as u32);
-                            text_off.len() as u32 - 2
-                        })
-                    })
-                })
-            })
-            .collect();
         Streets {
             base: base.into(),
             sink: sink.into(),
@@ -602,11 +613,11 @@ impl Parsed {
             cell_segs: cell_segs.into(),
             grid,
             way_id: self.way_id.into(),
-            way_text: way_text.into(),
+            way_text: self.way_text.into(),
             way_flags: self.way_flags.into(),
             way_class: self.way_class.into(),
-            text_off: text_off.into(),
-            text: text.into(),
+            text_off: self.texts.off.into(),
+            text: self.texts.text.into(),
             left_hand: self.left_hand,
             data_version: self.data_version,
             profile: String::new(),
