@@ -102,12 +102,12 @@ is a large fraction of their mean) so you can see the congestion zones it found.
 brooom -i fleet.json --routing google --google-key "$KEY" --broker
 
 # Reuse across runs with a local DB; cap the spend; price it with a spell.
-brooom -i fleet.json --routing google --google-key "$KEY" --broker \
+brooom -i fleet.json --routing osrm --osrm-host "$URL" --broker \
        --matrix-db ./fleet.cells --buy-budget 5000 \
        --cost-policy 'if broker.tier == 0 { broker.batch_size * 5 } else { broker.batch_size * 4 }'
 
 # Temporal: build a workday-08:00 profile, penalise uncertain arcs, reuse offline.
-brooom -i fleet.json --routing google --google-key "$KEY" --broker \
+brooom -i fleet.json --routing osrm --osrm-host "$URL" --broker \
        --matrix-db ./fleet.cells --departure workday:08 \
        --uncertainty-weight 1.0 --offline-reuse
 ```
@@ -122,6 +122,16 @@ if broker.weekday_class == 0 && broker.departure_hour >= 7 && broker.departure_h
     broker.batch_size       // off-peak / weekend: cheap, reuse the profile
 }
 ```
+
+### Google: traffic yes, keeping it no
+
+`--routing google` asks the Routes API for driving times with traffic: as it is now, or
+as expected the next time `--departure` comes around. That is billed at a higher rate
+than times without. Google's terms ([also in the EEA](https://cloud.google.com/terms/maps-platform/eea))
+allow keeping coordinates for 30 days but **not travel times**, so `--matrix-db` and
+`--offline-reuse` are for providers that allow it, such as your own OSRM; with Google
+the program says so and leaves the choice to you. Outside the EEA the terms also forbid
+use together with a map that isn't Google's.
 
 ### Flags
 

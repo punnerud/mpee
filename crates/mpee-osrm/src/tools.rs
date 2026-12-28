@@ -365,7 +365,7 @@ fn datastore(args: Vec<String>) -> Outcome {
 }
 
 fn routed(args: Vec<String>) -> Outcome {
-    let opts: [Opt; 22] = [
+    let opts: [Opt; 24] = [
         ("trial", ' ', false, "Quit after initialization"),
         ("ip", 'i', true, "IP address [0.0.0.0]"),
         ("port", 'p', true, "TCP/IP port [5000]"),
@@ -388,6 +388,8 @@ fn routed(args: Vec<String>) -> Outcome {
         ("base", 'b', true, "Base path to .osrm file"),
         ("live", ' ', true, "Learn travel times from /live/v1/report, and use them after this many seconds"),
         ("live-speeds", ' ', true, "With --live: a CSV file from,to,speed (OSM node ids, km/h) of speeds now, read again when it changes"),
+        ("live-from", ' ', true, "With --live: address or file of a road authority's DATEX II feed, with travel times or closed roads; may be repeated"),
+        ("live-login", ' ', true, "File with 'host user password' on every line, for feeds that need it"),
     ];
     let Some(mut a) = Args::parse("osrm-routed", "<base.osrm> [options]", &opts, args)? else { return Ok(()) };
     if let Some(b) = a.last("base").map(str::to_owned) {
@@ -428,11 +430,14 @@ fn routed(args: Vec<String>) -> Outcome {
     if live == 0 && a.last("live-speeds").is_some() {
         return Err("--live-speeds needs --live, how often to look for news".into());
     }
+    if live == 0 && a.last("live-from").is_some() {
+        return Err("--live-from needs --live, how often to ask".into());
+    }
     if live > 0 && note.is_some() {
         return Err("--live and --shared-memory don't go together".into());
     }
     if live > 0 {
-        engine.live = Some(Arc::new(Live::new(&map, a.last("live-speeds"))));
+        engine.live = Some(Arc::new(Live::with_feeds(&map, a.last("live-speeds"), a.all("live-from").to_vec(), a.last("live-login"))?));
     }
     let address = (a.last("ip").unwrap_or("0.0.0.0"), a.number("port", 5000u16)?);
     let listener = std::net::TcpListener::bind(address).map_err(|e| format!("{}:{}: {e}", address.0, address.1))?;

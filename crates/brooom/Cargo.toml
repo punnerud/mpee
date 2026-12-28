@@ -35,9 +35,9 @@ required-features = ["cli", "osrm", "google"]
 [features]
 default  = ["cli", "osrm", "google", "parallel", "gpu"]
 full     = ["cli", "osrm", "google", "neural", "parallel", "gpu"]
-cli      = ["clap", "tracing-subscriber/env-filter", "gpu", "pyspell"]
+cli      = ["clap", "dep:chrono", "tracing-subscriber/env-filter", "gpu", "pyspell"]
 osrm     = ["ureq"]
-# Google Distance Matrix provider for the cost-aware broker (per-element pricing).
+# Google's travel times with traffic for the cost-aware broker (per-element pricing).
 google   = ["ureq"]
 neural   = ["ort", "ndarray"]
 parallel = ["dep:rayon"]
@@ -56,6 +56,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 matcodec = { path = "../matcodec" }
 clap = { version = "4", features = ["derive"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 thiserror = "1"
 rayon = { version = "1.10", optional = true }
 rand = "0.8"

@@ -6,6 +6,7 @@
 //! one engine in `dijeng` — routes, tables, trips and matching share its
 //! search and its N×N code — so every interface gives the same answer.
 
+mod datex;
 mod extras;
 mod flat;
 pub mod hint;
