@@ -20,6 +20,7 @@ import os
 import platform
 import random
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -73,6 +74,11 @@ class Server:
             start = time.perf_counter()
             try:
                 self.http.request("GET", path)
+                # Linux puts off acknowledging the head of an answer for 40 ms,
+                # and OSRM waits for that before it sends the rest. That says
+                # nothing about either program, so acknowledge at once.
+                if hasattr(socket, "TCP_QUICKACK"):
+                    self.http.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
                 body = self.http.getresponse().read()
                 return json.loads(body), time.perf_counter() - start
             except (http.client.HTTPException, ConnectionError):
