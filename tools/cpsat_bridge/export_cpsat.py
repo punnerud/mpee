@@ -244,6 +244,10 @@ def build_model_source(problem: dict) -> str:
         if sh.get("priority"):
             p.setdefault("priority", sh["priority"])
             d.setdefault("priority", sh["priority"])
+        # The amount is the shipment's; what the ends say of their own is not used.
+        p["pickup"] = p["delivery"] = d["pickup"] = d["delivery"] = None
+        p["_load"] = _cap_vec(sh.get("amount"))
+        d["_load"] = [-a for a in p["_load"]]
         pi = len(expanded)
         expanded.append(p)
         di = len(expanded)
@@ -267,19 +271,19 @@ def build_model_source(problem: dict) -> str:
     # ---- Capacity (multi-dimensional) ------------------------------------
     dims = 0
     for j in expanded:
-        dims = max(dims, len(j.get("delivery") or []), len(j.get("pickup") or []))
+        dims = max(dims, len(j.get("delivery") or []), len(j.get("pickup") or []), len(j.get("_load") or []))
     for v in vehicles:
         dims = max(dims, len(v.get("capacity") or []))
-    # net per-node load delta per dim: delivery adds to required load picked up at
-    # depot; for capacity feasibility we use the classic "sum of demands ≤ cap"
-    # form per dim (delivery treated as load carried; pickup as load gained).
-    demand = []  # demand[node][dim] — capacity consumed by serving this node
+    # What a job's delivery takes is on board from the depot; what is picked up
+    # is on board from there on. The load is followed from stop to stop.
+    demand = []  # demand[node][dim]: on board from the depot
+    change = []  # change[node][dim]: what serving the node does to the load
     for j in expanded:
         deliv = _pad(_cap_vec(j.get("delivery")), dims)
         pick = _pad(_cap_vec(j.get("pickup")), dims)
-        # A node consumes max(delivery, pickup) on its dimension for the simple
-        # "total assigned load ≤ vehicle capacity" envelope this POC checks.
-        demand.append([max(d, p) for d, p in zip(deliv, pick)])
+        moved = _pad(j.get("_load") or [], dims)
+        demand.append(deliv)
+        change.append([p - d + s for d, p, s in zip(deliv, pick, moved)])
     caps = [_pad(_cap_vec(v.get("capacity")), dims) for v in vehicles]
 
     # ---- Skills ----------------------------------------------------------
@@ -352,6 +356,7 @@ def build_model_source(problem: dict) -> str:
         "veh_end_node": veh_end_node,
         "dims": dims,
         "demand": demand,
+        "change": change,
         "caps": caps,
         "job_skills": job_skills,
         "veh_skills": veh_skills,
@@ -414,6 +419,7 @@ JOB_LOC = CTX["job_loc_index"]   # location index per job-node
 VSTART = CTX["veh_start_node"]   # start location index per vehicle
 VEND = CTX["veh_end_node"]       # end location index per vehicle
 DIMS = CTX["dims"]
+CHANGE = CTX["change"]
 DEMAND = CTX["demand"]           # K x DIMS
 CAP = CTX["caps"]                # V x DIMS
 JOB_SKILLS = CTX["job_skills"]
@@ -493,25 +499,42 @@ def main():
         m.Add(sum(din[v, k] for k in jobs) <= 1)
         m.Add(sum(din[v, k] for k in jobs) == sum(dout[v, k] for k in jobs))
 
-    # Capacity per vehicle, per dimension.
+    # The same said once more in the form CP-SAT reasons best about.
     for v in vehicles:
-        for d in range(DIMS):
-            m.Add(sum(DEMAND[k][d] * serve[v, k] for k in jobs) <= CAP[v][d])
+        used = m.NewBoolVar(f"used_{{v}}")
+        arcs = [(0, 0, used.Not())]
+        for k in jobs:
+            arcs += [(0, k + 1, din[v, k]), (k + 1, 0, dout[v, k]), (k + 1, k + 1, serve[v, k].Not())]
+        arcs += [(i + 1, j + 1, x[v, i, j]) for i in jobs for j in jobs if i != j]
+        m.AddCircuit(arcs)
 
-    # Time propagation + subtour elimination (MTZ on time) over job-node arcs.
-    BIG = HORIZON + max((max(r) for r in DUR), default=0) + max(SERVICE, default=0) + 1
+    # Capacity per vehicle and dimension: at the depot and after every stop.
+    for d in range(DIMS):
+        most = max(CAP[v][d] for v in vehicles)
+        load = [m.NewIntVar(0, most, f"load_{{d}}_{{k}}") for k in jobs]
+        for v in vehicles:
+            first = sum(DEMAND[k][d] * serve[v, k] for k in jobs)
+            m.Add(first <= CAP[v][d])
+            for k in jobs:
+                m.Add(load[k] <= CAP[v][d]).OnlyEnforceIf(serve[v, k])
+                m.Add(load[k] == first + CHANGE[k][d]).OnlyEnforceIf(din[v, k])
+                for i in jobs:
+                    if i != k:
+                        m.Add(load[k] == load[i] + CHANGE[k][d]).OnlyEnforceIf(x[v, i, k])
+
+    # Time from stop to stop.
     for i in jobs:
         for j in jobs:
             if i == j:
                 continue
-            arc = sum(x[v, i, j] for v in vehicles)
             li, lj = JOB_LOC[i], JOB_LOC[j]
-            m.Add(t[j] >= t[i] + SERVICE[i] + DUR[li][lj] - BIG * (1 - arc))
+            for v in vehicles:
+                m.Add(t[j] >= t[i] + SERVICE[i] + DUR[li][lj]).OnlyEnforceIf(x[v, i, j])
     # Depot departure seeds the first node's arrival (per vehicle start node).
     for v in vehicles:
         for k in jobs:
             travel = DUR[VSTART[v]][JOB_LOC[k]]
-            m.Add(t[k] >= travel - BIG * (1 - din[v, k]))
+            m.Add(t[k] >= travel).OnlyEnforceIf(din[v, k])
 
     # Multiple time windows: exactly one window literal active per served node.
     for k in jobs:
