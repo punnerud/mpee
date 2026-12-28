@@ -1026,7 +1026,7 @@ impl Router {
                     &coords,
                     budget,
                     SENTINEL_I32,
-                    |v| narrow_pos_i32(&v),
+                    brooom::matrix::whole,
                 );
                 let matrix = brooom::Matrix {
                     n,
@@ -1364,7 +1364,7 @@ fn solve_in_process(args: &SolverArgs, state: &Arc<RwLock<AppState>>) -> anyhow:
         &coords,
         matrix_budget_mb,
         SENTINEL_I32,
-        |v| narrow_pos_i32(&v),
+        brooom::matrix::whole,
     );
     let mmm_secs = t.elapsed().as_secs_f64();
     set_phase(
@@ -1993,11 +1993,6 @@ fn rebind_to_indices(
         job.location.coord = None;
         job.location.index = Some(idx);
     }
-}
-
-fn narrow_pos_i32(v: &f32) -> i32 {
-    let v = *v;
-    if !v.is_finite() || v < 0.0 || v > SENTINEL_I32 as f32 { SENTINEL_I32 } else { v.round() as i32 }
 }
 
 // -------------------------------------------------------------------------

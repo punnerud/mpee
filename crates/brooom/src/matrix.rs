@@ -75,6 +75,13 @@ impl Matrix {
 /// Seconds and metres where there is no road: what `evaluate_route` turns down.
 pub const NO_ROUTE: (i32, i32) = (100_000_000, 100_000_000);
 
+/// A router's seconds or metres as the solver wants them. The only place that
+/// decides what "no road" becomes; metres go far beyond any number of seconds.
+#[inline]
+pub fn whole(v: f32) -> i32 {
+    if v.is_finite() && v >= 0.0 { v.round().min(NO_ROUTE.0 as f32) as i32 } else { NO_ROUTE.0 }
+}
+
 #[inline]
 fn narrow_i32(v: i64) -> i32 {
     v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
@@ -484,5 +491,17 @@ mod tests {
         for i in 0..3 {
             assert_eq!(m.duration(i, i), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod whole_tests {
+    use super::{whole, NO_ROUTE};
+
+    #[test]
+    fn long_ways_are_kept_and_no_way_is_none() {
+        assert_eq!(whole(1_603_175.0), 1_603_175); // Oslo to Tromsø, metres
+        assert_eq!(whole(0.4), 0);
+        assert_eq!([whole(f32::INFINITY), whole(f32::NAN), whole(-1.0)], [NO_ROUTE.0; 3]);
     }
 }

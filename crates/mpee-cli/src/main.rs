@@ -792,7 +792,7 @@ fn cmd_solve(
         &coords_latlon,
         matrix_budget_mb,
         SENTINEL_I32,
-        |v| narrow_pos_i32(&v),
+        brooom::matrix::whole,
     );
     let mmm_secs = t.elapsed().as_secs_f64();
 
@@ -935,17 +935,6 @@ fn cmd_solve(
 /// not to dominate aggregate cost when one accidentally lands in a route.
 /// Seconds or metres where there is no road: the solver turns such a leg down.
 const SENTINEL_I32: i32 = brooom::matrix::NO_ROUTE.0;
-
-fn narrow_pos_i32(v: &f32) -> i32 {
-    let v = *v;
-    if !v.is_finite() || v < 0.0 {
-        SENTINEL_I32
-    } else if v > SENTINEL_I32 as f32 {
-        SENTINEL_I32
-    } else {
-        v.round() as i32
-    }
-}
 
 /// Returns:
 ///   - coords_latlon: every distinct (lat, lon) referenced, in the order
@@ -1092,16 +1081,4 @@ fn print_summary(
         }
     }
     eprintln!("───────────────────────────────────────────────────────────");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Metres go through here too: Oslo to Tromsø is 1,600 km.
-    #[test]
-    fn long_ways_are_kept_and_no_way_is_none() {
-        assert_eq!(narrow_pos_i32(&1_603_175.3), 1_603_175);
-        assert_eq!(narrow_pos_i32(&f32::INFINITY), brooom::matrix::NO_ROUTE.0);
-    }
 }

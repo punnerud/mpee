@@ -6,7 +6,8 @@
 > internal endpoint): it buys **only the handful of cells the solver actually
 > reads**, derives the rest, remembers everything in a local DB, and — with
 > temporal profiles — learns one representative day of live traffic and **replays
-> it offline for every similar day**. Offline by default; a few paid cells only
+> it offline for every similar day** (where the provider's terms allow keeping
+> travel times; [Google's don't](#google-traffic-yes-keeping-it-no)). Offline by default; a few paid cells only
 > when reality demands it; never the same cell twice.
 
 A vehicle-routing problem over *N* stops implies an *N × N* travel-time matrix.
