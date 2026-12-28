@@ -31,10 +31,20 @@ jobs:
         run: |
           sudo apt-get update -q && sudo apt-get install -yq libtbb12 libtbbmalloc2
           npm install --prefix osrm @project-osrm/osrm@6.0.0
+      - uses: actions/cache@v4
+        with:
+          path: maps
+          key: map-${{ env.REGION }}
       - name: Map
         run: |
-          mkdir work
-          curl -fsSL --retry 3 --retry-all-errors -o "work/$(basename "$REGION").osm.pbf" "https://download.geofabrik.de/$REGION-latest.osm.pbf"
+          mkdir -p work maps
+          file=maps/$(basename "$REGION").osm.pbf
+          mirror=https://download.openstreetmap.fr/extracts/europe/united_kingdom/england/greater_london.osm.pbf
+          get() { curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 -o "$file.part" "$1" && mv "$file.part" "$file"; }
+          # London is also elsewhere, for when the map server can't be reached.
+          [ -s "$file" ] || get "https://download.geofabrik.de/$REGION-latest.osm.pbf" ||
+            { [ "$(basename "$REGION")" = greater-london ] && get "$mirror"; }
+          cp "$file" work/
       - name: Compare
         shell: bash # so that failing isn't lost in the pipe
         run: |
