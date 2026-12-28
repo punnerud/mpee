@@ -212,26 +212,33 @@ pub fn solve_decomposed(
     // so clusters use the greedy path exactly as before.
     let mut sub_cfg = config.clone();
     sub_cfg.allow_lahc = false;
-    // Budget split: the sub-solves and the merged cross-cluster polish share
-    // ONE wall clock anchored at entry. Each sub-solve measures its own
-    // deadline from its own start, so handing them the full budget makes the
-    // cluster phase alone consume ~time_limit; the merged polish (which
-    // recovers 1-20% on assembled large-N solutions) then runs PAST the
-    // user's limit. Reserve a polish slice up front and shrink the sub-solve
-    // budget by it (plus the k-medoids time already spent).
-    let polish_deadline = config.time_limit_ms.map(|ms| {
-        let reserve = (ms / 8).clamp(500, 3000);
-        let elapsed = t0.elapsed().as_millis() as u64;
-        sub_cfg.time_limit_ms = Some(ms.saturating_sub(reserve + elapsed).max(500));
-        t0 + std::time::Duration::from_millis(ms)
-    });
+    // Budget split: the sub-solves and the merged cross-cluster polish (which
+    // recovers 1-20% on assembled large-N solutions) share ONE wall clock
+    // anchored at entry. Reserve a polish slice up front. A sub-solve measures
+    // its limit from its own start, and with fewer threads than clusters they
+    // start in waves: each gets what is left, divided by the waves left.
+    let polish_deadline = config.time_limit_ms.map(|ms| t0 + std::time::Duration::from_millis(ms));
+    let clusters_ms = config.time_limit_ms.map(|ms| ms.saturating_sub((ms / 8).clamp(500, 3000)));
+    #[cfg(feature = "parallel")]
+    let threads = rayon::current_num_threads();
+    #[cfg(not(feature = "parallel"))]
+    let threads = 1;
+    let waiting = std::sync::atomic::AtomicUsize::new(assn.k);
     // Keep the decomposed large-N path byte-identical to the pre-fast-LS engine:
     // turn the fast O(1) LS off for the duration of the cluster sub-solves (it
     // gives no benefit here and would only perturb tie-breaks). Restored after.
     let prev_fast_ls = crate::local_search::set_fast_ls_global(false);
     let solve_cluster = |c: usize| -> Solution {
         let sub = subproblem(problem, &jobs_by_cluster[c], &veh_by_cluster[c]);
-        solve_with_matrix(&sub, matrix, &sub_cfg)
+        let left = waiting.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let mut cfg = sub_cfg.clone();
+        cfg.time_limit_ms = clusters_ms.map(|ms| {
+            let left_ms = ms.saturating_sub(t0.elapsed().as_millis() as u64);
+            // All at once: at least half a second, as there is only one wave.
+            let least = if assn.k <= threads { 500 } else { 20 };
+            (left_ms / left.div_ceil(threads) as u64).max(least)
+        });
+        solve_with_matrix(&sub, matrix, &cfg)
     };
     #[cfg(feature = "parallel")]
     let sub_solutions: Vec<Solution> = (0..assn.k).into_par_iter().map(solve_cluster).collect();

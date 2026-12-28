@@ -19,6 +19,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -59,11 +60,12 @@ def cost(problem, routes):
 
 def brooom(program, file, seconds, threads):
     env = dict(os.environ, **({"RAYON_NUM_THREADS": str(threads)} if threads else {}))
+    start = time.monotonic()
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "out.json"
         subprocess.run([program, "-i", file, "-o", out, "-l", str(seconds), "-m", "16"], env=env, check=True, capture_output=True)
         plan = json.loads(out.read_text())
-    return [[s["job_id"] for s in r["steps"] if s["type"] == "job"] for r in plan["routes"]]
+    return [[s["job_id"] for s in r["steps"] if s["type"] == "job"] for r in plan["routes"]], time.monotonic() - start
 
 
 def pyvrp(problem, seconds):
@@ -87,9 +89,10 @@ def pyvrp(problem, seconds):
         for k, b in places:
             if a is not b:
                 m.add_edge(a, b, distance=travel[i][k], duration=travel[i][k])
+    start = time.monotonic()
     best = m.solve(stop=MaxRuntime(seconds), display=False).best
     # Clients are numbered in the order they were added.
-    return [[jobs[v.idx]["id"] for v in r.schedule() if v.is_client()] for r in best.routes()]
+    return [[jobs[v.idx]["id"] for v in r.schedule() if v.is_client()] for r in best.routes()], time.monotonic() - start
 
 
 def main():
@@ -113,13 +116,15 @@ def main():
     print(f"PyVRP {importlib.metadata.version('pyvrp')}, {platform.system()} {platform.machine()}, {os.cpu_count()} processors. "
           "Travel time of the plan; per cent is against PyVRP's, below 0 is better.\n")
     print("| Problem | PyVRP | MPEE, one thread | MPEE, all threads |\n|---|--:|--:|--:|", flush=True)
-    gaps = [[], []]
+    gaps, times = [[], []], [[], [], []]
     for name, problem in problems:
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
             json.dump(problem, f)
             f.flush()
-            plans = [pyvrp(problem, a.seconds), *(brooom(a.brooom, f.name, a.seconds, t) for t in (1, 0))]
-        base, *ours = [cost(problem, x) for x in plans]
+            runs = [pyvrp(problem, a.seconds), *(brooom(a.brooom, f.name, a.seconds, t) for t in (1, 0))]
+        base, *ours = [cost(problem, routes) for routes, _ in runs]
+        for t, (_, secs) in zip(times, runs):
+            t.append(secs)
         cells = []
         for g, c in zip(gaps, ours):
             if isinstance(c, str) or isinstance(base, str):
@@ -135,6 +140,8 @@ def main():
             print(f"- MPEE, {who}: {statistics.mean(g):+.2f} % on average, from {min(g):+.2f} to {max(g):+.2f}; "
                   f"better in {better}, equal in {len(g) - better - worse}, worse in {worse} of {len(g)}"
                   + (f"; {len(problems) - len(g)} without a valid plan from both" if len(g) < len(problems) else ""))
+    longest = [f"{max(t):.1f}" for t in times]
+    print(f"- The longest run took {longest[0]} s with PyVRP, {longest[1]} s and {longest[2]} s with MPEE")
     print()
 
 
