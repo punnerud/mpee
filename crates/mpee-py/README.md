@@ -58,7 +58,7 @@ address on them, never to cut through), and barriers such as bollards. It turns
 round only at dead ends and closed barriers, not in the middle of a road or at a
 stop, unless there is no other way on. Travel times assume 80 % of the
 speed limit plus a short wait at signals, like OSRM's car profile. **Not
-modelled:** time-dependent (`:conditional`) rules, delay per turn, ferries, and vehicle height/weight limits. **Traffic** has to come from
+modelled:** time-dependent (`:conditional`) rules, delay per turn, ferry timetables (a crossing takes the `duration` in OSM), and vehicle height/weight limits. **Traffic** has to come from
 you: MPEE has no source of its own, but takes measured speeds
 (`mpee osrm-contract --segment-speed-file`) and learns from your vehicles'
 positions while running (`mpee osrm-routed --live 60`).
@@ -81,7 +81,12 @@ or `mpee.Router.join([...], "nordic")`. The joined map is used like any other.
 Routes cross the border wherever that is faster, while work within one country
 leaves the other's part on disk: a 1000 × 1000 table of Norwegian stops takes
 about 455 MB of memory with or without Sweden. Building a country needs far more
-(about 7.5 GB for Norway).
+(about 5.5 GB for Norway).
+
+The larger roads of the whole world also fit in one map (30 GB, made on a laptop
+with 36 GB of memory), and joined with a full map of your own country it takes
+you anywhere there is a road or a car ferry:
+[how](https://github.com/punnerud/mpee#the-whole-world).
 
 ## 2. Route from A to B
 

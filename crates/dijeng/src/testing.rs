@@ -40,7 +40,7 @@ pub fn write_map(map: &str, roads: &[(i64, i64)], at: impl Fn(i64) -> (f64, f64)
     }
     let banned: Vec<Vec<u32>> =
         banned.iter().filter_map(|t| t.iter().map(|id| ids.get(id).copied()).collect()).collect();
-    let expanded = crate::turns::expand(coords.len(), &edges, &vec![false; edges.len()], &Default::default(), &banned);
+    let expanded = crate::turns::expand(coords.len(), &edges, &vec![false; edges.len()], &Default::default(), &banned, crate::turns::MAX_DETOUR_S);
     for &b in &expanded.base[coords.len()..] {
         coords.push(coords[b as usize]);
     }

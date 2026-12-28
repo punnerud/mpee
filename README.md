@@ -97,8 +97,9 @@ OSRM's ~37 s. ([full table](crates/dijeng/README.md#comparison-with-osrm))</sub>
 > **Scope:** pick the OSM extracts that match where you operate; the cache
 > scales with them (a city ≈ tens of MB, a whole country ≈ GBs). Countries are
 > built one by one and joined with `mpee join`, see
-> [Several countries](#several-countries). The largest map measured so far is
-> five countries, 118 million nodes; the whole planet has not been built this way.
+> [Several countries](#several-countries). The larger roads of the
+> [whole world](#the-whole-world) fit in one map of 30 GB, made on a laptop;
+> every street of the whole world has not been built this way.
 
 ## Where MPEE fits
 
@@ -531,7 +532,7 @@ Greater London, one request at a time, 4 processors:
 all follow what you give it: measured speeds per road (`--segment-speed-file`),
 or your own vehicles' positions, sent to a running `osrm-routed --live 60`. Only
 the regions where something changed are worked out again: new speeds in Oslo cost
-5 seconds of processor time on the map of Norway. [How →](docs/osrm.md)
+2–3 seconds of processor time on the map of Norway. [How →](docs/osrm.md)
 
 ## Several countries
 
@@ -569,8 +570,58 @@ end in both maps, none got slower and none was lost; 59,000 Norwegian ones got
 more than a minute faster, through Sweden or Finland.
 <sub>Self-reported, one machine (Apple M3 Pro) under other load. Building takes
 the memory: 5.5 GB for Norway, and joining these five peaked at 19 GB, of
-which 18 GB in memory at once, and took 19 minutes. A continent
-needs a bigger machine than that; the planet has not been tried.</sub>
+which 18 GB in memory at once, and took 19 minutes. A continent with every
+street needs a bigger machine than that.</sub>
+
+## The whole world
+
+[`main_roads.profile`](docs/profiles/main_roads.profile) keeps motorways to
+secondary roads, and the small roads that lead to a ferry. Build every continent
+with it, one at a time, and join them:
+
+```bash
+mpee build europe-latest.osm.pbf docs/profiles/main_roads.profile
+mpee build africa-latest.osm.pbf docs/profiles/main_roads.profile     # …and so on
+mpee join world europe-latest.osm.pbf.main_roads africa-latest.osm.pbf.main_roads …
+```
+
+Add a full map of the country you drive in to the same `join`, and that country
+has every street and house number while the rest of the world has its main roads.
+Of a junction in both, the map that knows the most roads there counts.
+
+Measured on all continents as one map (199 million nodes, 30 GB on disk), made on
+a laptop with 36 GB of memory:
+
+| Route | | Processor time |
+|---|--:|--:|
+| Oslo–Lisbon | 3442 km | 2.8 ms |
+| New York–Los Angeles | 4497 km | 1.4 ms |
+| Anchorage–Panama City | 11,006 km | 3.6 ms |
+| Lisbon–Vladivostok | 12,840 km | 4.5 ms |
+| Oslo–Cape Town | 15,948 km | 7.9 ms |
+
+| 1000 × 1000, stops in | Peak memory | Processor time |
+|---|--:|--:|
+| Norway | 303–313 MB | 0.17–0.38 s |
+| six European cities | 747–757 MB | 0.22–0.23 s |
+| 37 cities in the world | 1464 MB | 0.34–0.37 s |
+
+There is no route from Panama to Colombia, nor from Europe to America, because
+there is no road and no car ferry in OpenStreetMap; such pairs come back empty.
+
+With all of Norway added to the main roads of Europe, none of 348,100 pairs inside
+Norway got slower and none was lost, and 73,500 got more than a minute faster.
+Abroad, small roads that would have been shorter are missing: Oslo–Munich
+takes 1190 minutes against 1180 with every street, and Norwegian routes through
+Sweden or Finland up to 38 minutes more.
+
+An area can change by itself: with new speeds around Munich, 53 of the world
+map's 56 regions and areas were used as they were, and those took 6 seconds.
+The top they share is made again, 2–5 minutes.
+<sub>Self-reported, one machine (Apple M3 Pro) under other load. Making the
+parts took 40 s (Central America) to 20 minutes and 23 GB of memory (Asia), and
+joining them 28 minutes
+and 23 GB; its last step, 17 of those minutes, has since come down to 3–5.</sub>
 
 ## Install (Python / CLI)
 

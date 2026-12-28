@@ -43,7 +43,7 @@ mod build {
     use std::collections::{BinaryHeap, HashMap, HashSet};
 
     /// Longest detour (seconds) searched for a legal way round a restriction.
-    const MAX_DETOUR_S: f32 = 900.0;
+    pub const MAX_DETOUR_S: f32 = 900.0;
     /// … and the most states one such search may settle.
     const MAX_DETOUR_STATES: usize = 60_000;
 
@@ -69,10 +69,11 @@ mod build {
         local_only: &[bool],
         barriers: &HashSet<u32>,
         banned: &[Vec<u32>],
+        longest_detour: f32,
     ) -> Expanded {
         let mut base: Vec<u32> = (0..n as u32).collect();
         let edges = split_zones(&mut base, edges, local_only, barriers);
-        let mut edges = split_turns(&mut base, edges, barriers, banned);
+        let mut edges = split_turns(&mut base, edges, barriers, banned, longest_detour);
 
         let mut sink: HashMap<u32, u32> = HashMap::new();
         for copy in n..base.len() {
@@ -120,7 +121,20 @@ mod build {
             size[find(&mut parent, v) as usize] += 1;
         }
         let main = (0..n).max_by_key(|&v| size[v]).unwrap_or(0) as u32;
-        let zone: Vec<bool> = (0..n as u32).map(|v| find(&mut parent, v) != main).collect();
+        // An island no restricted road leads to has nothing to be cut through.
+        let mut near = vec![false; n];
+        for (e, &local) in edges.iter().zip(local_only) {
+            if local || barriers.contains(&e.0) || barriers.contains(&e.1) {
+                near[find(&mut parent, e.0) as usize] = true;
+                near[find(&mut parent, e.1) as usize] = true;
+            }
+        }
+        let zone: Vec<bool> = (0..n as u32)
+            .map(|v| {
+                let part = find(&mut parent, v);
+                part != main && near[part as usize]
+            })
+            .collect();
 
         let mut zone_out: HashMap<u32, Vec<usize>> = HashMap::new();
         for (i, e) in edges.iter().enumerate() {
@@ -200,6 +214,7 @@ mod build {
         only_neighbour: Vec<u32>,
         /// First two nodes of a banned path → path ids.
         starts: HashMap<(u32, u32), Vec<u32>>,
+        longest_detour: f32,
     }
 
     impl Net<'_> {
@@ -263,7 +278,7 @@ mod build {
                 }
                 let t = ms as f32 / 1e6;
                 goals.remove(&self.base[s.at as usize]);
-                if goals.is_empty() || t > MAX_DETOUR_S || seen.len() > MAX_DETOUR_STATES {
+                if goals.is_empty() || t > self.longest_detour || seen.len() > MAX_DETOUR_STATES {
                     return t / 2.0;
                 }
                 for (ns, w, _) in self.next(&s) {
@@ -271,7 +286,7 @@ mod build {
                 }
             }
             // Ran out of road: there is no legal way at all, so never forget.
-            MAX_DETOUR_S
+            self.longest_detour
         }
     }
 
@@ -280,6 +295,7 @@ mod build {
         mut edges: Vec<Edge>,
         barriers: &HashSet<u32>,
         banned: &[Vec<u32>],
+        longest_detour: f32,
     ) -> Vec<Edge> {
         if banned.is_empty() {
             return edges;
@@ -311,7 +327,7 @@ mod build {
                 *slot = if *slot == UNSEEN || *slot == nb { nb } else { MANY };
             }
         }
-        let net = Net { base, edges: &edges, head, order, banned, barriers, only_neighbour, starts };
+        let net = Net { base, edges: &edges, head, order, banned, barriers, only_neighbour, starts, longest_detour };
 
         let entries: Vec<(usize, State)> = (0..edges.len())
             .filter_map(|i| net.entry(&edges[i]).map(|s| (i, s)))
@@ -363,6 +379,10 @@ mod build {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn expand(n: usize, e: &[Edge], local: &[bool], shut: &HashSet<u32>, banned: &[Vec<u32>]) -> Expanded {
+            super::expand(n, e, local, shut, banned, MAX_DETOUR_S)
+        }
         use crate::graph::CsrGraph;
         use crate::routing::RoutingService;
 

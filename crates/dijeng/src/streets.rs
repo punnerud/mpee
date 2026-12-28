@@ -508,7 +508,7 @@ impl Parsed {
         }
         (self.base, self.pos, self.osm_id) = Default::default();
         self.ends.iter_mut().for_each(|e| *e = (new_id[e.0 as usize], new_id[e.1 as usize]));
-        let nets = networks(net);
+        let nets = networks(&net.graph);
         let (up, down) = core_reach(net, &nets);
         let mut sink: Vec<u32> = (0..n as u32).collect();
         for v in 0..n {
@@ -737,8 +737,7 @@ impl Net {
 
 /// Strongly connected component of every node (Tarjan's algorithm, without
 /// recursion): inside one, every place can be reached from every other.
-fn networks(net: &Net) -> Vec<u32> {
-    let g = &net.graph;
+pub(crate) fn networks(g: &CsrGraph) -> Vec<u32> {
     let mut comp = vec![NONE; g.n];
     let (mut order, mut low) = (vec![NONE; g.n], vec![0u32; g.n]);
     let (mut time, mut found) = (0, 0);
