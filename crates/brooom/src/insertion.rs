@@ -39,8 +39,9 @@ thread_local! {
     static SERIAL_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub fn set_serial_probe(on: bool) {
-    SERIAL_PROBE.with(|c| c.set(on));
+/// Returns what it was.
+pub fn set_serial_probe(on: bool) -> bool {
+    SERIAL_PROBE.with(|c| c.replace(on))
 }
 
 fn serial_probe_on() -> bool {
@@ -108,6 +109,28 @@ struct ProbePair {
     delta: Cost,
 }
 
+/// The cheapest place for one task (or pair) as the routes are.
+#[derive(Clone, Copy)]
+enum Place {
+    Single(ProbeSingle),
+    Pair(ProbePair),
+}
+
+impl Place {
+    fn delta(&self) -> Cost {
+        match self {
+            Place::Single(s) => s.delta,
+            Place::Pair(p) => p.delta,
+        }
+    }
+    fn route(&self) -> usize {
+        match self {
+            Place::Single(s) => s.route_idx,
+            Place::Pair(p) => p.route_idx,
+        }
+    }
+}
+
 enum Confirmed {
     Single(ProbeSingle, Vec<TaskRef>, RouteMetrics),
     Pair(ProbePair, Vec<TaskRef>, RouteMetrics),
@@ -121,12 +144,13 @@ fn probe_one_slot(
     pending: &[TaskRef],
     is_pair_head: &[bool],
     slot: usize,
+    routes: std::ops::Range<usize>,
     out_singles: &mut TopK<ProbeSingle>,
     out_pairs: &mut TopK<ProbePair>,
 ) {
     let task = pending[slot];
     let is_pickup_head = is_pair_head[slot];
-    for r in 0..routes_steps.len() {
+    for r in routes {
         let Some(pre) = precomps[r].as_ref() else { continue; };
         let veh = &problem.vehicles[r];
         if is_pickup_head {
@@ -253,6 +277,14 @@ pub fn greedy_insertion_seeded(problem: &Problem, matrix: &Matrix, seed: u64) ->
 
     let mut alive = vec![true; pending.len()];
 
+    // An insertion changes one route. So the cheapest place of every task is
+    // kept, and after each insertion only that route is probed again — all of
+    // them only for the tasks whose place was there and has become dearer.
+    let heads: Vec<usize> =
+        (0..pending.len()).filter(|&s| !(matches!(pending[s], TaskRef::Delivery(_)) && s > 0 && is_pair_head[s - 1])).collect();
+    let mut places: Vec<Option<Place>> = Vec::new();
+    let mut changed: Option<usize> = None;
+
     loop {
         // Honour the thread's LS wall-clock: one full probe round at n≥400 is
         // expensive and the whole construction is O(n) rounds — an unlucky
@@ -263,6 +295,63 @@ pub fn greedy_insertion_seeded(problem: &Problem, matrix: &Matrix, seed: u64) ->
         if crate::local_search::ls_deadline_hit() {
             break;
         }
+        {
+            let cheapest = |slot: usize, routes: std::ops::Range<usize>| -> Option<Place> {
+                let (mut single, mut pair) = (TopK::new(1), TopK::new(1));
+                probe_one_slot(
+                    problem, matrix, &routes_steps, &precomps, &pending, &is_pair_head,
+                    slot, routes, &mut single, &mut pair,
+                );
+                let single = single.into_sorted_asc().pop().map(|p| Place::Single(p.1));
+                single.or_else(|| pair.into_sorted_asc().pop().map(|p| Place::Pair(p.1)))
+            };
+            let all = 0..routes_steps.len();
+            let again = |i: usize| -> Option<Place> {
+                let slot = heads[i];
+                if !alive[slot] {
+                    return None;
+                }
+                let (Some(r), known) = (changed, places.get(i).copied().flatten()) else {
+                    return cheapest(slot, all.clone());
+                };
+                let here = cheapest(slot, r..r + 1);
+                match (known, here) {
+                    (Some(k), Some(h)) if h.delta() <= k.delta() => Some(h),
+                    (Some(k), _) if k.route() == r => cheapest(slot, all.clone()),
+                    (Some(k), _) => Some(k),
+                    (None, h) => h,
+                }
+            };
+            #[cfg(feature = "parallel")]
+            let new = if changed.is_none() && heads.len() * routes_steps.len() >= PARALLEL_PROBE_THRESHOLD && !serial_probe_on() {
+                (0..heads.len()).into_par_iter().map(again).collect()
+            } else {
+                (0..heads.len()).map(again).collect()
+            };
+            #[cfg(not(feature = "parallel"))]
+            let new = (0..heads.len()).map(again).collect();
+            places = new;
+        }
+        // Of equally cheap ones the first: they are in order of value and priority.
+        let cheapest = places.iter().flatten().min_by(|a, b| a.delta().partial_cmp(&b.delta()).unwrap_or(Ordering::Equal));
+        let Some(&cheapest) = cheapest else { break };
+        let confirmed = {
+            let mut cand = routes_steps[cheapest.route()].clone();
+            match cheapest {
+                Place::Single(s) => cand.insert(s.pos - 1, pending[s.task_slot]),
+                Place::Pair(p) => {
+                    cand.insert(p.pos_p - 1, pending[p.task_slot]);
+                    cand.insert(p.pos_d, pending[p.task_slot + 1]);
+                }
+            }
+            let m = evaluate_route(problem, matrix, &problem.vehicles[cheapest.route()], &cand);
+            m.ok().map(|m| match cheapest {
+                Place::Single(s) => Confirmed::Single(s, cand, m),
+                Place::Pair(p) => Confirmed::Pair(p, cand, m),
+            })
+        };
+        // Rarely the probe is wrong about that one: then the best few of all.
+        let pick = confirmed.or_else(|| {
         let alive_count = alive.iter().filter(|&&a| a).count();
         let avg_route_len: usize = routes_steps.iter().map(|r| r.len() + 2).sum::<usize>() / routes_steps.len().max(1);
         let work_estimate = alive_count * routes_steps.len() * avg_route_len;
@@ -279,7 +368,7 @@ pub fn greedy_insertion_seeded(problem: &Problem, matrix: &Matrix, seed: u64) ->
             for slot in &live_slots {
                 probe_one_slot(
                     problem, matrix, &routes_steps, &precomps, &pending, &is_pair_head,
-                    *slot, &mut local_s, &mut local_p,
+                    *slot, 0..routes_steps.len(), &mut local_s, &mut local_p,
                 );
             }
             (vec![local_s], vec![local_p])
@@ -294,7 +383,7 @@ pub fn greedy_insertion_seeded(problem: &Problem, matrix: &Matrix, seed: u64) ->
                     let mut local_p: TopK<ProbePair> = TopK::new(VALIDATE_TOP_K);
                     probe_one_slot(
                         problem, matrix, &routes_steps, &precomps, &pending, &is_pair_head,
-                        slot, &mut local_s, &mut local_p,
+                        slot, 0..routes_steps.len(), &mut local_s, &mut local_p,
                     );
                     (local_s, local_p)
                 })
@@ -352,7 +441,13 @@ pub fn greedy_insertion_seeded(problem: &Problem, matrix: &Matrix, seed: u64) ->
             }
         }
 
-        let Some(pick) = best else { break; };
+        best
+        });
+        let Some(pick) = pick else { break; };
+        changed = Some(match &pick {
+            Confirmed::Single(s, _, _) => s.route_idx,
+            Confirmed::Pair(p, _, _) => p.route_idx,
+        });
         match pick {
             Confirmed::Single(s, cand, _m) => {
                 routes_steps[s.route_idx] = cand;

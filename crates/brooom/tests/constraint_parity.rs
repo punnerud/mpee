@@ -70,13 +70,12 @@ fn precedence_absent_is_unconstrained() {
 
 #[test]
 fn hard_balance_caps_route_spread() {
-    // Two tight clusters far apart, two vehicles. Without balancing the solver may
-    // load one route much heavier than the other. A HARD spread cap on load forces
-    // a balanced split.
+    // Two tight clusters far apart, two vehicles, neither of which can take
+    // everything. Loads of 40 and 20 fit; a HARD spread cap forces 30 and 30.
     let json = r#"{
         "vehicles": [
-            {"id": 1, "start": [10.0, 60.0], "end": [10.0, 60.0], "capacity": [100]},
-            {"id": 2, "start": [10.0, 60.0], "end": [10.0, 60.0], "capacity": [100]}
+            {"id": 1, "start": [10.0, 60.0], "end": [10.0, 60.0], "capacity": [40]},
+            {"id": 2, "start": [10.0, 60.0], "end": [10.0, 60.0], "capacity": [40]}
         ],
         "jobs": [
             {"id": 1, "location": [10.20, 60.0], "delivery": [10]},
