@@ -50,6 +50,14 @@ Learning needs `osrm-routed --live 60`: every 60 seconds, if there is news, a ne
 hierarchy is made beside the map as built and taken into use. Half of a delay
 is forgotten in ten minutes. `/live/v1/status/driving` tells what is known.
 
+Speeds measured by others go in a file: `osrm-routed --live 60 --live-speeds now.csv`,
+with `from,to,speed` on every line as for `--segment-speed-file` (OSM node ids, km/h,
+0 for closed). It is read again when it changes, and holds until it changes again;
+what vehicles report comes on top. Fetch it with whatever you like, and put it in
+place in one go: `curl -so new.csv "$URL" && mv new.csv now.csv`. There is no open
+feed for the whole world, and those there are for a country or a city have their own
+formats and road ids, which must be translated to OSM's nodes first.
+
 Planning has no detour by way of text: the solver gets its travel times from
 the N×N engine that answers `table`, block by block.
 
@@ -147,8 +155,8 @@ files take 256 MB.
 The roads chosen need not be OSRM's. Both take the fastest way by their own
 estimate, and the estimates differ a little.
 
-- **Turns** have no price of their own. Banned turns, signals and U-turns count;
-  the angle does not. Durations therefore differ by some percent.
+- **Turns** have no price of their own with `car.lua`. Banned turns, signals and
+  U-turns count; the angle only with `turn_delay = 7.5` in a `.profile` file.
 - `--turn-penalty-file` is refused, and so are Lua profiles other than the stock
   ones. Speeds and rules of your own go in a
   [`.profile` file](profiles/), measured speeds in `--segment-speed-file`.

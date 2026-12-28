@@ -624,6 +624,7 @@ height = 3.8        # metres; also width and length
 weight = 18         # tonnes; also axleload
 hgv = true          # a goods vehicle: roads closed to hgv are closed
 top_speed = 80      # km/h
+turn_delay = 7.5    # seconds the sharpest turn takes
 at = Tu 08:00       # rules for certain hours are as they are then
 ```
 
@@ -640,12 +641,17 @@ are not understood, and the plain tag holds instead.
 
 ### What is not modelled
 
-- **Live traffic** has no source of its own here. Measured speeds can be fed in
-  ([`--segment-speed-file`](docs/osrm.md)), and the
+- **Live traffic** comes from your own vehicles or from a file, not from a service
+  that is part of this: `osrm-routed --live 60` learns from the positions they
+  report, and reads the speeds someone else has measured from `--live-speeds`
+  ([how](docs/osrm.md#beyond-osrm)). It counts in routes and N×N alike. The
   [matrix broker](#cost-aware-matrix-broker--pay-only-for-the-cells-you-use) can
   learn a day of it and replay it.
-- **Turns** can be banned but have no price: a sharp left costs the same as going
-  straight on. Signals and U-turns do cost time.
+- **Turns** cost no time of their own unless the profile says so, with
+  `turn_delay = 7.5`: the seconds the sharpest turn takes, as in OSRM's car profile
+  (2 for an ordinary right, 5 for a left across the traffic). It is not the default
+  because it takes a larger map: for Greater London 66 % more on disk without names
+  and addresses (567 MB against 341), and 1000 × 1000 in 0.97 s of processor time instead of 0.54.
 - **Between continents** without a ferry in OpenStreetMap, or across the gap
   between Panama and Colombia, there is no route. Ferries that are mapped are
   used, with the time OpenStreetMap gives for the crossing.

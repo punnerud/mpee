@@ -490,7 +490,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
 
     let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &places);
     println!("[osm] addresses: {} points (nodes + way centroids + interpolation)", addresses.len());
-    let mut parse = finalize_csr(ways, places, addresses, obstacles, restrictions, profile.longest_detour())?;
+    let mut parse = finalize_csr(ways, places, addresses, obstacles, restrictions, profile.longest_detour(), profile.turn_delay())?;
     parse.streets.data_version = data_version(path);
     Ok(parse)
 }
@@ -533,6 +533,7 @@ fn finalize_csr(
     obstacles: Vec<(i64, Obstacle)>,
     restrictions: Vec<Restriction>,
     longest_detour: f32,
+    turn_delay: Option<f32>,
 ) -> std::io::Result<OsmParse> {
     use crate::names::NO_NAME;
     let t = std::time::Instant::now();
@@ -679,10 +680,12 @@ fn finalize_csr(
         .collect();
     let banned = banned_paths(&restrictions, &ways, &places);
     let n_roads = coords.len();
-    let expanded = crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned, longest_detour);
+    st.left_hand = clockwise > counter;
+    let delay = turn_delay.map(|most| crate::turns::Delay { most, left_hand: st.left_hand, pos: &st.pos });
+    let expanded =
+        crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned, longest_detour, delay.as_ref());
     let edges = expanded.edges;
     st.base = expanded.base.clone().into();
-    st.left_hand = clockwise > counter;
     for &b in &expanded.base[n_roads..] {
         coords.push(coords[b as usize]);
         node_name.push(node_name[b as usize]);

@@ -3,6 +3,8 @@
 //! - `/live/v1/report/driving/{lon},{lat},{seconds};…` tells where a vehicle
 //!   was and when. The trace is matched to roads, and what it took compared to
 //!   what the map expects.
+//! - A file of measured speeds (`--live-speeds`), read again when it changes,
+//!   takes what someone else knows: a road authority, a traffic service.
 //! - `/live/v1/status/driving` tells what is known.
 //!
 //! Every so often a new hierarchy is made with what has been learned, beside
@@ -13,7 +15,7 @@ use crate::json::Json;
 use crate::{Engine, Error};
 use dijeng::build;
 use dijeng::matching::{Fix, GPS_ERROR_M, REACH};
-use dijeng::streets::{CLASSES, SnapRules, excluding_path};
+use dijeng::streets::{CLASSES, SnapRules, Streets, excluding_path};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -29,6 +31,9 @@ type Stretch = (u32, bool);
 
 pub struct Live {
     map: String,
+    /// Measured speeds from elsewhere, and what the file was like when read.
+    file: Option<String>,
+    read: Mutex<Option<(SystemTime, u64)>>,
     /// How many times slower than the map says, and when that was seen.
     delays: Mutex<HashMap<Stretch, (f32, Instant)>>,
     /// The same as built into the hierarchy in use.
@@ -45,9 +50,11 @@ fn faded((factor, seen): (f32, Instant)) -> f32 {
 }
 
 impl Live {
-    pub fn new(map: &str) -> Live {
+    pub fn new(map: &str, file: Option<&str>) -> Live {
         Live {
             map: map.to_owned(),
+            file: file.map(str::to_owned),
+            read: Default::default(),
             delays: Default::default(),
             applied: Default::default(),
             changed: AtomicBool::new(false),
@@ -141,6 +148,10 @@ impl Live {
     /// The map with what is known now, if that differs from what is in use.
     /// Takes as long as `osrm-contract`.
     pub fn rebuild(&self, engine: &Engine) -> Result<Option<Engine>, String> {
+        let file = self.file.as_ref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| Some((m.modified().ok()?, m.len())));
+        if file != *self.read.lock().unwrap() {
+            self.changed.store(true, SeqCst);
+        }
         // Also when delays have only faded.
         if !self.changed.swap(false, SeqCst) && self.applied.lock().unwrap().is_empty() {
             return Ok(None);
@@ -148,8 +159,9 @@ impl Live {
         self.rebuilding.store(true, SeqCst);
         let done = self.rebuild_with(engine);
         self.rebuilding.store(false, SeqCst);
-        if done.is_err() {
-            self.changed.store(true, SeqCst);
+        match done {
+            Ok(_) => *self.read.lock().unwrap() = file,
+            Err(_) => self.changed.store(true, SeqCst),
         }
         done.map(Some)
     }
@@ -163,20 +175,28 @@ impl Live {
         // Two names in turn: the other one is in use.
         let turn = self.turn.fetch_xor(true, SeqCst) as u8;
         let live = format!("{}.live{turn}", self.map);
-        let applied = self.applied.lock().unwrap().clone();
-        let st = &engine.svc.streets;
+        let mut speeds = HashMap::new();
+        // No file, no news from there.
+        if let Some(file) = self.file.as_ref().filter(|f| Path::new(f).is_file()) {
+            crate::tools::read_speeds(file, &mut speeds)?;
+        }
+        // The map as built. What vehicles report comes on top of the file.
+        let nodes = engine.svc.streets.base.len();
+        let file = format!("{}.streets", self.map);
+        let st = &Streets::load_mmap(file.as_ref(), nodes).map_err(|e| format!("{file}: {e}"))?;
         let id = |v: u32| st.osm_id[st.base[v as usize] as usize];
-        let speeds: HashMap<(i64, i64), f32> = known
+        let learned: Vec<((i64, i64), f32)> = known
             .iter()
             .filter_map(|(&(s, forward), &factor)| {
                 let (a, b) = st.ends[s as usize];
                 let (u, v) = if forward { (a, b) } else { (b, a) };
-                // As the map has it, without what is applied already.
-                let secs = st.travel(s, forward) / applied.get(&(s, forward)).copied().unwrap_or(1.0);
-                let kmh = st.metres[s as usize] / (secs * factor) * 3.6;
-                (kmh.is_finite() && kmh > 0.0).then_some(((id(u), id(v)), kmh))
+                let key = (id(u), id(v));
+                let expected = || st.metres[s as usize] / st.travel(s, forward) * 3.6;
+                let kmh = speeds.get(&key).copied().unwrap_or_else(expected) / factor;
+                (kmh.is_finite() && kmh > 0.0).then_some((key, kmh))
             })
             .collect();
+        speeds.extend(learned);
         build::copy_map(&self.map, &live)?;
         build::set_speeds(&live, &speeds)?;
         build::contract(&live, 0)?;

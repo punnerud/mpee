@@ -80,14 +80,30 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
     let mut shared: Vec<Shared> = Vec::new();
     let mut find: Vec<IdMap<u32, u32>> = vec![IdMap::default(); parts.len()];
     for same in all.chunk_by(|a, b| a.0 == b.0).filter(|s| s.len() > 1) {
-        let mut at: Vec<(u32, u32)> = same.iter().map(|x| (x.1, x.2)).collect();
-        at.sort_by_key(|&(m, v)| (std::cmp::Reverse(parts[m as usize].st.at(v).count()), m));
+        let at: Vec<(u32, u32)> = same.iter().map(|x| (x.1, x.2)).collect();
         for &(m, v) in &at {
             find[m as usize].insert(v, shared.len() as u32);
         }
         shared.push(Shared { at });
     }
     drop(all);
+    // Among maps with as many roads there, the one with most turn rules: its
+    // copies of the place are what remembers a junction close by.
+    let mut copies: Vec<IdMap<u32, Vec<u32>>> = vec![IdMap::default(); parts.len()];
+    for (m, p) in parts.iter().enumerate() {
+        for v in 0..p.net.graph.n {
+            let b = p.st.base[v];
+            if b as usize != v && find[m].contains_key(&b) {
+                copies[m].entry(b).or_default().push(v as u32);
+            }
+        }
+    }
+    for s in &mut shared {
+        s.at.sort_by_key(|&(m, v)| {
+            let rules = copies[m as usize].get(&v).map_or(0, Vec::len);
+            (std::cmp::Reverse((parts[m as usize].st.at(v).count(), rules)), m)
+        });
+    }
     let twin = |m: usize, v: u32| find[m].get(&v).map(|&i| &shared[i as usize]);
     // The map whose version of a road node counts, and the node there.
     let owner = |m: usize, v: u32| twin(m, v).map_or((m as u32, v), |s| s.at[0]);
@@ -120,6 +136,34 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
         let (a, b) = (twin(m, a)?.within(o)?, twin(m, b)?.within(o)?);
         let st = &parts[o as usize].st;
         st.between(a, b).or_else(|| st.between(b, a)).map(|_| (a, b))
+    };
+    // Where the road `x` → `y` of map `o` leads for one who is at `head` in map
+    // `m` after it. With a past there (a junction just passed, a restriction
+    // half driven), to the copy in `o` that remembers the same.
+    let arrive = |m: usize, head: u32, o: u32, x: u32, y: u32| -> Option<u32> {
+        let (p, other) = (&parts[m], &parts[o as usize]);
+        let plain = other.net.head_of(x, y, &other.st.base)?.0;
+        if plain != y || p.st.base[head as usize] == head {
+            return Some(plain);
+        }
+        let exits = |p: &Part, v: u32| -> Vec<i64> {
+            let mut to: Vec<i64> = p.net.out(v).filter(|e| e.2 != 0.0).map(|e| p.st.osm_id[p.st.base[e.0 as usize] as usize]).collect();
+            to.sort_unstable();
+            to.dedup();
+            to
+        };
+        let here = exits(p, head);
+        let differ = |v: u32| {
+            let there = exits(other, v);
+            let common = here.iter().filter(|x| there.binary_search(x).is_ok()).count();
+            here.len() + there.len() - 2 * common
+        };
+        let from = copies[o as usize].get(&x).into_iter().flatten();
+        from.flat_map(|&c| other.net.out(c))
+            .filter(|e| e.2 != 0.0 && e.0 != y && other.st.base[e.0 as usize] == y)
+            .map(|e| e.0)
+            .min_by_key(|&v| (differ(v), v))
+            .or(Some(plain))
     };
     // Roads from a shared place that the map that counts there doesn't have.
     let mut extra: Vec<(u32, u32, f32, f32)> = Vec::new();
@@ -173,8 +217,8 @@ pub(crate) fn join(maps: &[String]) -> Result<Joined, String> {
                 let o = owner(m, b).0;
                 match known(m, o, from, b) {
                     Some((x, y)) => {
-                        let other = &parts[o as usize];
-                        if let Some((head, secs)) = other.net.head_of(x, y, &other.st.base) {
+                        // The time is this map's: it has the turn before.
+                        if let Some(head) = arrive(m, head, o, x, y) {
                             edges.push((id[o as usize][head as usize], secs, metres));
                         }
                     }

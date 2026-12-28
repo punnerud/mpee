@@ -221,6 +221,7 @@ fn bike_speed(highway: &str) -> f32 {
 /// block living_street         # never use this class
 /// penalty service = 1.5       # time multiplier on a class
 /// respect_maxspeed = true     # cap class speeds at the OSM maxspeed tag
+/// turn_delay = 7.5            # seconds the sharpest turn takes; a larger map
 /// top_speed = 80              # km/h, whatever the road allows
 /// speed_factor = 0.9          # global realism multiplier on every speed
 /// height = 3.8                # metres; also width, length
@@ -261,6 +262,8 @@ pub struct CustomProfile {
     /// far on a driver is kept from turning back to undo it. Less where the
     /// side roads one would use aren't in the map.
     pub longest_detour: Option<f32>,
+    /// Seconds the sharpest turn at a junction takes.
+    pub turn_delay: Option<f32>,
     /// Size, weight and the time the map is for.
     pub vehicle: crate::vehicle::Vehicle,
     /// Keep blocked roads that lead from a ferry to the nearest other road.
@@ -287,6 +290,7 @@ impl std::fmt::Debug for CustomProfile {
             .field("speed_factor", &self.speed_factor)
             .field("top_speed", &self.top_speed)
             .field("longest_detour", &self.longest_detour)
+            .field("turn_delay", &self.turn_delay)
             .field("vehicle", &self.vehicle)
             .field("ferry_access", &self.ferry_access)
             .field("no_addresses", &self.no_addresses)
@@ -374,6 +378,10 @@ impl CustomProfile {
                         Some("false") => true,
                         _ => return Err(err("addresses is true or false")),
                     }
+                }
+                ("turn_delay", None) => {
+                    let v = value.and_then(|v| v.parse().ok()).filter(|v: &f32| (0.0..=60.0).contains(v));
+                    p.turn_delay = Some(v.ok_or_else(|| err("turn_delay needs seconds, up to 60"))?).filter(|v| *v > 0.0);
                 }
                 ("top_speed", None) => {
                     let v = value.and_then(|v| v.parse().ok()).filter(|v: &f32| *v > 0.0);
@@ -516,6 +524,13 @@ impl ProfileSpec {
                 Some(CustomProfile { block: Vec::new(), ..(**c).clone() }.into())
             }
             _ => None,
+        }
+    }
+
+    pub fn turn_delay(&self) -> Option<f32> {
+        match self {
+            ProfileSpec::Custom(c) => c.turn_delay,
+            ProfileSpec::Builtin(_) => None,
         }
     }
 

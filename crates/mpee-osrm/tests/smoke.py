@@ -38,16 +38,18 @@ def main():
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        args = ["--algorithm", "mld", "-i", "127.0.0.1", "-p", str(port), "--live", "2", str(osrm)]
+        speeds = Path(tmp) / "speeds.csv"
+        live = ["--live", "2", "--live-speeds", str(speeds)]
+        args = ["--algorithm", "mld", "-i", "127.0.0.1", "-p", str(port), *live, str(osrm)]
         server = subprocess.Popen([BIN / "osrm-routed", *args])
         try:
-            check(f"http://127.0.0.1:{port}")
+            check(f"http://127.0.0.1:{port}", speeds)
         finally:
             server.kill()
             server.wait()
 
 
-def check(base):
+def check(base, speeds):
     def ask(path, body=None, headers={}):
         request = urllib.request.Request(base + path, body, headers)
         try:
@@ -126,6 +128,25 @@ def check(base):
     time.sleep(0.2)
     after = ok(f"/table/v1/driving/{A};{B};{C}")["durations"]
     assert after[0][2] > 1.1 * before, (after, before)
+
+    # Speeds from elsewhere: a crawl on every road of this route, until the
+    # file says otherwise.
+    def seconds():
+        return ok(f"/route/v1/driving/{A};{C}?annotations=nodes")["routes"][0]
+
+    def wait_for(what):
+        for _ in range(100):
+            if what(seconds()["duration"]):
+                return
+            time.sleep(0.2)
+        raise AssertionError(seconds()["duration"])
+
+    free = seconds()
+    nodes = free["legs"][0]["annotation"]["nodes"]
+    speeds.write_text("".join(f"{a},{b},2\n" for a, b in zip(nodes, nodes[1:])))
+    wait_for(lambda now: now > 1.1 * free["duration"])
+    speeds.write_text("")
+    wait_for(lambda now: now < 1.05 * free["duration"])
     print("ok")
 
 

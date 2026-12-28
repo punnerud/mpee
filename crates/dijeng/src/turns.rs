@@ -18,6 +18,10 @@
 //!   U-turns (except at dead ends) and are continued until coming back that way
 //!   costs more than the best legal alternative.
 //!
+//! * **Delay per turn**, if the profile asks for it. What a turn costs depends on
+//!   where one came from too, so then every way into every junction has a state
+//!   of its own, and the graph is a good deal larger.
+//!
 //! A destination can then be reached at its original node or at any copy, so
 //! every copied node gets a *sink* that all of them feed at zero distance.
 //! `streets::Net::streets` can recover sinks and copies from the graph alone.
@@ -50,6 +54,28 @@ mod build {
     const UNSEEN: u32 = u32::MAX;
     const MANY: u32 = u32::MAX - 1;
 
+    /// What turning costs at junctions, as in OSRM's car profile.
+    pub struct Delay<'a> {
+        /// Seconds the sharpest turn takes.
+        pub most: f32,
+        pub left_hand: bool,
+        /// Of the original nodes, in 1e-6 degrees.
+        pub pos: &'a [(i32, i32)],
+    }
+
+    impl Delay<'_> {
+        fn of(&self, prev: u32, at: u32, to: u32) -> f32 {
+            let [a, b, c] = [prev, at, to].map(|v| self.pos[v as usize]);
+            let narrow = (b.0 as f64 / 1e6).to_radians().cos();
+            let bearing = |p: (i32, i32), q: (i32, i32)| ((q.1 - p.1) as f64 * narrow).atan2((q.0 - p.0) as f64);
+            // Degrees to the right; to the left negative.
+            let angle = ((bearing(b, c) - bearing(a, b)).to_degrees() + 540.0).rem_euclid(360.0) - 180.0;
+            // Turning across the traffic takes longer.
+            let bias = if (angle >= 0.0) != self.left_hand { 1.075 } else { 1.0 / 1.075 };
+            self.most / (1.0 + (6.5 * bias - 13.0 / bias * angle.abs() / 180.0).exp()) as f32
+        }
+    }
+
     /// `(from, to, seconds, metres)`.
     pub type Edge = (u32, u32, f32, f32);
 
@@ -70,10 +96,11 @@ mod build {
         barriers: &HashSet<u32>,
         banned: &[Vec<u32>],
         longest_detour: f32,
+        delay: Option<&Delay>,
     ) -> Expanded {
         let mut base: Vec<u32> = (0..n as u32).collect();
         let edges = split_zones(&mut base, edges, local_only, barriers);
-        let mut edges = split_turns(&mut base, edges, barriers, banned, longest_detour);
+        let mut edges = split_turns(&mut base, edges, barriers, banned, longest_detour, delay);
 
         let mut sink: HashMap<u32, u32> = HashMap::new();
         for copy in n..base.len() {
@@ -215,6 +242,9 @@ mod build {
         /// First two nodes of a banned path → path ids.
         starts: HashMap<(u32, u32), Vec<u32>>,
         longest_detour: f32,
+        delay: Option<&'a Delay<'a>>,
+        /// Per original node: do three roads or more meet there? Only with `delay`.
+        junction: Vec<bool>,
     }
 
     impl Net<'_> {
@@ -225,8 +255,19 @@ mod build {
 
         fn entry(&self, e: &Edge) -> Option<State> {
             let prev = self.base[e.0 as usize];
-            let ids = self.starts.get(&(prev, self.base[e.1 as usize]))?;
-            Some(State { prev, at: e.1, active: ids.iter().map(|&p| (p, 1)).collect() })
+            let here = self.base[e.1 as usize];
+            let ids = self.starts.get(&(prev, here));
+            if ids.is_none() && !self.junction.get(here as usize).is_some_and(|&j| j) {
+                return None;
+            }
+            Some(State { prev, at: e.1, active: ids.into_iter().flatten().map(|&p| (p, 1)).collect() })
+        }
+
+        fn delay(&self, prev: u32, here: u32, to: u32) -> f32 {
+            match self.delay {
+                Some(d) if self.junction[here as usize] && to != prev => d.of(prev, here, to),
+                _ => 0.0,
+            }
         }
 
         /// Legal continuations of a state.
@@ -255,6 +296,7 @@ mod build {
                 }
                 active.sort_unstable();
                 let turning = if to == s.prev && !barrier { U_TURN_S } else { 0.0 };
+                let turning = turning + self.delay(s.prev, here, to);
                 res.push((State { prev: here, at: e.1, active }, e.2 + turning, e.3));
             }
             res
@@ -264,6 +306,17 @@ mod build {
         /// restrictions keep us from. Turning round any later than that can
         /// never beat the detour.
         fn horizon(&self, entry: &State) -> f32 {
+            // Nor must it pay to go past a costly turn, turn round and take it
+            // from the other side.
+            let here = self.base[entry.at as usize];
+            let costly = self.next(entry).iter().map(|n| self.delay(entry.prev, here, self.base[n.0.at as usize])).fold(0.0, f32::max);
+            if entry.active.is_empty() {
+                return costly / 2.0;
+            }
+            self.detour(entry).max(costly / 2.0)
+        }
+
+        fn detour(&self, entry: &State) -> f32 {
             let mut goals: HashSet<u32> = entry
                 .active
                 .iter()
@@ -296,8 +349,9 @@ mod build {
         barriers: &HashSet<u32>,
         banned: &[Vec<u32>],
         longest_detour: f32,
+        delay: Option<&Delay>,
     ) -> Vec<Edge> {
-        if banned.is_empty() {
+        if banned.is_empty() && delay.is_none() {
             return edges;
         }
         let n = base.len();
@@ -327,7 +381,17 @@ mod build {
                 *slot = if *slot == UNSEEN || *slot == nb { nb } else { MANY };
             }
         }
-        let net = Net { base, edges: &edges, head, order, banned, barriers, only_neighbour, starts, longest_detour };
+        let mut junction = Vec::new();
+        if delay.is_some() {
+            let mut met: Vec<(u32, u32)> =
+                edges.iter().map(|e| (base[e.0 as usize], base[e.1 as usize])).flat_map(|(a, b)| [(a, b), (b, a)]).collect();
+            met.par_sort_unstable();
+            met.dedup();
+            junction = vec![false; n];
+            met.chunk_by(|a, b| a.0 == b.0).filter(|c| c.len() > 2).for_each(|c| junction[c[0].0 as usize] = true);
+        }
+        let net =
+            Net { base, edges: &edges, head, order, banned, barriers, only_neighbour, starts, longest_detour, delay, junction };
 
         let entries: Vec<(usize, State)> = (0..edges.len())
             .filter_map(|i| net.entry(&edges[i]).map(|s| (i, s)))
@@ -381,7 +445,7 @@ mod build {
         use super::*;
 
         fn expand(n: usize, e: &[Edge], local: &[bool], shut: &HashSet<u32>, banned: &[Vec<u32>]) -> Expanded {
-            super::expand(n, e, local, shut, banned, MAX_DETOUR_S)
+            super::expand(n, e, local, shut, banned, MAX_DETOUR_S, None)
         }
         use crate::graph::CsrGraph;
         use crate::routing::RoutingService;
@@ -482,6 +546,29 @@ mod build {
             assert_eq!(path(&svc, 0, 1).unwrap(), [0, 1]);
             assert_eq!(path(&svc, 1, 5).unwrap(), [1, 5]);
             assert_eq!(path(&svc, 1, 1).unwrap(), [1]);
+        }
+
+        #[test]
+        fn turns_take_time_and_going_past_to_turn_round_does_not_help() {
+            // 1 is a crossroads: 0 south, 2 north, 3 east, 4 west of it. A
+            // shape point, 5, is just north of it.
+            let pos = [(-1000, 0), (0, 0), (1000, 0), (0, 1000), (0, -1000), (20, 0)];
+            let e = two_way(&[(0, 1, 10.), (1, 5, 0.2), (5, 2, 10.), (1, 3, 10.), (1, 4, 10.)]);
+            for left_hand in [false, true] {
+                let delay = Delay { most: 7.5, left_hand, pos: &pos };
+                let ex = super::super::expand(6, &e, &vec![false; e.len()], &HashSet::new(), &[], MAX_DETOUR_S, Some(&delay));
+                let svc = service(6, &ex);
+                let secs = |a, b| svc.route(at(a).0, at(a).1, at(b).0, at(b).1).unwrap().duration_s;
+                assert!((secs(0, 2) - 20.2).abs() < 0.05);
+                let (right, left) = (secs(0, 3) - 20.0, secs(0, 4) - 20.0);
+                let (near, across) = if left_hand { (left, right) } else { (right, left) };
+                // OSRM's for 90 degrees.
+                assert!((near - 2.1).abs() < 0.05 && (across - 5.4).abs() < 0.05, "{near} {across}");
+                assert_eq!(path(&svc, 0, 4).unwrap(), [0, 1, 4]);
+                assert_eq!(path(&svc, 0, 3).unwrap(), [0, 1, 3]);
+                // Starting in the junction there is no turn to take.
+                assert!((secs(1, 4) - 10.0).abs() < 0.01);
+            }
         }
 
         #[test]
