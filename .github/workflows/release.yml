@@ -1,9 +1,19 @@
-name: Release Python wheels (mpee)
+name: Release
 
 # Builds cross-platform wheels for the `mpee` PyO3 package (crates/mpee-py)
 # and publishes them to PyPI when you push a version tag, e.g.:
 #
-#     git tag v0.1.0 && git push origin v0.1.0
+#     python3 scripts/version.py 0.11.0      # in all packages and lock files; commit, merge, and then on main:
+#     git tag v0.11.0 && git push origin v0.11.0
+#
+# The crates matcodec, dijeng, brooom and mpee go to crates.io after that, also
+# with Trusted Publishing. One-time setup, for each of the four, at
+# crates.io/crates/<name>/settings → Trusted Publishing → Add:
+#     Repository owner: punnerud, name: mpee
+#     Workflow filename: release.yml
+#     Environment:     crates-io
+#
+# Homebrew (punnerud/homebrew-mpee) and apt (punnerud/mpee-apt) follow PyPI by themselves.
 #
 # Publishing uses PyPI **Trusted Publishing** (OIDC) — no API token is stored
 # in GitHub. One-time setup on pypi.org → project `mpee` → Settings →
@@ -29,7 +39,18 @@ env:
   MANIFEST: crates/mpee-py/Cargo.toml
 
 jobs:
+  version:
+    # What is published can't be taken back, so a tag that doesn't match stops here.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(python3 scripts/version.py)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::the tag is $GITHUB_REF_NAME, and the packages are $version"; exit 1; }
+
   linux:
+    needs: version
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -67,6 +88,7 @@ jobs:
           path: dist
 
   macos:
+    needs: version
     # Both architectures in one job: Mac runners are scarce, and waiting for
     # two of them has made whole releases time out.
     # Intel: builds both, and the arm64 runners are at times out of capacity.
@@ -100,6 +122,7 @@ jobs:
           path: dist
 
   windows:
+    needs: version
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -131,6 +154,7 @@ jobs:
           path: dist
 
   sdist:
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -161,3 +185,31 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+
+  crates:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/')
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write   # required for crates.io Trusted Publishing (OIDC)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish the crates that are not there yet
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          version=$(python3 scripts/version.py)
+          # In this order: each needs those before it. A job that is run again skips what it did.
+          for crate in ma/tc/matcodec di/je/dijeng br/oo/brooom mp/ee/mpee; do
+            name=${crate##*/}
+            if curl -fsSL --retry 3 "https://index.crates.io/$crate" | grep -qF "\"vers\":\"$version\""; then
+              echo "$name $version is there already"
+            else
+              cargo publish --locked --manifest-path "crates/$name/Cargo.toml"
+            fi
+          done

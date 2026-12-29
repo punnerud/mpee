@@ -30,7 +30,8 @@ runtime**, using less memory.
 pip install mpee
 ```
 
-Only the command line, with [Homebrew](https://github.com/punnerud/homebrew-mpee): `brew install punnerud/mpee/mpee`.
+Only the command line, on a Mac or Linux: `curl -fsSL https://punnerud.github.io/mpee/install.sh | sh`,
+or with [Homebrew](https://github.com/punnerud/homebrew-mpee) `brew install punnerud/mpee/mpee`.
 
 Wheels are prebuilt for Linux / macOS / Windows (Python 3.8+). No Rust
 toolchain needed to install.

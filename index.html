@@ -821,7 +821,14 @@ python3 crates/brooom/benchmarks/gen_realmap.py --region sf --seed 11 --n 80 \
     </p>
 
     <h3>Only the command line (Mac or Linux)</h3>
-    <pre><code>brew install punnerud/mpee/mpee</code></pre>
+    <pre><code>curl -fsSL https://punnerud.github.io/mpee/install.sh | sh
+# or with Homebrew:
+brew install punnerud/mpee/mpee</code></pre>
+    <p class="muted">
+      The script needs Python 3.8 or newer but no sudo, and checks what it fetches.
+      Run it again to get the newest version. <a href="https://github.com/punnerud/mpee/blob/main/install.sh">Read it first</a>
+      if you like.
+    </p>
 
     <h3>Rust (native crates)</h3>
     <pre><code># in your Cargo.toml project
@@ -1155,7 +1162,8 @@ router.solve(problem_json, constraints=["sum(1 for j in route if j.fragile) &lt;
 
     <h3>Install &amp; build</h3>
     <pre><code>pip install mpee                              # Python 3.8+, wheels for macOS / Linux / Windows
-brew install punnerud/mpee/mpee               # or only the command line (Mac, Linux)
+curl -fsSL https://punnerud.github.io/mpee/install.sh | sh   # or only the command line (Mac, Linux)
+brew install punnerud/mpee/mpee               # the same, with Homebrew
 cargo add mpee                                # Rust 1.88+ (or: brooom, dijeng)
 mpee download &lt;geofabrik/slug&gt;                # fetch an OSM .osm.pbf extract
 mpee build &lt;area.osm.pbf&gt; [car|bicycle|foot]  # → area.osm.pbf.pp + .ch + .names
