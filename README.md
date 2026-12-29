@@ -709,7 +709,8 @@ The quickest way to *start* is the `mpee` Python package — but it's a thin CLI
 and library over the same Rust core, not a separate implementation:
 
 ```bash
-pip install mpee
+pip install mpee                        # Python and the command line
+# brew install punnerud/mpee/mpee       # or, on a Mac or Linux, only the command line
 
 # 1. Get a map once (OpenStreetMap extract → routable cache):
 mpee download europe/great-britain/england/greater-london
