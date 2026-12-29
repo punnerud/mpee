@@ -710,7 +710,10 @@ and library over the same Rust core, not a separate implementation:
 
 ```bash
 pip install mpee                        # Python and the command line
-# brew install punnerud/mpee/mpee       # or, on a Mac or Linux, only the command line
+
+# or only the command line, on a Mac or Linux, one of these:
+#   brew install punnerud/mpee/mpee
+#   curl -fsSL https://punnerud.github.io/mpee/install.sh | sh
 
 # 1. Get a map once (OpenStreetMap extract → routable cache):
 mpee download europe/great-britain/england/greater-london

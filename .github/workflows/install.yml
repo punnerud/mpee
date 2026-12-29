@@ -1,0 +1,60 @@
+# install.sh on the systems it is for, with the newest release on PyPI.
+name: install.sh
+
+on:
+  push:
+    branches: [main]
+    paths: [install.sh, .github/workflows/install.yml]
+  pull_request:
+    paths: [install.sh, .github/workflows/install.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  machine:
+    strategy:
+      fail-fast: false
+      matrix:
+        on: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.on == 'ubuntu-latest'
+        run: shellcheck install.sh
+      - run: |
+          set -euo pipefail
+          sh < install.sh
+          sh < install.sh          # again, as an upgrade
+          export PATH="$HOME/.local/bin:$PATH"
+          curl -fsSL --retry 5 --retry-all-errors -o monaco.osm.pbf https://raw.githubusercontent.com/Project-OSRM/osrm-backend/v6.0.0/test/data/monaco.osm.pbf
+          mpee build --quiet monaco.osm.pbf
+          mpee route 43.7311,7.4197 43.7402,7.4270 --cache monaco.osm.pbf | tee route
+          grep -q '^distance: 1\.' route
+          # A program from elsewhere is left alone.
+          mkdir -p other/bin && echo other > other/bin/mpee
+          if MPEE_PREFIX="$PWD/other" sh install.sh; then exit 1; fi
+          grep -qx other other/bin/mpee
+  linux:
+    # Older and other kinds of Linux; the last has no glibc, and has to be told so.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", get: "apt-get update -qq && apt-get install -yqq curl python3" }
+          - { image: "ubuntu:20.04", get: "apt-get update -qq && apt-get install -yqq curl python3" }
+          - { image: "fedora:latest", get: "dnf install -yq curl python3" }
+          - { image: "alpine:latest", get: "apk add -q curl python3", refused: "without glibc" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          REFUSED: ${{ matrix.refused }}
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/w:ro" ${{ matrix.image }} sh -c '(${{ matrix.get }}) > /dev/null && sh /w/install.sh && ~/.local/bin/mpee --help' > out 2>&1 && ok=yes || ok=no
+          cat out
+          if [ -n "$REFUSED" ]; then [ $ok = no ] && grep -q "$REFUSED" out; else [ $ok = yes ]; fi
