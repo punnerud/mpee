@@ -19,7 +19,8 @@ members = [
 # `cargo build --workspace` for everyone else. Build it on its own —
 # `cd crates/mpee-planet && cargo build --release` — after pointing that path
 # at your own MPEdb checkout. See crates/mpee-planet/README.md.
-exclude = ["crates/mpee-wasm", "crates/mpee-planet"]
+# crates/mpee has a library with the same name as mpee-capi's, so it is out too.
+exclude = ["crates/mpee", "crates/mpee-wasm", "crates/mpee-planet"]
 
 # Each subcrate also declares its own `[profile.release]`; cargo prefers
 # these workspace-root settings when the workspace is the build unit and

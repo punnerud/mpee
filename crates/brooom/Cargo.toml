@@ -4,6 +4,14 @@ version = "0.1.0"
 edition = "2021"
 description = "VRP solver in Rust — open alternative to Vroom"
 license = "MIT"
+repository = "https://github.com/punnerud/mpee"
+homepage = "https://punnerud.github.io/mpee/"
+readme = "README.md"
+rust-version = "1.88"
+keywords = ["vrp", "routing", "optimization", "logistics", "solver"]
+categories = ["algorithms", "science"]
+# What goes to crates.io: not benchmarks, their results or notes.
+include = ["/src", "/README.md", "/LICENSE", "/examples/custom_constraint.rs"]
 
 [lib]
 name = "brooom"
@@ -54,7 +62,7 @@ pyspell-python = ["pyspell", "dep:rustpython-parser"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-matcodec = { path = "../matcodec" }
+matcodec = { version = "0.1.0", path = "../matcodec" }
 clap = { version = "4", features = ["derive"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 thiserror = "1"

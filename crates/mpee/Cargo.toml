@@ -1,0 +1,30 @@
+# The engine as one crate. To publish, in this order (each needs those before it):
+#   cargo publish -p matcodec -p dijeng -p brooom     # in the root; Rust 1.90 or newer
+#   cd crates/mpee && cargo publish
+[package]
+name = "mpee"
+version = "0.10.0"
+edition = "2021"
+description = "Offline route calculations and optimization: road routing from OpenStreetMap and a vehicle routing solver"
+license = "MIT"
+repository = "https://github.com/punnerud/mpee"
+homepage = "https://punnerud.github.io/mpee/"
+readme = "README.md"
+rust-version = "1.88"
+keywords = ["routing", "vrp", "osm", "optimization", "logistics"]
+categories = ["algorithms", "science::geo"]
+# What goes to crates.io: not benchmarks, their results or notes.
+include = ["/src", "/README.md", "/LICENSE"]
+
+[dependencies]
+brooom = { version = "0.1.0", path = "../brooom", default-features = false }
+dijeng = { version = "0.1.0", path = "../dijeng", default-features = false }
+
+[features]
+default = ["native", "gpu"]
+# Maps from OpenStreetMap, and all cores. Leave it out for WebAssembly.
+native = ["dijeng/native", "brooom/parallel"]
+gpu = ["brooom/gpu"]
+# Travel times from an OSRM server, or from Google.
+osrm = ["brooom/osrm"]
+google = ["brooom/google"]
