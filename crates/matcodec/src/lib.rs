@@ -28,6 +28,10 @@
 //! Landmarks are picked by greedy pivot mining ([`pick_landmarks`]), which
 //! converges on the actual gateways when they exist.
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;

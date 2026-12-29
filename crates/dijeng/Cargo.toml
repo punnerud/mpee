@@ -2,6 +2,16 @@
 name = "dijeng"
 version = "0.1.0"
 edition = "2024"
+description = "Offline road routing from OpenStreetMap: contraction hierarchies, distance matrices and geocoding"
+license = "MIT"
+repository = "https://github.com/punnerud/mpee"
+homepage = "https://punnerud.github.io/mpee/"
+readme = "README.md"
+rust-version = "1.88"
+keywords = ["routing", "osm", "openstreetmap", "geocoding", "matrix"]
+categories = ["algorithms", "science::geo"]
+# What goes to crates.io: not benchmarks, their results or notes.
+include = ["/src/**/*.rs", "!/src/bin/**", "/profiles", "/README.md", "/LICENSE"]
 
 # Native deps are optional and behind the default `native` feature, so the
 # query + geocoding subset of the engine compiles to wasm32 with

@@ -52,6 +52,16 @@ jobs:
           pip install --no-index --find-links dist mpee
           python crates/mpee-py/tests/osrm_smoke.py monaco.osrm
           python crates/mpee-py/tests/times_smoke.py
+  crates:
+    # What goes to crates.io builds from the files that are in it. Nothing is published.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo package --locked -p matcodec -p dijeng -p brooom
+      - run: cargo test --release --locked --manifest-path crates/mpee/Cargo.toml
+        env:
+          CARGO_TARGET_DIR: target
   wasm:
     runs-on: ubuntu-latest
     steps:

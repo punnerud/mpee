@@ -3,6 +3,15 @@ name = "matcodec"
 version = "0.1.0"
 edition = "2021"
 description = "Lossless structural codec for travel-time/distance matrices: cluster + per-block min-plus rank-1 base + exact residual. Compresses N×N matrices with road-bottleneck structure; exact roundtrip (decompress == original)."
+license = "MIT"
+repository = "https://github.com/punnerud/mpee"
+homepage = "https://punnerud.github.io/mpee/"
+readme = "README.md"
+rust-version = "1.88"
+keywords = ["compression", "lossless", "matrix", "distance", "routing"]
+categories = ["compression", "science"]
+# What goes to crates.io: not benchmarks, their results or notes.
+include = ["/src", "/README.md", "/LICENSE"]
 
 [lib]
 name = "matcodec"
