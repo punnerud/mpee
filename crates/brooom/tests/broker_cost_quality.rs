@@ -62,7 +62,7 @@ fn make_world() -> (Vec<[f64; 2]>, Matrix) {
             durations[i * N + j] = (d / speed).round() as i32;
         }
     }
-    (coords, Matrix { n: N, durations, distances: Some(distances) })
+    (coords, Matrix::new(N, durations, Some(distances)))
 }
 
 /// A `CellSource` that serves the truth matrix and counts cells fetched.
@@ -242,7 +242,7 @@ impl ScaledSource {
         let durations: Vec<i32> =
             truth.durations.iter().map(|&d| (d as f64 * factor).round() as i32).collect();
         ScaledSource {
-            truth: Matrix { n: truth.n, durations, distances: truth.distances.clone() },
+            truth: Matrix::new(truth.n, durations, truth.distances.clone()),
         }
     }
 }

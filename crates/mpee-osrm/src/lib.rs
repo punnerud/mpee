@@ -19,6 +19,7 @@ mod route;
 mod steps;
 mod tile;
 pub mod tools;
+pub mod vehicles;
 
 use dijeng::places::Leg;
 use dijeng::routing::RoutingService;
@@ -140,6 +141,14 @@ impl From<Result<String, Error>> for Response {
     }
 }
 
+/// `/route/…?a=1&vehicle=height:4&b=2` → `/route/…?a=1&b=2` and `height:4`.
+fn split_vehicle(target: &str) -> Option<(String, &str)> {
+    let (path, query) = target.split_once('?')?;
+    let vehicle = query.split('&').find_map(|p| p.strip_prefix("vehicle="))?;
+    let rest: Vec<&str> = query.split('&').filter(|p| !p.starts_with("vehicle=")).collect();
+    Some((if rest.is_empty() { path.to_owned() } else { format!("{path}?{}", rest.join("&")) }, vehicle))
+}
+
 pub struct Engine {
     pub svc: RoutingService,
     /// The map without some classes of road, by `streets::flag`s.
@@ -150,6 +159,8 @@ pub struct Engine {
     checksum: u32,
     /// Learns travel times from reports, if so asked.
     pub live: Option<std::sync::Arc<live::Live>>,
+    /// Makes maps for vehicles described in requests, if so asked.
+    pub vehicles: Option<std::sync::Arc<vehicles::Vehicles>>,
 }
 
 impl Engine {
@@ -182,18 +193,42 @@ impl Engine {
             let p = st.position(st.ends[s].0);
             [p.0 as u32, p.1 as u32, st.ends[s].1, st.secs[s].0.to_bits()].into_iter().for_each(&mut mix);
         }
-        Engine { svc, without, limits, mode, checksum: h, live: None }
+        Engine { svc, without, limits, mode, checksum: h, live: None, vehicles: None }
     }
 
     /// Answer a URL (path and query, as in an HTTP request line).
     pub fn query(&self, target: &str) -> Response {
         let target = percent_decode(target);
+        let Some((target, vehicle)) = split_vehicle(&target) else { return self.answer(&target) };
+        let wanted = target.split(['?', '&']).find_map(|p| p.strip_prefix("exclude=")).unwrap_or("");
+        let exclude = streets::CLASSES.iter().filter(|c| wanted.split(',').any(|w| w == c.0)).map(|c| c.1).sum();
+        match self.for_vehicle(vehicle, exclude) {
+            Ok(engine) => engine.answer(&target),
+            Err(e) => Response::error(&e),
+        }
+    }
+
+    /// Lets requests describe their vehicle: `osm` is the file `map` was made
+    /// from. See [`vehicles`].
+    pub fn with_vehicles(&mut self, map: &str, osm: &str, named: &[String], at_most: usize) -> Result<(), String> {
+        let v = vehicles::Vehicles::new(map, osm, self.mode.name(), named, self.limits.clone(), at_most)?;
+        self.vehicles = Some(std::sync::Arc::new(v));
+        Ok(())
+    }
+
+    /// The map for a vehicle described as in [`vehicles`].
+    pub(crate) fn for_vehicle(&self, vehicle: &str, exclude: u16) -> Result<std::sync::Arc<Engine>, Error> {
+        let none = || Error::new("InvalidValue", format!("vehicle={vehicle}: this server has no maps for vehicles (--vehicles)"));
+        self.vehicles.as_ref().ok_or_else(none)?.engine(vehicle, exclude)
+    }
+
+    fn answer(&self, target: &str) -> Response {
         let malformed = || {
             let shown = target.replace('"', "\\\"");
             Error::new("InvalidUrl", format!("URL string malformed close to position 1: \"{shown}\""))
         };
         // /service/version/profile/query
-        let mut parts = target.strip_prefix('/').unwrap_or(&target).splitn(4, '/');
+        let mut parts = target.strip_prefix('/').unwrap_or(target).splitn(4, '/');
         let (Some(service), Some(version), Some(profile), Some(rest)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {

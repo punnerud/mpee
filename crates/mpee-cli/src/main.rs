@@ -774,6 +774,7 @@ fn cmd_solve(
     // 3. Collect every (lat, lon) referenced by the problem: vehicles first
     //    (so vehicle starts/ends land at indices 0..2V), then jobs (V..V+J).
     //    brooom-style JSON uses [lon, lat]; dijeng wants (lat, lon).
+    problem.check_profiles(&[])?;
     let (coords_latlon, vehicle_starts, vehicle_ends, job_indices) = collect_coords(&problem)?;
     let n_points = coords_latlon.len();
     eprintln!("[3/5] {} coords to snap", n_points);
@@ -836,11 +837,7 @@ fn cmd_solve(
             n_inf, durations.len(),
         );
     }
-    let matrix = brooom::Matrix {
-        n: n_points,
-        durations,
-        distances: Some(distances),
-    };
+    let matrix = brooom::Matrix::new(n_points, durations, Some(distances));
 
     // 6. Drop jobs whose nearest road snap landed on a fragment that can't
     //    reach the depot (or vice-versa). Without this, the solver still

@@ -26,6 +26,7 @@ pub struct Granular {
 
 impl Granular {
     pub fn build(matrix: &Matrix, k: usize) -> Self {
+        let matrix = &*matrix.least();
         let n = matrix.n;
         let k_eff = k.min(n.saturating_sub(1)).max(1);
         let mut near: Vec<u32> = vec![0u32; n * k_eff];
@@ -71,6 +72,7 @@ impl Granular {
     /// (matching PyVRP). The `prize` reward term is omitted — our default prize is
     /// a huge mandatory-sentinel that would swamp the metric.
     pub fn build_tw(matrix: &Matrix, k: usize, problem: &Problem) -> Self {
+        let matrix = &*matrix.least();
         const W_WAIT: f64 = 0.2;
         const W_WARP: f64 = 1.0;
         let n = matrix.n;

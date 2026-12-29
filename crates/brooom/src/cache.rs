@@ -31,7 +31,9 @@ pub fn fingerprint(problem: &Problem, flags: &[(&str, String)]) -> String {
     // positive), divide everything by it, round to integer. This makes
     // [[100, 200], [300, 400]] hash identically to [[1, 2], [3, 4]].
     let mut all_vals: Vec<i64> = Vec::new();
-    for (_profile, m) in problem.matrices.iter() {
+    let mut matrices: Vec<_> = problem.matrices.iter().collect();
+    matrices.sort_by_key(|m| m.0);
+    for (_profile, m) in matrices {
         for row in &m.durations {
             all_vals.extend(row.iter().copied());
         }

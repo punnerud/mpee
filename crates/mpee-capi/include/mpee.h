@@ -53,6 +53,13 @@ int mpee_join(const char *const *maps, size_t n, const char *map, char **error);
 mpee_t *mpee_open(const char *map, const mpee_limits_t *limits, char **error);
 void mpee_close(mpee_t *m);
 
+/* Let requests describe their vehicle, `vehicle=height:4,weight:18,hgv:true`,
+ * and vehicles in a plan do so in their `profile`. `pbf` is the file `map` was
+ * made from; a map for each kind of vehicle, `at_most` in all, is made beside
+ * it the first time it is asked for. To be called before `m` is used by more
+ * than one thread. 0 when done, -1 on error. */
+int mpee_vehicles(mpee_t *m, const char *map, const char *pbf, size_t at_most, char **error);
+
 /* Ask as over HTTP: every OSRM service with all its options, and MPEE's own
  * (isochrone, geocode, reverse, crossing). Returns the HTTP status: 200 or
  * 400. The body ends in a zero byte that `length` doesn't count. */

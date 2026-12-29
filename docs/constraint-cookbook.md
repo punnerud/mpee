@@ -30,6 +30,7 @@ Every recipe is backed by a conformance test under
 | Match jobs to capable vehicles | `skills` | [Skills](#skills) |
 | Move goods A→B on one vehicle | shipment `pickup`/`delivery` | [Pickup & delivery](#pickup--delivery) |
 | Collect only after delivering | backhaul (pickup-only job) | [Backhaul](#backhaul) |
+| Send lorries and vans by their own roads | vehicle `profile` | [Kinds of vehicles](#kinds-of-vehicles) |
 | Force a rest mid-shift | vehicle `breaks` | [Driver breaks](#driver-breaks) |
 | Order two stops on a route | `precedence` | [Precedence](#precedence) |
 | Make a stop optional | `prize` (finite) | [Optional jobs](#optional-jobs-prize-collecting) |
@@ -88,6 +89,25 @@ Proof: `tests/integration.rs::skills_route_to_correct_vehicle`.
 }
 ```
 Job 1 (needs skill 2) can only go on vehicle 2.
+
+## Kinds of vehicles
+Each vehicle goes by the travel times of its `profile`: here a lorry that needs longer, and
+that can't get to the second place at all (100000000: no road).
+```json
+{ "vehicles": [
+    {"id": 1, "profile": "lorry", "start_index": 0, "end_index": 0, "capacity": [90]},
+    {"id": 2, "profile": "van", "start_index": 0, "end_index": 0, "capacity": [30]}],
+  "jobs": [
+    {"id": 1, "location_index": 1, "delivery": [40]},
+    {"id": 2, "location_index": 2, "delivery": [5]}],
+  "matrices": {
+    "lorry": {"durations": [[0, 900, 100000000], [900, 0, 100000000], [100000000, 100000000, 0]]},
+    "van": {"durations": [[0, 600, 400], [600, 0, 500], [400, 500, 0]]}}}
+```
+Without `matrices`, `brooom --osrm-host "http://localhost:5000,lorry=http://localhost:5001"`
+asks a server for each kind, and [`osrm-routed --vehicles`](osrm.md#the-vehicle-in-the-request)
+makes the maps itself.
+*(tests/profiles.rs)*
 
 ## Pickup & delivery
 A shipment is a pickup+delivery pair served by one vehicle, pickup first.

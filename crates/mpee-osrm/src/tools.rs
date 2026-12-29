@@ -365,7 +365,7 @@ fn datastore(args: Vec<String>) -> Outcome {
 }
 
 fn routed(args: Vec<String>) -> Outcome {
-    let opts: [Opt; 24] = [
+    let opts: [Opt; 27] = [
         ("trial", ' ', false, "Quit after initialization"),
         ("ip", 'i', true, "IP address [0.0.0.0]"),
         ("port", 'p', true, "TCP/IP port [5000]"),
@@ -390,6 +390,9 @@ fn routed(args: Vec<String>) -> Outcome {
         ("live-speeds", ' ', true, "With --live: a CSV file from,to,speed (OSM node ids, km/h) of speeds now, read again when it changes"),
         ("live-from", ' ', true, "With --live: address or file of a road authority's DATEX II feed, with travel times or closed roads; may be repeated"),
         ("live-login", ' ', true, "File with 'host user password' on every line, for feeds that need it"),
+        ("vehicles", ' ', true, "The .osm.pbf the map was made from: lets requests say vehicle=height:4,weight:18,hgv:true, and makes a map for each kind"),
+        ("vehicle", ' ', true, "With --vehicles: a kind with a name, lorry=lorry.profile; may be repeated"),
+        ("max-vehicles", ' ', true, "With --vehicles: how many kinds to have maps for [8]"),
     ];
     let Some(mut a) = Args::parse("osrm-routed", "<base.osrm> [options]", &opts, args)? else { return Ok(()) };
     if let Some(b) = a.last("base").map(str::to_owned) {
@@ -425,6 +428,15 @@ fn routed(args: Vec<String>) -> Outcome {
     if a.has("trial") {
         println!("[info] trial run, quitting after successful initialization");
         return Ok(());
+    }
+    if let Some(osm) = a.last("vehicles") {
+        if note.is_some() {
+            return Err("--vehicles and --shared-memory don't go together".into());
+        }
+        let most = a.number("max-vehicles", 8)?;
+        engine.with_vehicles(&map, osm, a.all("vehicle"), most)?;
+    } else if a.last("vehicle").is_some() {
+        return Err("--vehicle needs --vehicles, the .osm.pbf to make maps from".into());
     }
     let live: u64 = a.number("live", 0)?;
     if live == 0 && a.last("live-speeds").is_some() {
@@ -463,7 +475,7 @@ fn learn(shared: &http::Shared, every: Duration) {
         let Some(live) = engine.live.clone() else { return };
         match live.rebuild(&engine) {
             Ok(None) => {}
-            Ok(Some(new)) => *shared.write().unwrap() = Arc::new(Engine { live: Some(live), ..new }),
+            Ok(Some(new)) => *shared.write().unwrap() = Arc::new(Engine { live: Some(live), vehicles: engine.vehicles.clone(), ..new }),
             Err(e) => eprintln!("[error] keeping the travel times in use: {e}"),
         }
     }

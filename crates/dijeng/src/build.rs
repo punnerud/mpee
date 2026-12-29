@@ -23,7 +23,7 @@ use crate::streets::{Net, Streets};
 /// 2: turn restrictions, access rules, realistic car speeds, `.addr`.
 /// 3: `.streets` (snap along roads, guidance), ferries.
 /// 4: same routes, but roads kept together in memory and a smaller hierarchy.
-const BUILD_VERSION: &str = "4";
+pub const BUILD_VERSION: &str = "4";
 
 /// Paths written (or reused) and graph size, returned by [`build_cache`].
 pub struct BuildResult {
@@ -415,6 +415,20 @@ pub fn extract(
         let _ = std::fs::remove_file(&csr_path);
     }
     write_map(parse, base, profile.mode().name(), elev_old, progress)
+}
+
+/// Without the progress it prints. What others print meanwhile is lost, too.
+pub fn quietly<T>(work: impl FnOnce() -> T) -> T {
+    let _silencer = StdoutSilencer::new(true);
+    work()
+}
+
+/// Remove a built map altogether.
+pub fn remove(map: &str) {
+    clear(map);
+    for ext in ["pp", "streets", "names", "addr", "elev"] {
+        let _ = std::fs::remove_file(format!("{map}.{ext}"));
+    }
 }
 
 /// Remove what was derived from an earlier build of the map.

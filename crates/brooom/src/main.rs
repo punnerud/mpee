@@ -73,7 +73,8 @@ struct Cli {
     #[arg(short = 'r', long, value_enum, default_value_t = RoutingEngine::Haversine)]
     routing: RoutingEngine,
 
-    /// OSRM host (required when --routing osrm).
+    /// OSRM host (required when --routing osrm). Vehicles with another `profile`
+    /// may have a server of their own: `http://a:5000,lorry=http://b:5000`.
     #[arg(long, default_value = "http://router.project-osrm.org")]
     osrm_host: String,
 

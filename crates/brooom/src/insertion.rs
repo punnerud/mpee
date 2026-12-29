@@ -514,7 +514,7 @@ pub fn solomon_i1_insertion(problem: &Problem, matrix: &Matrix, lambda: f64) -> 
         let mut min_d = i64::MAX;
         for v in &problem.vehicles {
             if let Some(loc) = v.start.as_ref().and_then(|l| l.index) {
-                let d = matrix.duration(loc, u_loc) as i64;
+                let d = matrix.of(v).duration(loc, u_loc) as i64;
                 if d < min_d { min_d = d; }
             }
         }
@@ -645,7 +645,7 @@ pub fn solomon_i1_full(
         let mut min_d = i64::MAX;
         for v in &problem.vehicles {
             if let Some(loc) = v.start.as_ref().and_then(|l| l.index) {
-                let d = matrix.duration(loc, u_loc) as i64;
+                let d = matrix.of(v).duration(loc, u_loc) as i64;
                 if d < min_d { min_d = d; }
             }
         }

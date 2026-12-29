@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --workspace --exclude mpee-py --locked
+      # Debug builds check what each move of the local search was thought to save.
+      - run: cargo test -p brooom --test profiles --locked moves_between
   osrm:
     # The tools, the C library and the Python module on a real map.
     runs-on: ubuntu-latest
@@ -39,7 +41,7 @@ jobs:
           target/release/osrm-contract monaco.osrm
           cc -Wall -Werror -Icrates/mpee-capi/include crates/mpee-capi/examples/smoke.c \
              -Ltarget/release -lmpee -Wl,-rpath,target/release -o smoke
-          ./smoke monaco.osrm
+          ./smoke monaco.osrm monaco.osm.pbf
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"

@@ -123,7 +123,7 @@ impl MatrixSource for GoogleDistanceMatrix {
                 k += 1;
             }
         }
-        Ok(Matrix { n, durations, distances: Some(distances) })
+        Ok(Matrix::new(n, durations, Some(distances)))
     }
 }
 

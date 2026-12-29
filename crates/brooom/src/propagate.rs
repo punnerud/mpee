@@ -101,12 +101,12 @@ pub fn tighten(problem: &mut Problem, matrix: &Matrix, soft: bool) -> Vec<Infeas
                 .or_else(|| v.end.as_ref().and_then(|l| l.index));
             let end_idx = v.end.as_ref().and_then(|l| l.index).or(start_idx);
             if let (Some(jidx), Some(si)) = (job_idx, start_idx) {
-                let e = vw.start + travel(matrix, si, jidx, v.speed_factor);
+                let e = vw.start + travel(matrix.of(v), si, jidx, v.speed_factor);
                 earliest = Some(earliest.map_or(e, |cur: i64| cur.min(e)));
             }
             if let (Some(jidx), Some(ei)) = (job_idx, end_idx) {
                 // Latest START so the vehicle can serve, then return by shift end.
-                let l = vw.end - travel(matrix, jidx, ei, v.speed_factor) - job_service;
+                let l = vw.end - travel(matrix.of(v), jidx, ei, v.speed_factor) - job_service;
                 latest = Some(latest.map_or(l, |cur: i64| cur.max(l)));
             }
         }

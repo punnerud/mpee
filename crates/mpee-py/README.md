@@ -309,6 +309,28 @@ print("unassigned:", plan["unassigned"])   # over-capacity / outside every windo
 `unassigned` (over capacity, outside all time windows, or no road to them) —
 it never invents an impossible route.
 
+### Lorries and vans in one plan
+
+Vehicles that take other roads get a map of their own, by their `profile`:
+
+```python
+van   = mpee.Router("norway.osm.pbf.pp", "norway.osm.pbf.ch")
+lorry = mpee.Router("lorry.osrm.pp", "lorry.osrm.ch")
+# Made by: mpee osrm-extract -p lorry.profile -o lorry.osrm norway.osm.pbf && mpee osrm-contract lorry.osrm
+plan  = van.solve(problem, profiles={"lorry": lorry})      # for {"id": 1, "profile": "lorry", ...}
+```
+
+Or let the vehicle be described on the spot, and the map be made the first time it is needed:
+
+```python
+from mpee import osrm
+engine = osrm.OSRM("norway.osrm", vehicles="norway.osm.pbf", vehicle_names={"lorry": "height:3.8,weight:18,hgv:true"})
+engine.Query("/route/v1/driving/10.75,59.91;5.32,60.39?vehicle=lorry,weight:40")
+engine.Optimize(problem)
+```
+
+What a vehicle can be described by is in [`docs/osrm.md`](https://github.com/punnerud/mpee/blob/main/docs/osrm.md#the-vehicle-in-the-request).
+
 ### Travel times from another service
 
 `mpee.solve` plans without a map of your own. The travel times come from Google,

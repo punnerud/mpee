@@ -100,6 +100,11 @@ def main():
     fails("mine", KeyError, few, lambda o, d: {}["mine"])
     fails("no matrix", RuntimeError, few)
 
+    two = json.loads(json.dumps(few))
+    two["vehicles"] = [dict(two["vehicles"][0], id=i, profile=p) for i, p in ((1, "lorry"), (2, "van"))]
+    fails("different profiles", RuntimeError, two, f)
+    assert not mpee.solve(two, "osrm", url=f"{url},lorry={url}", time_limit=0.3)["unassigned"]
+
     own = {"vehicles": [{"id": 1, "start_index": 0, "end_index": 0}], "jobs": [{"id": 1, "location_index": 1}],
            "matrices": {"car": {"durations": [[0, 5], [7, 0]]}}}
     assert mpee.solve(own, time_limit=0.2)["summary"]["duration"] == 12

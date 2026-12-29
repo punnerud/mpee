@@ -400,6 +400,19 @@ impl Problem {
         Ok(())
     }
 
+    /// For callers with one table for all: whether that is what the vehicles
+    /// ask for. `known` are the profiles there is something of their own for.
+    pub fn check_profiles(&self, known: &[&str]) -> Result<()> {
+        let mut others: Vec<&str> =
+            self.vehicles.iter().map(|v| v.profile.as_str()).filter(|p| !known.contains(p)).collect();
+        others.sort_unstable();
+        others.dedup();
+        if others.len() < 2 {
+            return Ok(());
+        }
+        Err(Error::Invalid(format!("the vehicles have different profiles ({}), and this is a map for one", others.join(", "))))
+    }
+
     /// Capacity dimensionality, taken as the max non-empty length seen.
     pub fn capacity_dim(&self) -> usize {
         self.vehicles

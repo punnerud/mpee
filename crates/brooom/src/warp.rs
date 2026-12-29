@@ -213,6 +213,7 @@ impl RouteWarp {
         if n == 0 {
             return false;
         }
+        let matrix = matrix.of(veh);
         let speed = veh.speed_factor.max(0.01);
         let vw = veh.time_window();
         let start_idx = veh

@@ -79,18 +79,127 @@ pub fn hgs_applicable(problem: &Problem) -> bool {
     if problem.vehicles.iter().any(|v| !v.breaks.is_empty()) {
         return false;
     }
-    // Homogeneous fleet: identical capacity + time window so a single Split cost
-    // model is exact (any vehicle can host any route at the same cost).
+    alike(problem) || kinds(problem).len() <= MOST_KINDS
+}
+
+/// Whether one Split cost model does for the whole fleet: identical capacity
+/// and time window, so any vehicle can host any route at the same cost.
+fn alike(problem: &Problem) -> bool {
     let v0 = &problem.vehicles[0];
     let cap0 = &v0.capacity;
     let tw0 = v0.time_window();
     problem.vehicles.iter().all(|v| {
         v.capacity == *cap0
+            && v.profile == v0.profile
             && v.time_window().start == tw0.start
             && v.time_window().end == tw0.end
             && v.breaks.is_empty()
             && !v.is_multi_trip()
     })
+}
+
+/// With more kinds of vehicles than this, Split has too much to choose from.
+const MOST_KINDS: usize = 8;
+
+/// The vehicles, by index, grouped so that those in a group are alike in all
+/// that matters to a route.
+fn kinds(problem: &Problem) -> Vec<Vec<usize>> {
+    // Where a job names its vehicles, no two of those are alike.
+    let mut named: Vec<u64> = problem.jobs.iter().filter_map(|j| j.allowed_vehicles.as_ref()).flatten().copied().collect();
+    named.sort_unstable();
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, v) in problem.vehicles.iter().enumerate() {
+        let mut v = v.clone();
+        if named.binary_search(&v.id).is_err() {
+            v.id = 0;
+        }
+        v.description = None;
+        let key = serde_json::to_string(&v).unwrap_or_else(|_| i.to_string());
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.1.push(i),
+            None => groups.push((key, vec![i])),
+        }
+    }
+    groups.into_iter().map(|g| g.1).collect()
+}
+
+/// The kinds of vehicles if there is more than one to tell apart.
+fn mixed(problem: &Problem) -> Option<Vec<Vec<usize>>> {
+    (!alike(problem)).then(|| kinds(problem))
+}
+
+/// Split for a fleet of several kinds: each route also gets a kind, of which
+/// there are only so many. The cheapest few ways to serve the first `j`
+/// customers are kept, so the plan is good rather than the best there is.
+fn split_mixed(tour: &[usize], problem: &Problem, matrix: &Matrix, kinds: &[Vec<usize>]) -> Option<Solution> {
+    const KEPT: usize = 6;
+    #[derive(Clone)]
+    struct Way {
+        cost: f64,
+        used: [u32; MOST_KINDS],
+        /// Where its last route began, which way was gone there, and the kind.
+        from: (usize, usize, usize),
+    }
+    let n = tour.len();
+    let fast = split_fast_eligible(problem);
+    let mut ways: Vec<Vec<Way>> = vec![Vec::new(); n + 1];
+    ways[0].push(Way { cost: 0.0, used: [0; MOST_KINDS], from: (0, 0, 0) });
+    let mut walks: Vec<SegWalk> = kinds.iter().map(|k| SegWalk::new(problem, matrix, &problem.vehicles[k[0]])).collect();
+    let mut seg: Vec<TaskRef> = Vec::new();
+    for i in 0..n {
+        let (done, ahead) = ways.split_at_mut(i + 1);
+        let here = &done[i];
+        for (k, members) in kinds.iter().enumerate() {
+            if here.iter().all(|w| w.used[k] as usize >= members.len()) {
+                continue;
+            }
+            walks[k].reset();
+            seg.clear();
+            for j in i + 1..=n {
+                let cost = if fast {
+                    if !walks[k].append(tour[j - 1]) {
+                        break;
+                    }
+                    walks[k].close()
+                } else {
+                    seg.push(TaskRef::Job(tour[j - 1]));
+                    evaluate_route(problem, matrix, &problem.vehicles[members[0]], &seg).ok().map(|m| m.cost)
+                };
+                let Some(cost) = cost else { break };
+                let there = &mut ahead[j - i - 1];
+                for (w, way) in here.iter().enumerate().filter(|(_, w)| (w.used[k] as usize) < members.len()) {
+                    let cost = way.cost + cost;
+                    if there.len() == KEPT && cost >= there[KEPT - 1].cost {
+                        continue;
+                    }
+                    let mut used = way.used;
+                    used[k] += 1;
+                    // No better than one that leaves as many of every kind.
+                    if there.iter().any(|t| t.cost <= cost && (0..kinds.len()).all(|x| t.used[x] <= used[x])) {
+                        continue;
+                    }
+                    there.retain(|t| t.cost < cost || (0..kinds.len()).any(|x| t.used[x] < used[x]));
+                    let at = there.partition_point(|t| t.cost <= cost);
+                    there.insert(at, Way { cost, used, from: (i, w, k) });
+                    there.truncate(KEPT);
+                }
+            }
+        }
+    }
+    let mut free: Vec<std::slice::Iter<usize>> = kinds.iter().map(|k| k.iter()).collect();
+    let mut sol = Solution::default();
+    let (mut j, mut w) = (n, 0);
+    while j > 0 {
+        let (i, before, k) = ways[j].get(w)?.from;
+        let steps: Vec<TaskRef> = tour[i..j].iter().map(|&t| TaskRef::Job(t)).collect();
+        let vehicle_idx = *free[k].next()?;
+        let metrics = evaluate_route(problem, matrix, &problem.vehicles[vehicle_idx], &steps).ok()?;
+        sol.routes.push(Route { vehicle_idx, steps, metrics });
+        (j, w) = (i, before);
+    }
+    sol.routes.sort_by_key(|r| r.vehicle_idx);
+    sol.recompute_summary(problem);
+    Some(sol)
 }
 
 /// Flatten a solution into a giant tour: the job indices visited, route after
@@ -145,6 +254,13 @@ pub fn solution_to_giant_tour(sol: &Solution, problem: &Problem) -> Vec<usize> {
 /// Returns `None` if no feasible partition exists within the fleet size, or if
 /// the optimal partition needs more routes than vehicles available.
 pub fn split(tour: &[usize], problem: &Problem, matrix: &Matrix) -> Option<Solution> {
+    split_for(tour, problem, matrix, mixed(problem).as_deref())
+}
+
+fn split_for(tour: &[usize], problem: &Problem, matrix: &Matrix, kinds: Option<&[Vec<usize>]>) -> Option<Solution> {
+    if let Some(kinds) = kinds {
+        return split_mixed(tour, problem, matrix, kinds);
+    }
     let use_fast = split_fast_eligible(problem)
         && std::env::var("BROOOM_NO_FAST_SPLIT").is_err();
     split_with_engine(tour, problem, matrix, use_fast)
@@ -179,7 +295,7 @@ fn split_with_engine(
         return Some(Solution::default());
     }
     let fleet = problem.vehicles.len();
-    let veh = &problem.vehicles[0]; // homogeneous (gated by hgs_applicable)
+    let veh = &problem.vehicles[0]; // all alike, see `split_for`
 
     const INF: f64 = f64::INFINITY;
     let mut dp = vec![INF; n + 1];
@@ -322,7 +438,7 @@ impl<'a> SegWalk<'a> {
         let vw = veh.time_window();
         Self {
             problem,
-            matrix,
+            matrix: matrix.of(veh),
             veh,
             dim,
             speed: veh.speed_factor.max(0.01),
@@ -554,6 +670,82 @@ pub fn order_crossover(pa: &[usize], pb: &[usize], rng: &mut ChaCha8Rng) -> Vec<
 // by side gives the population the CVRP-style reshuffle AND the VRPTW-style
 // structure exchange.
 
+/// Give each route the kind of vehicle that suits it: to one that stands free,
+/// or by two routes changing vehicles, as long as that is cheaper. The stops of
+/// the routes that changed.
+fn rehost(problem: &Problem, matrix: &Matrix, kinds: &[Vec<usize>], sol: &mut Solution) -> HashSet<TaskRef> {
+    let of = |v: usize| kinds.iter().position(|k| k.contains(&v)).unwrap_or(0);
+    // Each route's cost on each kind, if it can be driven.
+    let costs: Vec<Vec<Option<crate::solution::RouteMetrics>>> = sol
+        .routes
+        .iter()
+        .map(|r| kinds.iter().map(|k| evaluate_route(problem, matrix, &problem.vehicles[k[0]], &r.steps).ok()).collect())
+        .collect();
+    let mut on: Vec<usize> = sol.routes.iter().map(|r| of(r.vehicle_idx)).collect();
+    let cost = |r: usize, k: usize| costs[r][k].as_ref().map_or(f64::INFINITY, |m| m.cost);
+    if (0..on.len()).any(|r| costs[r][on[r]].is_none()) {
+        return HashSet::new();
+    }
+    let mut free: Vec<Vec<usize>> =
+        kinds.iter().map(|k| k.iter().copied().filter(|v| sol.routes.iter().all(|r| r.vehicle_idx != *v)).collect()).collect();
+    let mut moved = vec![false; on.len()];
+    loop {
+        let mut best = (-1e-6, 0, 0, None);
+        for a in 0..on.len() {
+            for (k, _) in free.iter().enumerate().filter(|(k, f)| *k != on[a] && !f.is_empty()) {
+                let d = cost(a, k) - cost(a, on[a]);
+                if d < best.0 {
+                    best = (d, a, k, None);
+                }
+            }
+            for b in (0..a).filter(|&b| on[b] != on[a]) {
+                let d = cost(a, on[b]) + cost(b, on[a]) - cost(a, on[a]) - cost(b, on[b]);
+                if d < best.0 {
+                    best = (d, a, on[b], Some(b));
+                }
+            }
+        }
+        let (_, a, k, other) = best;
+        if best.0 >= -1e-6 {
+            break;
+        }
+        let had = sol.routes[a].vehicle_idx;
+        match other {
+            Some(b) => {
+                sol.routes[a].vehicle_idx = sol.routes[b].vehicle_idx;
+                sol.routes[b].vehicle_idx = had;
+                on[b] = on[a];
+                moved[b] = true;
+            }
+            None => {
+                sol.routes[a].vehicle_idx = free[k].pop().expect("one is free");
+                free[on[a]].push(had);
+            }
+        }
+        on[a] = k;
+        moved[a] = true;
+    }
+    let mut stops = HashSet::new();
+    for r in (0..on.len()).filter(|&r| moved[r]) {
+        sol.routes[r].metrics = costs[r][on[r]].clone().expect("it can be driven");
+        stops.extend(sol.routes[r].steps.iter().copied());
+    }
+    if !stops.is_empty() {
+        sol.recompute_summary(problem);
+    }
+    stops
+}
+
+/// The vehicle not taken that drives this route for least.
+fn cheapest_free(problem: &Problem, matrix: &Matrix, kinds: &[Vec<usize>], taken: &[bool], steps: &[TaskRef]) -> Option<usize> {
+    kinds
+        .iter()
+        .filter_map(|k| k.iter().copied().find(|&v| !taken[v]))
+        .filter_map(|v| Some((v, evaluate_route(problem, matrix, &problem.vehicles[v], steps).ok()?.cost)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(v, _)| v)
+}
+
 /// Selective route exchange on two job-only solutions (the v1 HGS envelope).
 /// Returns `None` when the child cannot host every job within the fleet.
 fn srex_crossover(
@@ -561,6 +753,7 @@ fn srex_crossover(
     pb: &Solution,
     problem: &Problem,
     matrix: &Matrix,
+    kinds: Option<&[Vec<usize>]>,
     rng: &mut ChaCha8Rng,
 ) -> Option<Solution> {
     let na = pa.routes.len();
@@ -614,7 +807,7 @@ fn srex_crossover(
     // 4. Child = A's unselected routes + B's selected routes, deduped (first
     // occurrence wins, so A's preserved structures keep their jobs).
     let mut seen = vec![false; problem.jobs.len()];
-    let mut child_steps: Vec<Vec<TaskRef>> = Vec::with_capacity(na);
+    let mut child_steps: Vec<(usize, Vec<TaskRef>)> = Vec::with_capacity(na);
     for (i, r) in pa.routes.iter().enumerate() {
         if is_a_selected[i] {
             continue;
@@ -626,7 +819,7 @@ fn srex_crossover(
             .copied()
             .collect();
         if !steps.is_empty() {
-            child_steps.push(steps);
+            child_steps.push((r.vehicle_idx, steps));
         }
     }
     for &i in &b_selected {
@@ -637,20 +830,29 @@ fn srex_crossover(
             .copied()
             .collect();
         if !steps.is_empty() {
-            child_steps.push(steps);
+            child_steps.push((pb.routes[i].vehicle_idx, steps));
         }
     }
     if child_steps.len() > fleet {
         return None;
     }
 
-    // 5. Re-evaluate every child route on sequentially assigned vehicles
-    // (homogeneous fleet, gated by hgs_applicable). A deduped route can turn
+    // 5. Re-evaluate every child route on sequentially assigned vehicles or,
+    // where they differ, on the one it had, if that is free. A deduped route can turn
     // infeasible only via... it can't: removing stops keeps a feasible route
     // feasible in this envelope (capacity shrinks, arrivals only get earlier).
     // Still, the evaluator stays the authority — bail rather than trust that.
     let mut sol = Solution::default();
-    for (vehicle_idx, steps) in child_steps.into_iter().enumerate() {
+    let mut taken = vec![false; if kinds.is_some() { fleet } else { 0 }];
+    for (nth, (had, steps)) in child_steps.into_iter().enumerate() {
+        let vehicle_idx = match kinds {
+            Some(kinds) if taken[had] => cheapest_free(problem, matrix, kinds, &taken, &steps)?,
+            Some(_) => had,
+            None => nth,
+        };
+        if kinds.is_some() {
+            taken[vehicle_idx] = true;
+        }
         let veh = &problem.vehicles[vehicle_idx];
         let metrics = evaluate_route(problem, matrix, veh, &steps).ok()?;
         sol.routes.push(Route { vehicle_idx, steps, metrics });
@@ -713,12 +915,18 @@ fn srex_crossover(
                 sol.routes[ri].metrics = metrics;
             }
             None => {
-                let vehicle_idx = sol.routes.len();
+                let steps = vec![task];
+                let vehicle_idx = match kinds {
+                    Some(kinds) => cheapest_free(problem, matrix, kinds, &taken, &steps)?,
+                    None => sol.routes.len(),
+                };
                 if vehicle_idx >= fleet {
                     return None;
                 }
+                if kinds.is_some() {
+                    taken[vehicle_idx] = true;
+                }
                 let veh = &problem.vehicles[vehicle_idx];
-                let steps = vec![task];
                 let metrics = evaluate_route(problem, matrix, veh, &steps).ok()?;
                 sol.routes.push(Route { vehicle_idx, steps, metrics });
             }
@@ -965,6 +1173,8 @@ pub fn solve_genetic(
     if !hgs_applicable(problem) {
         return None;
     }
+    let kinds = mixed(problem);
+    let kinds = kinds.as_deref();
     // Force HARD mode for this island: education and Split must stay
     // hard-feasible. rayon reuses worker threads, so a prior ILS phase may have
     // left soft penalties armed on this thread — clear them or `evaluate_route`
@@ -1007,7 +1217,7 @@ pub fn solve_genetic(
     let mut push_educated = |pop: &mut Vec<Indiv>, mut sol: Solution, passes: usize| {
         // Normalise through Split (optimal partition of this ordering) then educate.
         let tour = solution_to_giant_tour(&sol, problem);
-        if let Some(s) = split(&tour, problem, matrix) {
+        if let Some(s) = split_for(&tour, problem, matrix, kinds) {
             sol = s;
         }
         local_search(problem, matrix, &mut sol, passes, granular);
@@ -1309,7 +1519,7 @@ pub fn solve_genetic(
                 Some(crate::solution::SoftWeights { tw: lam, load: lam, dur: lam }),
                 crate::solution::SoftMode::Warp,
             );
-            let child_opt = srex_crossover(&pop[pa].sol, &pb_sol, problem, matrix, &mut rng);
+            let child_opt = srex_crossover(&pop[pa].sol, &pb_sol, problem, matrix, kinds, &mut rng);
             let soft_child = child_opt.map(|mut c| {
                 let uns = srex_unsettled(&c, &pop[pa].sol, &pb_sol);
                 crate::local_search::local_search_seeded(
@@ -1388,10 +1598,10 @@ pub fn solve_genetic(
         let child_opt = if used_srex {
             // SREX keeps whole routes from both parents (no Split — the
             // partition IS the inherited structure).
-            srex_crossover(&pop[pa].sol, &pop[pb].sol, problem, matrix, &mut rng)
+            srex_crossover(&pop[pa].sol, &pop[pb].sol, problem, matrix, kinds, &mut rng)
         } else {
             let child_tour = order_crossover(&pop[pa].tour, &pop[pb].tour, &mut rng);
-            split(&child_tour, problem, matrix)
+            split_for(&child_tour, problem, matrix, kinds)
         };
         t_xover += t_x.elapsed().as_secs_f64();
         let Some(mut child) = child_opt else {
@@ -1408,6 +1618,14 @@ pub fn solve_genetic(
             crate::local_search::local_search_seeded(
                 problem, matrix, &mut child, edu_passes, granular, &uns,
             );
+            if let Some(kinds) = kinds {
+                let moved = rehost(problem, matrix, kinds, &mut child);
+                if !moved.is_empty() {
+                    crate::local_search::local_search_seeded(
+                        problem, matrix, &mut child, edu_passes, granular, &moved,
+                    );
+                }
+            }
             t_edu += t_e.elapsed().as_secs_f64();
         }
         let _ = used_srex;

@@ -302,6 +302,12 @@ impl<S: CellSource> BrokerMatrixSource<S> {
 }
 
 impl<S: CellSource> MatrixSource for BrokerMatrixSource<S> {
+    /// Whole, from the provider: what is bought and remembered is the first
+    /// profile's.
+    fn build_for(&self, profile: &str, coords: &[[f64; 2]]) -> Result<Option<Matrix>> {
+        self.inner.build_for(profile, coords)
+    }
+
     fn build(&self, coords: &[[f64; 2]]) -> Result<Matrix> {
         let n = coords.len();
         // Tiny problems, or Off mode: just buy everything.
@@ -455,7 +461,7 @@ impl<S: CellSource> MatrixSource for BrokerMatrixSource<S> {
             metric_ok,
             hotspots,
         };
-        Ok(Matrix { n, durations: dur, distances: dist })
+        Ok(Matrix::new(n, dur, dist))
     }
 }
 

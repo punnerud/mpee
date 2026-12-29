@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -41,7 +42,8 @@ def main():
         speeds = Path(tmp) / "speeds.csv"
         feed = Path(tmp) / "feed.xml"
         feed.write_text(datex(""))
-        live = ["--live", "2", "--live-speeds", str(speeds), "--live-from", str(feed)]
+        kinds = ["--vehicles", str(pbf), "--vehicle", "cart=top_speed:10", "--max-vehicles", "3"]
+        live = [*kinds, "--live", "2", "--live-speeds", str(speeds), "--live-from", str(feed)]
         args = ["--algorithm", "mld", "-i", "127.0.0.1", "-p", str(port), *live, str(osrm)]
         server = subprocess.Popen([BIN / "osrm-routed", *args])
         try:
@@ -122,6 +124,37 @@ def check(base, speeds, feed):
     }
     plan = ok("/optimize/v1/driving?time_limit=0.2", json.dumps(problem).encode())
     assert len(plan["routes"]) == 1 and not plan["unassigned"]
+
+    # Vehicles described in the request, each with a map of its own.
+    def slow(vehicle, path=f"/table/v1/driving/{A};{B};{C}?"):
+        return ok(f"{path}vehicle={urllib.parse.quote(vehicle)}")
+
+    cart = slow("top_speed:10")["durations"]
+    assert cart == slow("cart")["durations"], "the same said in two ways"
+    assert all(x > 1.5 * y for p, q in zip(cart, table["durations"]) for x, y in zip(p, q) if y), (cart, table)
+    assert ok(f"/table/v1/driving/{A};{B};{C}")["durations"] == table["durations"], "others are left alone"
+    road = ok(f"/route/v1/driving/{A};{C}?overview=full&geometries=geojson")["routes"][0]["geometry"]["coordinates"]
+    x, y = road[len(road) // 2]
+    area = " ".join(f"{x + dx:.6f} {y + dy:.6f}" for dx, dy in ((-2e-4, -2e-4), (2e-4, -2e-4), (2e-4, 2e-4), (-2e-4, 2e-4)))
+    around = slow(f"avoid:{area}", f"/route/v1/driving/{A};{C}?overview=full&geometries=geojson&")["routes"][0]
+    assert not any(abs(p[0] - x) < 2e-4 and abs(p[1] - y) < 2e-4 for p in around["geometry"]["coordinates"])
+    for vehicle, code in (("wheels:4", "InvalidValue"), ("cat", "InvalidValue")):
+        status, _, answer = ask(f"/route/v1/driving/{A};{B}?vehicle={vehicle}")
+        assert status == 400 and json.loads(answer)["code"] == code, answer
+    # In one plan, by its own times each.
+    problem["vehicles"] = [
+        {"id": 1, "start": places[0], "end": places[0], "max_tasks": 1, "profile": "cart"},
+        {"id": 2, "start": places[0], "end": places[0], "max_tasks": 1, "profile": "car"},
+    ]
+    plan = ok("/optimize/v1/driving?time_limit=0.2", json.dumps(problem).encode())
+    assert len(plan["routes"]) == 2 and not plan["unassigned"], plan
+    for r in plan["routes"]:
+        stop = next(s["location_index"] for s in r["steps"] if s["type"] == "job")
+        times = cart if r["vehicle"] == 1 else table["durations"]
+        assert abs(r["duration"] - times[0][stop] - times[stop][0]) < 2, (plan, times)
+    slow("top_speed:20")
+    status, _, answer = ask(f"/route/v1/driving/{A};{B}?vehicle=top_speed:30")
+    assert json.loads(answer)["code"] == "TooBig", answer
 
     # A vehicle that takes three times as long: the next hierarchy knows, though
     # there may be a way around.

@@ -293,7 +293,7 @@ impl Engine {
                 .map(|&d| if d.is_finite() { d.round().max(0.0) as i32 } else { i32::MAX / 2 })
                 .collect()
         };
-        let matrix = Matrix { n, durations: to_i(&durs_f), distances: Some(to_i(&dists_f)) };
+        let matrix = Matrix::new(n, to_i(&durs_f), Some(to_i(&dists_f)));
 
         // Shift cap as a vehicle time window [0, work_s]: the evaluator then
         // enforces driving + service + waiting + the return leg <= work_s.

@@ -45,6 +45,32 @@ def main(path):
     plan = Router(path + ".pp", path + ".ch").solve(json.dumps(problem), time_limit_s=0.2)
     assert [(s["type"], s["job_id"]) for s in plan["routes"][0]["stops"]] == [("pickup", 1), ("delivery", 2)]
     assert plan["unassigned_shipments"] == [{"pickup_id": 3, "delivery_id": 4}]
+    # Two kinds of vehicles in one plan, each on a map of its own.
+    kinds = osrm.OSRM(path, vehicles=path[: -len(".osrm")] + ".osm.pbf", vehicle_names={"cart": "top_speed:10"})
+    cart = kinds.Query("/table/v1/driving/%s,%s;%s,%s?vehicle=cart" % (*A, *B))["durations"]
+    assert cart[0][1] > 1.5 * table[0][1], (cart, table)
+    slow, profile = path[: -len(".osrm")] + "-cart.osrm", path + ".cart.profile"
+    with open(profile, "w") as f:
+        f.write("base = car\ntop_speed = 10\n")
+    for step in (["extract", "-p", profile, "-o", slow, path[: -len(".osrm")] + ".osm.pbf"], ["contract", slow]):
+        subprocess.run(["mpee", "osrm-" + step[0], *step[1:]], check=True, stdout=subprocess.DEVNULL)
+    two = {
+        "vehicles": [{"id": 1, "start": A, "end": A, "profile": "cart", "max_tasks": 1}, {"id": 2, "start": A, "end": A, "max_tasks": 1}],
+        "jobs": [{"id": 1, "location": B}, {"id": 2, "location": C}],
+    }
+    base = Router(path + ".pp", path + ".ch")
+    plan = base.solve(json.dumps(two), time_limit_s=0.2, profiles={"cart": Router(f"{slow}.pp", f"{slow}.ch")})
+    assert len(plan["routes"]) == 2
+    for r in plan["routes"]:
+        to = [B, C][r["stops"][0]["job_id"] - 1]
+        there = "/table/v1/driving/%s,%s;%s,%s" % (*A, *to) + ("?vehicle=cart" if r["vehicle_id"] == 1 else "")
+        times = kinds.Query(there)["durations"]
+        assert abs(r["duration_s"] - times[0][1] - times[1][0]) < 2, (plan, times)
+    try:
+        base.solve(json.dumps(two), time_limit_s=0.2)
+        raise AssertionError("one map for two kinds of vehicles")
+    except RuntimeError as e:
+        assert "different profiles" in str(e)
     assert engine.Isochrone(A, contours=[60])["features"]
     help_text = subprocess.run(["mpee", "osrm-routed", "--help"], capture_output=True, text=True, check=True).stdout
     assert "--max-table-size" in help_text

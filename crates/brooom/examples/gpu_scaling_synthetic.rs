@@ -72,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Using coord-mode (matrix would be {:.1} MB — bypassing for N≥12K)",
             mem_mb
         );
-        matrix = Matrix { n: n_loc, durations: Vec::new(), distances: None };
+        matrix = Matrix::new(n_loc, Vec::new(), None);
     } else {
         let t0 = Instant::now();
         println!("Building {}×{} matrix ({:.1} MB) ...", n_loc, n_loc, mem_mb);
@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         println!("Matrix built in {:?}", t0.elapsed());
-        matrix = Matrix { n: n_loc, durations, distances: None };
+        matrix = Matrix::new(n_loc, durations, None);
     }
 
     // 3. Build initial tours.

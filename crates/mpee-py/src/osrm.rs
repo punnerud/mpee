@@ -28,13 +28,20 @@ impl OsrmEngine {
         alternatives: i64,
         matching_radius: f64,
         default_radius: f64,
+        vehicles: &str,
+        named: Vec<String>,
+        max_vehicles: usize,
     ) -> PyResult<Self> {
         let limits =
             Limits { viaroute, trip, table, matching, nearest, alternatives, matching_radius, default_radius };
-        Engine::open(map, limits).map(OsrmEngine).map_err(|e| match e.kind() {
+        let mut engine = Engine::open(map, limits).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => PyFileNotFoundError::new_err(format!("{map}: {e}")),
             _ => PyRuntimeError::new_err(format!("{map}: {e}")),
-        })
+        })?;
+        if !vehicles.is_empty() {
+            engine.with_vehicles(map, vehicles, &named, max_vehicles).map_err(PyRuntimeError::new_err)?;
+        }
+        Ok(OsrmEngine(engine))
     }
 
     fn query<'py>(&self, py: Python<'py>, url: &str) -> Answer<'py> {
