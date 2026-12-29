@@ -376,7 +376,7 @@ plan = r.optimize(stops, vehicles=10,
 
     <div class="surf-panel" data-surf="rust">
       <p class="muted">Embed it — lowest latency, native constraint callbacks, compiles to WASM.</p>
-      <pre><code>// cargo add --git https://github.com/punnerud/mpee brooom
+      <pre><code>// cargo add brooom
 use brooom::solver::{solve, SolverConfig, ObjectiveMode, LexObjective};
 
 let cfg = SolverConfig {
@@ -825,13 +825,12 @@ python3 crates/brooom/benchmarks/gen_realmap.py --region sf --seed 11 --n 80 \
 
     <h3>Rust (native crates)</h3>
     <pre><code># in your Cargo.toml project
-# brooom: the VRP solver (constraints, objectives, soft-TW)
-cargo add --git https://github.com/punnerud/mpee brooom
-# dijeng: contraction-hierarchy routing + distance matrix
-cargo add --git https://github.com/punnerud/mpee dijeng</code></pre>
+cargo add mpee        # both, as mpee::brooom and mpee::dijeng
+# or one of them:
+cargo add brooom      # the VRP solver (constraints, objectives, soft-TW)
+cargo add dijeng      # contraction-hierarchy routing + distance matrix</code></pre>
     <p class="muted">
-      The crates are not on crates.io, so <code>--git</code> is needed. Rust 1.88
-      or newer.
+      Rust 1.88 or newer.
       Embed the engine directly — native constraint callbacks, no FFI, compiles
       to WASM. <code>brooom</code> is the solver; <code>dijeng</code> is the
       routing/matrix engine. See <a href="https://github.com/punnerud/mpee">the
@@ -840,7 +839,7 @@ cargo add --git https://github.com/punnerud/mpee dijeng</code></pre>
 
     <h3>The <code>brooom</code> solver: CLI &amp; HTTP API</h3>
     <pre><code># build the binary from source (Rust 1.88 or newer)
-cargo install --locked --git https://github.com/punnerud/mpee brooom
+cargo install --locked brooom
 brooom -i problem.json -o solution.json     # CLI solve
 brooom --serve 8088                          # HTTP API on :8088 (POST /solve)</code></pre>
     <p class="muted">
@@ -1157,7 +1156,7 @@ router.solve(problem_json, constraints=["sum(1 for j in route if j.fragile) &lt;
     <h3>Install &amp; build</h3>
     <pre><code>pip install mpee                              # Python 3.8+, wheels for macOS / Linux / Windows
 brew install punnerud/mpee/mpee               # or only the command line (Mac, Linux)
-cargo add --git https://github.com/punnerud/mpee brooom   # Rust 1.88+, not on crates.io
+cargo add mpee                                # Rust 1.88+ (or: brooom, dijeng)
 mpee download &lt;geofabrik/slug&gt;                # fetch an OSM .osm.pbf extract
 mpee build &lt;area.osm.pbf&gt; [car|bicycle|foot]  # → area.osm.pbf.pp + .ch + .names
 #   flags: --force (rebuild), --quiet (hush), --keep-csr (keep parse cache)</code></pre>
@@ -1254,7 +1253,7 @@ r.has_routing() -> bool      # routing available (a .ch was loaded)</code></pre>
     // The hero command pill reflects the selected surface (Stripe-style).
     var CMDS = {
       python: 'pip install mpee',
-      rust:   'cargo add --git https://github.com/punnerud/mpee brooom',
+      rust:   'cargo add mpee',
       api:    'brooom --serve 8088',
       cli:    'brooom -i problem.json -o solution.json',
       json:   'brooom -i problem.json   # problem.json has an "options" block'
