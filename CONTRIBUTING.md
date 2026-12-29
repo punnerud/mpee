@@ -33,3 +33,13 @@ Python package is built with `maturin develop --release` in `crates/mpee-py`.
 
 One thing at a time, with a test that fails without the change. If it touches
 speed or plan quality, say what you measured, before and after.
+
+## Releases
+
+```bash
+python3 scripts/version.py 0.11.0     # the Python package and the crates have one version
+```
+
+Commit and merge that, then tag `main` with `v0.11.0` and push the tag. The
+[workflow](.github/workflows/release.yml) publishes to PyPI and crates.io.
+Homebrew, apt and `install.sh` take the new version from PyPI.

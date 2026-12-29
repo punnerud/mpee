@@ -62,6 +62,21 @@ jobs:
       - run: cargo test --release --locked --manifest-path crates/mpee/Cargo.toml
         env:
           CARGO_TARGET_DIR: target
+  installer:
+    # install.sh, with what is on PyPI now.
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck install.sh
+        if: matrix.os == 'ubuntu-latest'
+      - run: |
+          cat install.sh | sh
+          curl -fsSL --retry 5 --retry-all-errors -o monaco.osm.pbf https://raw.githubusercontent.com/Project-OSRM/osrm-backend/v6.0.0/test/data/monaco.osm.pbf
+          ~/.local/bin/mpee build --quiet monaco.osm.pbf
+          ~/.local/bin/mpee route 43.7311,7.4197 43.7402,7.4270 --cache monaco.osm.pbf | grep distance
   wasm:
     runs-on: ubuntu-latest
     steps:
