@@ -66,7 +66,8 @@ jobs:
     # install.sh, with what is on PyPI now.
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        # Intel: the arm64 Macs are at times out of capacity.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
