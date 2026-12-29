@@ -66,16 +66,18 @@ the [Benchmark workflow](.github/workflows/benchmark.yml); see also
 |---|---|
 | 100 stops, 10 s | **level with PyVRP** 0.14.1: all 56 Solomon problems, −0.08 % on average with 4 threads (13 better, 32 equal, 11 worse; from −1.6 to +1.0 %) and +0.11 % with one, as PyVRP has (9 / 30 / 17; −1.2 to +2.7 %) |
 | 1,000 stops, 60 s | **ahead of PyVRP** in 5 of 5 made-up problems: 2.6 % on average with 4 threads, 2.9 % with one; with the settings of `mpee.Router` 2.5 and 2.2 %, and 7.0 and 6.1 % with 10 s. Earlier, on a laptop, 17 of 20 |
+| Lorries and vans together, 50 and 100 stops, 10 s | **level with PyVRP**: −0.2 % on average with one thread, as PyVRP has, and −0.6 % with all, over 6 made-up problems (from −2.8 to +2.3 %); each kind has its own travel times, and lorries can't get everywhere |
 | N = 50,000 | the **only** tested solver that converges on a laptop |
 | Inner loop | the *entire* local search (2-opt, relocate, swap-star, Or-opt, ILS-kick, regret-3) as **one GPU megakernel** — Metal on Mac, Vulkan/DX12 elsewhere; sub-ms per iteration |
 
 <sub>End-to-end on this machine: 2,000 jobs / 50 vehicles solved in ~2 min (matrix 0.32 s); 5,000 / 100 in ~9 min (matrix 4.10 s), both ≥99 % assigned. ([full benchmarks](crates/brooom/README.md))</sub>
 
-> **Independent validation welcome** ([how](CONTRIBUTING.md)). The two rows against
+> **Independent validation welcome** ([how](CONTRIBUTING.md)). The first two rows against
 > PyVRP are from [one of GitHub's machines](https://github.com/punnerud/mpee/actions/runs/52358336512)
 > (2026-12-28, 4 processors), where a [script](benchmarks/vrp/compare.py) checks
 > every plan and adds up its cost itself; anyone can run it again. One run per
-> problem. The other figures are measured on one Apple M3 Pro. Our
+> problem. The row on lorries and vans is from a laptop busy with other work
+> ([script](benchmarks/vrp/mixed.py)). The other figures are measured on one Apple M3 Pro. Our
 > added edge is the integrated single-engine stack, memory/scale, and speed. Every
 > benchmark is built to re-run on the same instances/budget through every solver —
 > see [`crates/brooom/benchmarks`](crates/brooom/benchmarks) (seeded real-map
@@ -161,6 +163,7 @@ guide. (Each recipe is backed by a conformance test, so it can't rot.)
 | **Backhaul** (linehaul served before backhaul) | ✅ | ⚠️ | ✅ | ⚠️ | ✅ |
 | **Driver breaks** (rest within a window) | ✅ | ✅ | ✅ | ❌ | ✅ |
 | Mixed fleet (per-vehicle speed / cost / capacity) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Own roads and travel times per kind of vehicle** (lorry and van in one plan) | ✅ from the map, or a matrix each | ✅ given a server or matrix each | ✅ given a matrix each | ✅ given a matrix each | ✅ given a matrix each |
 | Max route duration / distance / stops | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **Multi-depot** (distinct per-vehicle start/end) | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Prize-collecting / optional jobs (per-job prize) | ✅ | ⚠️ | ✅ | ✅ prizes | ✅ |
@@ -625,7 +628,8 @@ joining them takes 29 minutes and 5.1 GB.</sub>
 
 ## Lorries, and rules that depend on the time
 
-A map is made for one kind of vehicle. Its size and weight, and the time it
+A map is made for one kind of vehicle, and others can be asked for as you go
+([below](#several-kinds-of-vehicles)). Its size and weight, and the time it
 drives, go in a [`.profile` file](docs/profiles/):
 
 ```text
@@ -636,6 +640,8 @@ hgv = true          # a goods vehicle: roads closed to hgv are closed
 top_speed = 80      # km/h
 turn_delay = 7.5    # seconds the sharpest turn takes
 at = Tu 08:00       # rules for certain hours are as they are then
+avoid = 10.73 59.91 10.76 59.91 10.75 59.93   # stay out of this area: lon lat …
+block track         # nor use roads of this kind
 ```
 
 ```bash
@@ -648,6 +654,35 @@ turns. Whatever the file doesn't mention isn't checked, so a plain `car` map
 ignores them all. For a day with different rules in the morning and in the
 evening, make a map for each. Rules by date, season, sunrise or public holiday
 are not understood, and the plain tag holds instead.
+
+### Several kinds of vehicles
+
+Nobody has to make those maps beforehand. Given the OpenStreetMap file, the server
+lets each request describe its vehicle, in the words of a `.profile` file:
+
+```bash
+osrm-routed norway.osrm --vehicles norway.osm.pbf --vehicle lorry=lorry.profile
+curl "localhost:5000/route/v1/driving/10.75,59.91;5.32,60.39?vehicle=height:4.2,weight:40,hgv:true"
+curl "localhost:5000/table/v1/driving/10.75,59.91;5.32,60.39?vehicle=lorry,top_speed:70&exclude=toll"
+```
+
+The first request for a kind makes a map for it: about 5 s for Greater London and
+half a minute for Norway, during which other requests are answered as usual. From then
+on it is as fast as any map, N×N included, and gives exactly what a map built
+for that vehicle gives. The maps are kept on disk; `--max-vehicles` [8] says how many.
+
+In a plan, a vehicle's `profile` says the same, so lorries and vans share the stops, each
+by its own roads and times:
+
+```json
+{"vehicles": [{"id": 1, "profile": "lorry", "capacity": [90], "start": [10.75, 59.91]},
+              {"id": 2, "profile": "car", "capacity": [30], "start": [10.75, 59.91]}],
+ "jobs": [{"id": 1, "location": [10.79, 59.95], "delivery": [4]}]}
+```
+
+That goes for `/optimize` and `mpee_optimize`; from Python also with
+`router.solve(problem, profiles={"lorry": Router(...)})`. With tables of your own, give
+one per profile under `matrices`.
 
 ### What is not modelled
 

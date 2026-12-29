@@ -532,7 +532,7 @@ fn route_steps(
         .matrices
         .get(&veh.profile)
         .and_then(|p| crate::matrix::Matrix::from_provided(p).ok());
-    let matrix: Option<&crate::matrix::Matrix> = explicit_matrix.or(owned_matrix.as_ref());
+    let matrix: Option<&crate::matrix::Matrix> = explicit_matrix.map(|m| m.of(veh)).or(owned_matrix.as_ref());
 
     for (k, s) in r.steps.iter().enumerate() {
         // Multi-trip reload: travel back to the depot, reset the load to the

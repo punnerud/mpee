@@ -129,6 +129,7 @@ pub fn solve_route_exact(
         .and_then(|l| l.index)
         .unwrap_or(depot_start);
 
+    let matrix = matrix.of(vehicle);
     let speed = vehicle.speed_factor.max(0.01);
     let vw = vehicle.time_window();
     let cap = vehicle.capacity.first().copied().unwrap_or(i64::MAX);

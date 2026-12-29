@@ -452,6 +452,7 @@ fn evaluate_route_with_buf(
     }
 
     let vw = vehicle.time_window();
+    let matrix = matrix.of(vehicle);
     let speed = vehicle.speed_factor.max(0.01);
 
     let start_idx = vehicle
@@ -893,6 +894,7 @@ pub fn dimension_cumuls_for_route(
         return crate::dimension::DimensionCumuls::default();
     }
     let vw = vehicle.time_window();
+    let matrix = matrix.of(vehicle);
     let speed = vehicle.speed_factor.max(0.01);
     let start_idx = vehicle.start.as_ref().and_then(|l| l.index)
         .or_else(|| vehicle.end.as_ref().and_then(|l| l.index));

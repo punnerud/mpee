@@ -6,6 +6,7 @@
 //! - `/crossing/v1/driving/{street};{street}?near={lon},{lat}`
 //! - `/live/v1/report/driving/…`: see [`crate::live`]
 //! - `POST /optimize/v1/driving?time_limit=5` with a VROOM problem
+//! - any of them, and OSRM's own, with `vehicle=…`: see [`crate::vehicles`]
 
 use crate::json::Json;
 use crate::{Engine, Error, Response};
@@ -34,7 +35,21 @@ fn micro((lat, lon): (f32, f32)) -> (i32, i32) {
 /// The solver's view of the routing engine.
 struct Roads<'a>(&'a Engine);
 
+/// What vehicles are called that go by the map itself.
+const PLAIN: [&str; 12] = [
+    "", "car", "driving", "auto", "driving-car", "bicycle", "bike", "cycling", "foot", "walk", "walking", "pedestrian",
+];
+
 impl MatrixSource for Roads<'_> {
+    fn build_for(&self, profile: &str, coords: &[[f64; 2]]) -> brooom::Result<Option<Matrix>> {
+        let named = self.0.vehicles.as_ref().is_some_and(|v| v.is_named(profile));
+        if PLAIN.contains(&profile) && !named {
+            return Ok(None);
+        }
+        let engine = self.0.for_vehicle(profile, 0).map_err(|e| brooom::Error::Invalid(e.message))?;
+        Roads(&engine).build(coords).map(Some)
+    }
+
     fn build(&self, coords: &[[f64; 2]]) -> brooom::Result<Matrix> {
         let svc = &self.0.svc;
         let invalid = |s: String| brooom::Error::Invalid(s);
@@ -51,7 +66,7 @@ impl MatrixSource for Roads<'_> {
                 out[from * n..to * n].iter_mut().zip(block).for_each(|(o, &v)| *o = brooom::matrix::whole(v));
             }
         });
-        Ok(Matrix { n, durations, distances: Some(distances) })
+        Ok(Matrix::new(n, durations, Some(distances)))
     }
 }
 

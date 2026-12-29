@@ -320,6 +320,7 @@ fn solve_in_process(args: &Args, state: &Arc<RwLock<AppState>>) -> Result<()> {
 
     set_phase(state, "mmap", "mmap CH + PP caches", 0.10);
 
+    problem.check_profiles(&[])?;
     let (coords, vehicle_starts, vehicle_ends, job_indices) = collect_coords(&problem)?;
     let n_points = coords.len();
     set_phase(state, "snap", &format!("{} coords ready, building snap index", n_points), 0.15);
@@ -354,11 +355,7 @@ fn solve_in_process(args: &Args, state: &Arc<RwLock<AppState>>) -> Result<()> {
         0.30,
     );
 
-    let matrix = brooom::Matrix {
-        n: n_points,
-        durations,
-        distances: Some(distances),
-    };
+    let matrix = brooom::Matrix::new(n_points, durations, Some(distances));
 
     set_phase(state, "filter", "dropping jobs unreachable from depot", 0.32);
     let depot_idx = vehicle_starts.iter().copied().find_map(|x| x);

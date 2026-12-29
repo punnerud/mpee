@@ -37,6 +37,7 @@ static.
 
 | | HTTP | Python (`OSRM`) | C |
 |---|---|---|---|
+| Vehicle described in the request | `vehicle=height:4,weight:18,hgv:true` on any of them | `OSRM(…, vehicles="map.osm.pbf")` | `mpee_vehicles` |
 | Plan vehicles' routes (VROOM problem in, solution out) | `POST /optimize/v1/driving?time_limit=5` | `Optimize` | `mpee_optimize` |
 | Matrix that stays compressed, without loss | `/matrix/v1/driving/{coordinates}?annotations=duration` | `Matrix` | `mpee_matrix_pack`, `mpee_packed_row` |
 | Matrix bigger than memory, in blocks | – | `Router` ([mpee](../crates/mpee-py/)) | `mpee_matrix_stream` |
@@ -55,6 +56,26 @@ with `from,to,speed` on every line as for `--segment-speed-file` (OSM node ids, 
 0 for closed). It is read again when it changes, and holds until it changes again;
 what vehicles report comes on top. Fetch it with whatever you like, and put it in
 place in one go: `curl -so new.csv "$URL" && mv new.csv now.csv`.
+
+### The vehicle in the request
+
+`osrm-routed map.osrm --vehicles map.osm.pbf` adds `vehicle=` to every service. It takes
+what a [`.profile` file](profiles/) does, with `:` for `=` and `,` between:
+`height`, `width`, `length`, `weight`, `axleload`, `hgv`, `top_speed`, `at`, `turn_delay`,
+`avoid` (an area, spaces as `%20` in a URL: `avoid:10.73 59.91 10.76 59.91 10.75 59.93`), `block track`,
+`speed motorway:80` and so on; toll roads and ferries go as in OSRM, with `&exclude=toll`. `--vehicle lorry=lorry.profile` gives a kind a name, and
+`vehicle=lorry,height:4.2` changes something about it. What isn't mentioned is as for the
+map itself.
+
+- The first request for a kind waits while its map is made beside the first one; the
+  rest don't. The map is found again after a restart, and made anew if the
+  `.osm.pbf` or the file behind the name changes.
+- `--max-vehicles` [8] is how many kinds there may be maps for. The next one gets
+  `TooBig`, so nobody can fill the disk by asking.
+- In `/optimize`, a vehicle's `profile` is read the same way. `car`, `driving`, `bike`, `foot`
+  and the like mean the map itself.
+- Live traffic (`--live`) counts on the map itself only, not on these.
+- Not with `--shared-memory`.
 
 ### Traffic from road authorities
 

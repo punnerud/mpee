@@ -78,6 +78,7 @@ pub fn precompute(
     let dim = problem.capacity_dim().max(vehicle.capacity.len());
     let l = steps.len();
     let positions = l + 2;
+    let matrix = matrix.of(vehicle);
     let speed = vehicle.speed_factor.max(0.01);
 
     // Multi-trip routes (with a Reload) are not modelled by this O(1) probe;
@@ -397,6 +398,7 @@ pub fn try_insert_single(
     task: TaskRef,
 ) -> Option<Cost> {
     if !vehicle.has_skills(task.skills(problem)) { return None; }
+    let matrix = matrix.of(vehicle);
     let speed = vehicle.speed_factor.max(0.01);
     let job = task.description(problem);
     let task_loc = job.location.index?;
@@ -489,6 +491,7 @@ pub fn try_insert_single_with_shift(
     task: TaskRef,
 ) -> Option<(Cost, i64, i64)> {
     if !vehicle.has_skills(task.skills(problem)) { return None; }
+    let matrix = matrix.of(vehicle);
     let speed = vehicle.speed_factor.max(0.01);
     let job = task.description(problem);
     let task_loc = job.location.index?;
@@ -558,6 +561,7 @@ pub fn try_insert_pair(
     if pos_p == 0 || pos_d < pos_p { return None; }
     if !vehicle.has_skills(pickup.skills(problem)) { return None; }
 
+    let matrix = matrix.of(vehicle);
     let speed = vehicle.speed_factor.max(0.01);
     let pj = pickup.description(problem);
     let dj = delivery.description(problem);

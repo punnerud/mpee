@@ -228,6 +228,7 @@ fn bike_speed(highway: &str) -> f32 {
 /// weight = 18                 # tonnes; also axleload
 /// hgv = true                  # a goods vehicle: OSM's hgv=* holds
 /// at = Tu 08:00               # `:conditional` rules as they are then
+/// avoid = 10.73 59.91 10.75 59.91 10.74 59.92  # no road in this area (lon lat …)
 /// ferry_access = true         # keep the blocked roads that lead to a ferry
 /// addresses = false           # leave house numbers out of the map
 /// longest_detour = 60         # seconds to look for a way round a banned turn
@@ -266,6 +267,8 @@ pub struct CustomProfile {
     pub turn_delay: Option<f32>,
     /// Size, weight and the time the map is for.
     pub vehicle: crate::vehicle::Vehicle,
+    /// Areas to stay out of: corners as longitude, latitude.
+    pub avoid: Vec<Vec<(f64, f64)>>,
     /// Keep blocked roads that lead from a ferry to the nearest other road.
     pub ferry_access: bool,
     /// Leave house numbers out of the map.
@@ -292,6 +295,7 @@ impl std::fmt::Debug for CustomProfile {
             .field("longest_detour", &self.longest_detour)
             .field("turn_delay", &self.turn_delay)
             .field("vehicle", &self.vehicle)
+            .field("avoid", &self.avoid)
             .field("ferry_access", &self.ferry_access)
             .field("no_addresses", &self.no_addresses)
             .field("speed_fn", &self.speed_fn.as_ref().map(|_| "<fn>"))
@@ -365,6 +369,16 @@ impl CustomProfile {
                     let at = value.and_then(crate::vehicle::parse_at);
                     p.vehicle.at = Some(at.ok_or_else(|| err("at is a day and a time: `at = Tu 08:00`"))?);
                 }
+                ("avoid", None) => {
+                    let numbers = value.unwrap_or("").split_whitespace().map(|v| v.parse::<f64>().ok());
+                    let area: Option<Vec<f64>> = numbers.collect();
+                    let area: Vec<(f64, f64)> =
+                        area.filter(|a| a.len() % 2 == 0).unwrap_or_default().chunks(2).map(|c| (c[0], c[1])).collect();
+                    if area.len() < 3 || area.iter().any(|c| !(c.0.abs() <= 180.0 && c.1.abs() <= 90.0)) {
+                        return Err(err("avoid needs three corners or more: `avoid = lon lat lon lat lon lat`"));
+                    }
+                    p.avoid.push(area);
+                }
                 ("ferry_access", None) => {
                     p.ferry_access = match value {
                         Some("true") => true,
@@ -408,6 +422,10 @@ impl CustomProfile {
                 ("block", Some(class)) => {
                     if value.is_some() {
                         return Err(err("block takes no value"));
+                    }
+                    // These are not kinds of roads, and would block nothing.
+                    if ["toll", "ferry", "tunnel"].contains(&class) {
+                        return Err(err(&format!("block takes a kind of road; leave out {class}s with exclude={class} in the request")));
                     }
                     p.block.push(class.to_string());
                 }
@@ -486,6 +504,32 @@ impl CustomProfile {
     }
 }
 
+type Point = (f64, f64);
+
+/// Whether the line from `a` to `b` has a part in the area.
+fn touches(area: &[Point], a: Point, b: Point) -> bool {
+    // Most roads are far off.
+    let off = |of: fn(&Point) -> f64| {
+        let (low, high) = (of(&a).min(of(&b)), of(&a).max(of(&b)));
+        area.iter().all(|c| of(c) < low) || area.iter().all(|c| of(c) > high)
+    };
+    if off(|p| p.0) || off(|p| p.1) {
+        return false;
+    }
+    let side = |p: Point, q: Point, r: Point| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
+    let mut inside = false;
+    for (i, &p) in area.iter().enumerate() {
+        let q = area[(i + 1) % area.len()];
+        if side(p, q, a) * side(p, q, b) <= 0.0 && side(a, b, p) * side(a, b, q) <= 0.0 && (a != b) {
+            return true;
+        }
+        if (p.1 > a.1) != (q.1 > a.1) && a.0 < (q.0 - p.0) * (a.1 - p.1) / (q.1 - p.1) + p.0 {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 /// A routing profile argument: a builtin (`car`, `bicycle`, …) or a custom
 /// `.profile` file. Everything that builds a graph takes `impl Into<ProfileSpec>`,
 /// so existing `Profile::Car` call sites keep compiling.
@@ -524,6 +568,15 @@ impl ProfileSpec {
                 Some(CustomProfile { block: Vec::new(), ..(**c).clone() }.into())
             }
             _ => None,
+        }
+    }
+
+    /// Whether the road from `a` to `b` (longitude, latitude) touches an area
+    /// to avoid.
+    pub fn avoids(&self, a: (f64, f64), b: (f64, f64)) -> bool {
+        match self {
+            ProfileSpec::Custom(c) => c.avoid.iter().any(|area| touches(area, a, b)),
+            ProfileSpec::Builtin(_) => false,
         }
     }
 
@@ -663,6 +716,20 @@ pub fn class_speed_kmh(highway: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roads_through_an_area_are_known() {
+        let p: ProfileSpec = CustomProfile::parse("avoid = 0 0 2 0 2 2 1 1 0 2", "x").unwrap().into();
+        assert!(p.avoids((0.5, 0.5), (0.6, 0.5)), "within");
+        assert!(p.avoids((-1.0, 0.5), (3.0, 0.5)), "across");
+        assert!(p.avoids((-1.0, 0.5), (0.5, 0.5)), "into");
+        assert!(!p.avoids((0.9, 1.9), (1.1, 1.9)), "in the dent");
+        assert!(!p.avoids((3.0, 0.0), (3.0, 2.0)) && !p.avoids((-1.0, -0.1), (3.0, -0.1)), "beside");
+        assert!(!ProfileSpec::from(Profile::Car).avoids((0.5, 0.5), (0.6, 0.5)));
+        for bad in ["avoid = 1 2 3 4", "avoid = 1 2 3 4 5", "avoid = 0 0 1 95 2 2", "avoid"] {
+            assert!(CustomProfile::parse(bad, "x").is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn profile_names_roundtrip() {

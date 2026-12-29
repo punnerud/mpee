@@ -490,7 +490,7 @@ pub fn load_osm_routing_par<P: AsRef<Path>>(
 
     let addresses = resolve_addresses(addr_nodes, way_addrs, interp_ways, &places);
     println!("[osm] addresses: {} points (nodes + way centroids + interpolation)", addresses.len());
-    let mut parse = finalize_csr(ways, places, addresses, obstacles, restrictions, profile.longest_detour(), profile.turn_delay())?;
+    let mut parse = finalize_csr(ways, places, addresses, obstacles, restrictions, profile)?;
     parse.streets.data_version = data_version(path);
     Ok(parse)
 }
@@ -532,8 +532,7 @@ fn finalize_csr(
     addresses: Vec<AddrRec>,
     obstacles: Vec<(i64, Obstacle)>,
     restrictions: Vec<Restriction>,
-    longest_detour: f32,
-    turn_delay: Option<f32>,
+    profile: &ProfileSpec,
 ) -> std::io::Result<OsmParse> {
     use crate::names::NO_NAME;
     let t = std::time::Instant::now();
@@ -644,6 +643,10 @@ fn finalize_csr(
                 continue;
             }
             let (pa, pb) = (st.pos[a_idx as usize], st.pos[b_idx as usize]);
+            let lon_lat = |p: Pos| (p.1 as f64 / 1e6, p.0 as f64 / 1e6);
+            if profile.avoids(lon_lat(pa), lon_lat(pb)) {
+                continue;
+            }
             let dist_m = (streets::metres(pa, pb) as f32).max(1e-3);
             // Time to reach `to`, including the average wait if it is a signal.
             let wait = |to: i64| if signals.contains(&to) { SIGNAL_WAIT_S } else { 0.0 };
@@ -681,9 +684,9 @@ fn finalize_csr(
     let banned = banned_paths(&restrictions, &ways, &places);
     let n_roads = coords.len();
     st.left_hand = clockwise > counter;
-    let delay = turn_delay.map(|most| crate::turns::Delay { most, left_hand: st.left_hand, pos: &st.pos });
+    let delay = profile.turn_delay().map(|most| crate::turns::Delay { most, left_hand: st.left_hand, pos: &st.pos });
     let expanded =
-        crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned, longest_detour, delay.as_ref());
+        crate::turns::expand(n_roads, &edges, &local_only, &barriers, &banned, profile.longest_detour(), delay.as_ref());
     let edges = expanded.edges;
     st.base = expanded.base.clone().into();
     for &b in &expanded.base[n_roads..] {

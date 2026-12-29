@@ -1,5 +1,5 @@
 /* Uses both headers; exits with 0 when they agree with each other.
- *   cc smoke.c -I../include -L<target>/release -lmpee -o smoke && ./smoke map.osrm */
+ *   cc smoke.c -I../include -L<target>/release -lmpee -o smoke && ./smoke map.osrm [map.osm.pbf] */
 #include "mpee.h"
 #include "osrmc.h"
 #include <math.h>
@@ -18,7 +18,7 @@ static void waypoint(void *data, const char *name, float lon, float lat) {
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc == 2);
+    CHECK(argc == 2 || argc == 3);
     const double at[] = {7.41337, 43.72956, 7.41546, 43.73077, 7.41862, 43.73216};
     char *error = NULL, *body = NULL;
     CHECK(mpee_open("/no/such/map", NULL, &error) == NULL && error);
@@ -62,6 +62,19 @@ int main(int argc, char **argv) {
                         1, &body, NULL) == 200);
     CHECK(strstr(body, "\"unassigned\":[]") || strstr(body, "\"unassigned\":0"));
     mpee_free(body);
+
+    /* Vehicles described in the request need the file the map was made from. */
+    const char *there = "/table/v1/driving/7.41337,43.72956;7.41546,43.73077?vehicle=top_speed:10";
+    CHECK(mpee_query(m, there, &body, NULL) == 400);
+    mpee_free(body);
+    CHECK(mpee_vehicles(m, argv[1], "/no/such/file", 2, &error) == -1 && error);
+    mpee_free(error);
+    error = NULL;
+    if (argc == 3) {
+        CHECK(mpee_vehicles(m, argv[1], argv[2], 2, &error) == 0);
+        CHECK(mpee_query(m, there, &body, NULL) == 200 && strstr(body, "\"code\":\"Ok\""));
+        mpee_free(body);
+    }
     mpee_close(m);
 
     /* A map joined with itself is that map. */

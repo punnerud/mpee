@@ -386,6 +386,11 @@ class EngineConfig:
         "algorithm": "CH",
         "verbosity": "",
         "dataset_name": "",
+        # Not OSRM's. The .osm.pbf the map was made from: lets requests describe
+        # their vehicle, and makes a map for each kind the first time.
+        "vehicles": "",
+        "vehicle_names": {},
+        "max_vehicles": 8,
     }
 
     def __init__(self, **kwargs):
@@ -445,6 +450,9 @@ class OSRM:
                 config.max_alternatives,
                 config.max_radius_map_matching,
                 config.default_radius,
+                config.vehicles,
+                ["%s=%s" % v for v in config.vehicle_names.items()],
+                config.max_vehicles,
             )
         except FileNotFoundError as e:
             raise RuntimeError(wrong) from e

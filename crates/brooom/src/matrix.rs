@@ -13,7 +13,7 @@
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::problem::{Idx, Problem, ProvidedMatrix, Time};
+use crate::problem::{Idx, Problem, ProvidedMatrix, Time, Vehicle};
 
 /// Dense routing matrix.
 ///
@@ -29,9 +29,44 @@ pub struct Matrix {
     pub durations: Vec<i32>,
     /// Optional distances in meters. Same layout.
     pub distances: Option<Vec<i32>>,
+    /// Tables of the vehicles that don't share this one, by their `profile`.
+    /// Empty when all vehicles travel alike.
+    pub others: Vec<(String, Matrix)>,
 }
 
 impl Matrix {
+    /// One table for every vehicle.
+    pub fn new(n: usize, durations: Vec<i32>, distances: Option<Vec<i32>>) -> Self {
+        Self { n, durations, distances, others: Vec::new() }
+    }
+
+    /// The table that holds for a vehicle: a lorry may need another way, or
+    /// have none. Whatever a vehicle's times are read from goes through here.
+    #[inline]
+    pub fn of(&self, vehicle: &Vehicle) -> &Matrix {
+        if self.others.is_empty() {
+            return self;
+        }
+        self.others.iter().find(|o| o.0 == vehicle.profile).map_or(self, |o| &o.1)
+    }
+
+    /// The shortest any of the vehicles takes, for what is asked before a
+    /// vehicle is chosen, such as which stops are near each other.
+    pub fn least(&self) -> std::borrow::Cow<'_, Matrix> {
+        use std::borrow::Cow;
+        if self.others.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let mut least = Matrix::new(self.n, self.durations.clone(), self.distances.clone());
+        for (_, m) in &self.others {
+            least.durations.iter_mut().zip(&m.durations).for_each(|(a, &b)| *a = (*a).min(b));
+            if let (Some(all), Some(own)) = (&mut least.distances, &m.distances) {
+                all.iter_mut().zip(own).for_each(|(a, &b)| *a = (*a).min(b));
+            }
+        }
+        Cow::Owned(least)
+    }
+
     #[inline]
     pub fn duration(&self, i: Idx, j: Idx) -> Time {
         self.durations[i * self.n + j] as Time
@@ -68,7 +103,7 @@ impl Matrix {
         } else {
             None
         };
-        Ok(Self { n, durations, distances })
+        Ok(Self::new(n, durations, distances))
     }
 }
 
@@ -90,6 +125,12 @@ fn narrow_i32(v: i64) -> i32 {
 /// Anything that can build a `Matrix` from a list of coordinates.
 pub trait MatrixSource: Send + Sync {
     fn build(&self, coords: &[[f64; 2]]) -> Result<Matrix>;
+
+    /// The same for vehicles of a `profile`, asked for when a problem has more
+    /// than one. `None`: all travel alike here, as they do in a straight line.
+    fn build_for(&self, _profile: &str, _coords: &[[f64; 2]]) -> Result<Option<Matrix>> {
+        Ok(None)
+    }
 }
 
 /// A subset of matrix cells to fetch — origin/destination index pairs. The
@@ -125,6 +166,9 @@ impl CellSource for HaversineMatrix {}
 impl MatrixSource for Box<dyn CellSource> {
     fn build(&self, coords: &[[f64; 2]]) -> Result<Matrix> {
         (**self).build(coords)
+    }
+    fn build_for(&self, profile: &str, coords: &[[f64; 2]]) -> Result<Option<Matrix>> {
+        (**self).build_for(profile, coords)
     }
 }
 impl CellSource for Box<dyn CellSource> {
@@ -197,7 +241,7 @@ impl OsrmClient {
             let dst_idx = (1..=chunk.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(";");
             let url = format!(
                 "{}/table/v1/{}/{}?annotations=duration,distance&sources=0&destinations={}",
-                self.host.trim_end_matches('/'),
+                self.host_for("").trim_end_matches('/'),
                 self.profile,
                 cs,
                 dst_idx
@@ -277,7 +321,7 @@ impl MatrixSource for HaversineMatrix {
                 durations[i * n + j] = narrow_i32((d / self.speed_mps).round() as i64);
             }
         }
-        Ok(Matrix { n, durations, distances: Some(distances) })
+        Ok(Matrix::new(n, durations, Some(distances)))
     }
 }
 
@@ -305,6 +349,8 @@ pub fn haversine_m(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// demo server at `https://router.project-osrm.org` or any self-hosted OSRM.
 #[derive(Debug, Clone)]
 pub struct OsrmClient {
+    /// One address, or a list with servers for vehicles of their own profile:
+    /// `http://127.0.0.1:5000,lorry=http://127.0.0.1:5001`.
     pub host: String,
     pub profile: String,
 }
@@ -313,6 +359,20 @@ pub struct OsrmClient {
 impl OsrmClient {
     pub fn new(host: impl Into<String>, profile: impl Into<String>) -> Self {
         Self { host: host.into(), profile: profile.into() }
+    }
+
+    /// The server for the vehicles of a `profile`; "" for the one that serves
+    /// whoever isn't mentioned.
+    fn server(&self, profile: &str) -> Option<&str> {
+        let mut servers = self.host.split(',').map(|s| match s.split_once('=') {
+            Some((name, url)) if !name.contains('/') => (name.trim(), url.trim()),
+            _ => ("", s.trim()),
+        });
+        servers.find(|s| s.0 == profile).map(|s| s.1)
+    }
+
+    fn host_for(&self, profile: &str) -> &str {
+        self.server(profile).or(self.server("")).unwrap_or_default()
     }
 }
 
@@ -330,10 +390,15 @@ struct TableResp {
 
 #[cfg(feature = "osrm")]
 impl MatrixSource for OsrmClient {
+    fn build_for(&self, profile: &str, coords: &[[f64; 2]]) -> Result<Option<Matrix>> {
+        let Some(host) = self.server(profile).filter(|_| !profile.is_empty()) else { return Ok(None) };
+        OsrmClient::new(host, profile).build(coords).map(Some)
+    }
+
     fn build(&self, coords: &[[f64; 2]]) -> Result<Matrix> {
         let n = coords.len();
         if n == 0 {
-            return Ok(Matrix { n: 0, durations: vec![], distances: Some(vec![]) });
+            return Ok(Matrix::new(0, vec![], Some(vec![])));
         }
         let coord_str = coords
             .iter()
@@ -342,7 +407,7 @@ impl MatrixSource for OsrmClient {
             .join(";");
         let url = format!(
             "{}/table/v1/{}/{}?annotations=duration,distance",
-            self.host.trim_end_matches('/'),
+            self.host_for("").trim_end_matches('/'),
             self.profile,
             coord_str
         );
@@ -383,7 +448,7 @@ impl MatrixSource for OsrmClient {
                 })
                 .collect::<Vec<i32>>()
         });
-        Ok(Matrix { n, durations, distances })
+        Ok(Matrix::new(n, durations, distances))
     }
 }
 

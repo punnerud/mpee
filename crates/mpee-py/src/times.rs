@@ -65,6 +65,15 @@ enum From<'a> {
 }
 
 impl MatrixSource for Source<'_> {
+    fn build_for(&self, profile: &str, coords: &[[f64; 2]]) -> brooom::Result<Option<Matrix>> {
+        let From::Osrm(o) = &self.from else { return Ok(None) };
+        let got = o.build_for(profile, coords)?;
+        if got.is_some() {
+            self.asked.fetch_add((coords.len() * coords.len().saturating_sub(1)) as u64, Ordering::Relaxed);
+        }
+        Ok(got)
+    }
+
     fn build(&self, coords: &[[f64; 2]]) -> brooom::Result<Matrix> {
         let n = coords.len();
         let pairs: Vec<(u32, u32)> =
@@ -75,7 +84,7 @@ impl MatrixSource for Source<'_> {
             pairs.iter().zip(values).for_each(|(&(i, j), &v)| all[i as usize * n + j as usize] = v);
             all
         };
-        Ok(Matrix { n, durations: fill(&got.dur), distances: got.dist.as_deref().map(fill) })
+        Ok(Matrix::new(n, fill(&got.dur), got.dist.as_deref().map(fill)))
     }
 }
 
@@ -147,6 +156,11 @@ pub fn solve_with(
         (None, Some(f)) => Some(From::Function(f)),
         (None, None) => None,
     };
+    if matches!(from, Some(From::Google(_) | From::Function(_))) {
+        problem
+            .check_profiles(&[])
+            .map_err(|e| PyRuntimeError::new_err(format!("{e}: give each its times under \"matrices\"")))?;
+    }
     let asked = AtomicU64::new(0);
     let source = from.map(|from| Source { from, asked: &asked });
     let done = py.allow_threads(|| {

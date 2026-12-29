@@ -16,7 +16,8 @@ def solve(problem, times=None, *, key=None, url=None, profile="driving",
     * ``"google"``: Google's Routes API, with traffic, now or at ``departure``
       (a datetime or RFC 3339). Needs ``key``. Google charges for every pair
       asked for, and doesn't allow travel times to be kept.
-    * ``"osrm"``: the OSRM server at ``url``.
+    * ``"osrm"``: the OSRM server at ``url``. Vehicles with a ``profile`` of their
+      own can have another: ``"http://a:5000,lorry=http://b:5000"``.
     * a function ``f(origin, destinations)`` that returns the seconds to each
       destination, or a pair of lists: seconds and metres. ``None`` where there
       is no road. Any other API goes here.

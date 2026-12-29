@@ -193,6 +193,7 @@ impl RouteSlack {
             return false;
         }
         let dim = problem.capacity_dim().max(veh.capacity.len()).max(1);
+        let matrix = matrix.of(veh);
         let speed = veh.speed_factor.max(0.01);
         let vw = veh.time_window();
         let start_idx = veh
@@ -547,6 +548,7 @@ impl RouteSlack {
             return true;
         }
 
+        let matrix = matrix.of(veh);
         // ── time windows ────────────────────────────────────────────────
         let (t0, from0) = self.depart_before(i);
         let (t_dep, from) = if new_seg.is_empty() {

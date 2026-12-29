@@ -42,7 +42,8 @@ pub fn gpu_polish(
     let kick_count: u32 = std::env::var("BROOOM_GPU_KICK")
         .ok().and_then(|s| s.parse().ok()).unwrap_or(3);
     let n_loc = matrix.n;
-    if solution.routes.is_empty() {
+    // The kernel has one table for all.
+    if solution.routes.is_empty() || !matrix.others.is_empty() {
         return None;
     }
     // Multi-vehicle/multi-profile not yet handled by megakernel — only

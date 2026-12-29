@@ -155,6 +155,21 @@ unsafe fn engine<'a>(m: *const Engine) -> Result<&'a Engine, String> {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn mpee_vehicles(
+    m: *mut Engine,
+    map: *const c_char,
+    pbf: *const c_char,
+    at_most: usize,
+    error: *mut *mut c_char,
+) -> c_int {
+    let done = guard(|| {
+        let m = unsafe { m.as_mut() }.ok_or("no map (NULL)")?;
+        m.with_vehicles(unsafe { text(map)? }, unsafe { text(pbf)? }, &[], at_most)
+    });
+    unsafe { status(done, error) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mpee_query(
     m: *const Engine,
     url: *const c_char,

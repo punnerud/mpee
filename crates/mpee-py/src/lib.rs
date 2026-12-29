@@ -252,7 +252,7 @@ impl Engine {
 // mpe_solve_vrp / mpe_build_ch).
 // =========================================================================
 
-#[pyclass]
+#[pyclass(frozen)]
 struct Router {
     routing: dijeng::routing::RoutingService,
 }
@@ -792,11 +792,7 @@ impl Router {
                         .map(|&d| if d.is_finite() { d.round().max(0.0) as i32 } else { i32::MAX / 2 })
                         .collect()
                 };
-                let matrix = brooom::Matrix {
-                    n,
-                    durations: to_i(&durs_f),
-                    distances: Some(to_i(&dists_f)),
-                };
+                let matrix = brooom::Matrix::new(n, to_i(&durs_f), Some(to_i(&dists_f)));
 
                 let mut problem = brooom::Problem::default();
                 for v in 0..vehicles {
@@ -948,11 +944,15 @@ impl Router {
     /// delivered by one vehicle, in that order; `type` on a stop tells which
     /// it is, and pairs left out are in `unassigned_shipments`.
     ///
+    /// `profiles={"lorry": Router(...)}` gives the vehicles with that `profile`
+    /// a map of their own, so that lorries and vans can share a plan. The
+    /// others go by this one.
+    ///
     /// Locations carry `[lon, lat]` coords and
     /// are snapped + turned into a routing matrix here. Returns a dict with
     /// one entry per used vehicle (ordered job_ids + coords + leg metrics),
     /// plus any unassigned job ids.
-    #[pyo3(signature = (problem_json, time_limit_s = 5.0, use_gpu = false, constraints = None, max_vehicles = None, fairness_weight = 0.0, fairness_metric = "duration", objective = None, dimensions = None, soft_tw = None, balance_spread = None, group_cardinality = None, propagate = true, matrix_budget_mb = 500))]
+    #[pyo3(signature = (problem_json, time_limit_s = 5.0, use_gpu = false, constraints = None, max_vehicles = None, fairness_weight = 0.0, fairness_metric = "duration", objective = None, dimensions = None, soft_tw = None, balance_spread = None, group_cardinality = None, propagate = true, matrix_budget_mb = 500, profiles = None))]
     #[allow(clippy::too_many_arguments)]
     fn solve<'py>(
         &self, py: Python<'py>, problem_json: &str, time_limit_s: f64, use_gpu: bool,
@@ -962,11 +962,24 @@ impl Router {
         soft_tw: Option<bool>,
         balance_spread: Option<i64>, group_cardinality: Option<(u32, u32)>,
         propagate: bool, matrix_budget_mb: u64,
+        profiles: Option<std::collections::HashMap<String, Py<Router>>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.require_routing()?;
         let mut problem: brooom::Problem = serde_json::from_str(problem_json)
             .map_err(|e| PyRuntimeError::new_err(format!("problem JSON: {e}")))?;
         problem.validate().map_err(|e| PyRuntimeError::new_err(format!("invalid problem: {e}")))?;
+        // Maps for the vehicles that have one of their own.
+        let profiles = profiles.unwrap_or_default();
+        let known: Vec<&str> = profiles.keys().map(String::as_str).collect();
+        problem
+            .check_profiles(&known)
+            .map_err(|e| PyRuntimeError::new_err(format!("{e}: give the others with profiles={{name: Router}}")))?;
+        let own: Vec<(String, &Router)> = profiles
+            .iter()
+            .filter(|(name, _)| problem.vehicles.iter().any(|v| v.profile == **name))
+            .map(|(name, map)| (name.clone(), map.get()))
+            .collect();
+        own.iter().try_for_each(|(_, map)| map.require_routing())?;
 
         // Map optional objective/dimensions to the engine surfaces (same parser as
         // the JSON/CLI paths). Both None ⇒ today's behaviour. The dimension guard
@@ -1017,22 +1030,27 @@ impl Router {
         // Snap every vehicle start/end + job coord, build the matrix, and
         // rewrite the problem's Locations to matrix indices (off the GIL).
         let budget = dijeng::budget::resolve_matrix_budget_mb(matrix_budget_mb);
-        let (sol, ji, vs, ve, snapped, n, dur_i, dist_i, solve_s) =
+        let (sol, ji, vs, ve, snapped, matrix, solve_s) =
             py.allow_threads(|| -> Result<_, String> {
                 let (coords, vs, ve, ji) = collect_coords(&problem).map_err(|e| e.to_string())?;
                 let n = coords.len();
-                let (dur_i, dist_i, snapped, _) = self.routing.matrix_with_distance_budgeted_mapped(
-                    &coords,
-                    &coords,
-                    budget,
-                    SENTINEL_I32,
-                    brooom::matrix::whole,
-                );
-                let matrix = brooom::Matrix {
-                    n,
-                    durations: dur_i.clone(),
-                    distances: Some(dist_i.clone()),
+                let table = |map: &Router| {
+                    let (secs, metres, snapped, _) = map.routing.matrix_with_distance_budgeted_mapped(
+                        &coords,
+                        &coords,
+                        budget,
+                        SENTINEL_I32,
+                        brooom::matrix::whole,
+                    );
+                    (brooom::Matrix::new(n, secs, Some(metres)), snapped)
                 };
+                let (mut matrix, base) = table(self);
+                let mut snapped = vec![(String::new(), base)];
+                for (name, map) in &own {
+                    let (m, at) = table(map);
+                    matrix.others.push((name.clone(), m));
+                    snapped.push((name.clone(), at));
+                }
                 rebind_to_indices(&mut problem, &vs, &ve, &ji);
                 let cfg = brooom::solver::SolverConfig {
                     multi_start: 4,
@@ -1067,7 +1085,7 @@ impl Router {
                 }
                 let t = std::time::Instant::now();
                 let sol = brooom::solver::solve_with_matrix(&problem, &matrix, &cfg);
-                Ok((sol, ji, vs, ve, snapped, n, dur_i, dist_i, t.elapsed().as_secs_f64()))
+                Ok((sol, ji, vs, ve, snapped, matrix, t.elapsed().as_secs_f64()))
             }).map_err(PyRuntimeError::new_err)?;
 
         // Assemble the Python result, keyed by the caller's job ids.
@@ -1077,6 +1095,8 @@ impl Router {
             if r.steps.is_empty() { continue; }
             let v = r.vehicle_idx;
             let vid = problem.vehicles[v].id;
+            let table = matrix.of(&problem.vehicles[v]);
+            let snapped = snapped.iter().find(|s| s.0 == problem.vehicles[v].profile).map_or(&snapped[0].1, |s| &s.1);
             let start_mi = vs.get(v).copied().flatten();
             let end_mi = ve.get(v).copied().flatten();
             let rd = PyDict::new_bound(py);
@@ -1094,8 +1114,8 @@ impl Router {
                     _ => continue,
                 };
                 if let Some(p) = prev {
-                    td += dist_i[p * n + mi] as i64;
-                    tt += dur_i[p * n + mi] as i64;
+                    td += table.distance(p, mi);
+                    tt += table.duration(p, mi);
                 }
                 prev = Some(mi);
                 let (la, lo) = snapped[mi];
@@ -1108,8 +1128,8 @@ impl Router {
                 stops_list.append(sd)?;
             }
             if let (Some(p), Some(e)) = (prev, end_mi) {
-                td += dist_i[p * n + e] as i64;
-                tt += dur_i[p * n + e] as i64;
+                td += table.distance(p, e);
+                tt += table.duration(p, e);
             }
             rd.set_item("vehicle_id", vid)?;
             rd.set_item("n_stops", r.steps.len())?;
@@ -1129,7 +1149,7 @@ impl Router {
         for t in &sol.unassigned {
             if let brooom::solution::TaskRef::Job(j) = t {
                 let reason = unassigned_reason(
-                    &problem.jobs[*j], ji[*j], n, &dist_i, &problem.vehicles, &vs, &ve,
+                    &problem.jobs[*j], ji[*j], &matrix, &problem.vehicles, &vs, &ve,
                 );
                 let sd = PyDict::new_bound(py);
                 sd.set_item("job_id", problem.jobs[*j].id)?;
@@ -1174,12 +1194,12 @@ const UNREACHABLE_I32: i32 = 100_000_000;
 fn unassigned_reason(
     job: &brooom::Job,
     mi: usize,
-    n: usize,
-    dist: &[i32],
+    matrix: &brooom::Matrix,
     vehicles: &[brooom::Vehicle],
     vstart: &[Option<usize>],
     vend: &[Option<usize>],
 ) -> &'static str {
+    const FAR: i64 = UNREACHABLE_I32 as i64;
     let req = &job.skills;
     let (mut reachable, mut skilled, mut fits) = (false, false, false);
     for v in 0..vehicles.len() {
@@ -1188,7 +1208,7 @@ fn unassigned_reason(
         skilled |= has;
         let reach_v = matches!(
             (vstart.get(v).copied().flatten(), vend.get(v).copied().flatten()),
-            (Some(s), Some(e)) if dist[s * n + mi] < UNREACHABLE_I32 && dist[mi * n + e] < UNREACHABLE_I32
+            (Some(s), Some(e)) if matrix.of(veh).distance(s, mi) < FAR && matrix.of(veh).distance(mi, e) < FAR
         );
         reachable |= reach_v;
         let cap_ok = job
@@ -1374,11 +1394,7 @@ fn solve_in_process(args: &SolverArgs, state: &Arc<RwLock<AppState>>) -> anyhow:
         0.30,
     );
 
-    let matrix = brooom::Matrix {
-        n: n_points,
-        durations,
-        distances: Some(distances),
-    };
+    let matrix = brooom::Matrix::new(n_points, durations, Some(distances));
 
     set_phase(state, "filter", "dropping jobs unreachable from depot", 0.32);
     let depot_idx = vehicle_starts.iter().copied().find_map(|x| x);

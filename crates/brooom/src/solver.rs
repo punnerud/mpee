@@ -1763,32 +1763,61 @@ pub(crate) fn repair_unassigned(sol: &mut Solution, problem: &Problem, matrix: &
     sol.recompute_summary(problem);
 }
 
-/// Build a matrix from whatever the problem provides.
+/// Build a matrix from whatever the problem provides, and one more for every
+/// other `profile` among the vehicles.
 ///
-/// Order of preference:
-/// 1. A matrix already in `problem.matrices[profile]` for the first vehicle's profile.
+/// Order of preference, for each profile:
+/// 1. A matrix already in `problem.matrices[profile]`.
 /// 2. The provided `source` applied to the resolved coordinate list.
 pub fn build_matrix(problem: &mut Problem, source: Option<&dyn MatrixSource>) -> Result<Matrix> {
-    let profile = problem
-        .vehicles
-        .first()
-        .map(|v| v.profile.clone())
-        .unwrap_or_else(|| "car".to_string());
-    if let Some(p) = problem.matrices.get(&profile) {
-        return Matrix::from_provided(p);
+    let mut profiles: Vec<String> = Vec::new();
+    for v in &problem.vehicles {
+        if !profiles.contains(&v.profile) {
+            profiles.push(v.profile.clone());
+        }
     }
-    let coords = resolve_coords(problem);
-    if coords.is_empty() {
-        return Err(Error::Invalid(
-            "no coordinates found and no matrix provided".into(),
-        ));
+    if profiles.is_empty() {
+        profiles.push("car".to_string());
     }
-    let src = source.ok_or_else(|| {
-        Error::Invalid(
-            "problem has no matrix and no MatrixSource was supplied (try haversine)".into(),
-        )
-    })?;
-    src.build(&coords)
+    let invalid = |what: &str| Error::Invalid(what.into());
+    let mut coords: Option<Vec<[f64; 2]>> = None;
+    let mut own: Vec<(String, Matrix)> = Vec::new();
+    let mut alike = false;
+    let several = profiles.len() > 1;
+    for profile in profiles {
+        if let Some(p) = problem.matrices.get(&profile) {
+            own.push((profile, Matrix::from_provided(p)?));
+            continue;
+        }
+        if coords.is_none() {
+            coords = Some(resolve_coords(problem));
+        }
+        let coords = coords.as_deref().unwrap_or_default();
+        if several && source.is_none() && !problem.matrices.is_empty() {
+            return Err(invalid(&format!("no matrix for the vehicles with profile \"{profile}\"")));
+        }
+        if coords.is_empty() {
+            return Err(invalid("no coordinates found and no matrix provided"));
+        }
+        let source =
+            source.ok_or_else(|| invalid("problem has no matrix and no MatrixSource was supplied (try haversine)"))?;
+        match source.build_for(&profile, coords)? {
+            Some(m) => own.push((profile, m)),
+            None => alike = true,
+        }
+    }
+    // Those the source makes no difference between share the first table; the
+    // others are looked up by name.
+    let mut all = match (alike, source, &coords) {
+        (true, Some(source), Some(coords)) => source.build(coords)?,
+        _ => own.remove(0).1,
+    };
+    if let Some((profile, m)) = own.iter().find(|o| o.1.n != all.n) {
+        let what = format!("the matrix for profile \"{profile}\" has {} places, another {}", m.n, all.n);
+        return Err(Error::Matrix(what));
+    }
+    all.others = own;
+    Ok(all)
 }
 
 /// ILS perturbation: remove `frac` of all assigned tasks at random, then

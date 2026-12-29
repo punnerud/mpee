@@ -100,11 +100,15 @@ fn fast_cost_eligible(problem: &Problem) -> bool {
     if problem.vehicles.iter().any(|v| v.span_cost.max(0.0) != 0.0) {
         return false;
     }
-    // Homogeneous COST coefficients: the cross-route fast operators cost a moved
-    // segment's internal arcs once (they cancel between source and destination)
-    // — exact only when every vehicle shares per_hour/time_weight/distance_weight/
-    // speed_factor/fixed. Heterogeneous fleets fall back to full evaluation.
-    homogeneous_cost(problem)
+    // Each side of a move is counted with its own vehicle's costs and table, so
+    // the fleet may be mixed — but for warp mode, which knows of one table only.
+    !crate::solution::soft_is_active() || homogeneous_cost(problem)
+}
+
+/// Whether a stretch of road costs these two the same.
+fn same_costs(matrix: &Matrix, a: &crate::problem::Vehicle, b: &crate::problem::Vehicle) -> bool {
+    let (ca, cb) = (cost_coef(a), cost_coef(b));
+    ca.ct == cb.ct && ca.cd == cb.cd && ca.speed == cb.speed && std::ptr::eq(matrix.of(a), matrix.of(b))
 }
 
 /// All vehicles share the cost coefficients that drive the arc-sum model.
@@ -114,8 +118,17 @@ fn homogeneous_cost(problem: &Problem) -> bool {
     let c0 = cost_coef(v0);
     it.all(|v| {
         let c = cost_coef(v);
-        c.ct == c0.ct && c.cd == c0.cd && c.speed == c0.speed && c.fixed == c0.fixed
+        c.ct == c0.ct && c.cd == c0.cd && c.speed == c0.speed && c.fixed == c0.fixed && v.profile == v0.profile
     })
+}
+
+/// In debug builds: what a move was thought to save is what it saves.
+#[inline]
+fn check_delta(thought: f64, real: f64, comparable: bool) {
+    debug_assert!(
+        !comparable || crate::solution::soft_is_active() || (thought - real).abs() < 1e-3 * real.abs().max(1.0),
+        "a move worth {real} was taken for {thought}"
+    );
 }
 
 /// Matrix index of a step's location.
@@ -763,6 +776,7 @@ fn route_arc_cost(problem: &Problem, matrix: &Matrix, veh: &crate::problem::Vehi
     if steps.is_empty() {
         return 0.0;
     }
+    let matrix = matrix.of(veh);
     let c = cost_coef(veh);
     let mut sum = c.fixed;
     let mut prev = depot_start(veh);
@@ -791,6 +805,7 @@ fn pred_cheapest_insert(
     base: &[TaskRef], task: TaskRef,
 ) -> f64 {
     let Some(tloc) = step_loc(problem, task) else { return f64::INFINITY };
+    let matrix = matrix.of(veh);
     let c = cost_coef(veh);
     let tserv = task.description(problem).service as f64 * 1e-6;
     let nb = base.len();
@@ -817,6 +832,7 @@ fn pred_remove_delta(
     problem: &Problem, matrix: &Matrix, veh: &crate::problem::Vehicle,
     steps: &[TaskRef], pos: usize,
 ) -> f64 {
+    let matrix = matrix.of(veh);
     let c = cost_coef(veh);
     let n = steps.len();
     let tloc = match step_loc(problem, steps[pos]) { Some(l) => l, None => return 0.0 };
@@ -969,7 +985,7 @@ fn try_relocate_task_fast(
     let route1 = &sol.routes[r1];
     let n1 = route1.steps.len();
     let veh1 = &problem.vehicles[route1.vehicle_idx];
-    let c1 = cost_coef(veh1);
+    let (m1t, c1) = (matrix.of(veh1), cost_coef(veh1));
 
     // Inverted granular enumeration (see posidx.rs): the probe-shared marks
     // hold the (route, position) of every task whose location is a granular
@@ -1051,8 +1067,8 @@ fn try_relocate_task_fast(
         for w in 0..seg_len.saturating_sub(1) {
             let a = step_loc(problem, segment[w]).unwrap();
             let b = step_loc(problem, segment[w + 1]).unwrap();
-            internal_fwd += arc_cost(matrix, c1, a, b);
-            internal_rev += arc_cost(matrix, c1, b, a);
+            internal_fwd += arc_cost(m1t, c1, a, b);
+            internal_rev += arc_cost(m1t, c1, b, a);
         }
 
         // route1 after removing the segment (used for r1==r2 base + the Move).
@@ -1103,11 +1119,11 @@ fn try_relocate_task_fast(
             } else {
                 step_loc(problem, route1.steps[i + seg_len])
             };
-            let removed = prev.map_or(0.0, |p| arc_cost(matrix, c1, p, seg0))
+            let removed = prev.map_or(0.0, |p| arc_cost(m1t, c1, p, seg0))
                 + internal_fwd
-                + next.map_or(0.0, |nx| arc_cost(matrix, c1, seg_last, nx));
+                + next.map_or(0.0, |nx| arc_cost(m1t, c1, seg_last, nx));
             let added = match (prev, next) {
-                (Some(p), Some(nx)) => arc_cost(matrix, c1, p, nx),
+                (Some(p), Some(nx)) => arc_cost(m1t, c1, p, nx),
                 _ => 0.0,
             };
             base + added - removed - seg_service - route1.metrics.cost
@@ -1142,9 +1158,18 @@ fn try_relocate_task_fast(
             if !segment.iter().all(|t| veh2.has_skills(t.skills(problem))) {
                 continue;
             }
-            let c2 = cost_coef(veh2);
+            let (m2t, c2) = (matrix.of(veh2), cost_coef(veh2));
             let base: &[TaskRef] = if r1 == r2 { &route1_after } else { &route2.steps };
             let nb = base.len();
+            // The segment's own arcs, as this vehicle drives them.
+            let (internal_fwd, internal_rev) = if r1 == r2 || seg_len < 2 || same_costs(matrix, veh1, veh2) {
+                (internal_fwd, internal_rev)
+            } else {
+                segment.windows(2).fold((0.0, 0.0), |(fwd, rev), w| {
+                    let [a, b] = [w[0], w[1]].map(|t| step_loc(problem, t).unwrap());
+                    (fwd + arc_cost(m2t, c2, a, b), rev + arc_cost(m2t, c2, b, a))
+                })
+            };
             let ds2 = depot_start(veh2);
             let de2 = depot_end(veh2);
 
@@ -1198,7 +1223,7 @@ fn try_relocate_task_fast(
                 let pjnext = if j == nb { de2 } else { step_loc(problem, base[j]) };
                 // Removed arc at the insertion gap.
                 let removed_gap = match (pjprev, pjnext) {
-                    (Some(p), Some(n)) => arc_cost(matrix, c2, p, n),
+                    (Some(p), Some(n)) => arc_cost(m2t, c2, p, n),
                     _ => 0.0,
                 };
                 for rev in [false, true] {
@@ -1211,11 +1236,11 @@ fn try_relocate_task_fast(
                         (seg0, seg_last, internal_fwd)
                     };
                     let added = match pjprev {
-                        Some(p) => arc_cost(matrix, c2, p, ins0),
+                        Some(p) => arc_cost(m2t, c2, p, ins0),
                         None => 0.0,
                     } + internal
                         + match pjnext {
-                            Some(n) => arc_cost(matrix, c2, ins_last, n),
+                            Some(n) => arc_cost(m2t, c2, ins_last, n),
                             None => 0.0,
                         };
                     let delta_r2 = added - removed_gap + seg_service;
@@ -1334,6 +1359,7 @@ fn try_relocate_task_fast(
         } else {
             let m1 = m1_eval[cand.seg_len].as_ref().unwrap().clone().unwrap();
             let real_delta = (m1.cost - route1.metrics.cost) + (m2.cost - route2.metrics.cost);
+            check_delta(cand.delta, real_delta, true);
             let upd1 = if route1_after.is_empty() {
                 (r1, None)
             } else {
@@ -1370,7 +1396,8 @@ fn try_two_opt_through(
     if fast_ls_enabled() && fast_cost_eligible(problem) {
         let locs: Vec<Option<usize>> = route.steps.iter().map(|&s| step_loc(problem, s)).collect();
         if locs.iter().all(|l| l.is_some()) {
-            let c = cost_coef(veh);
+            let matrix = matrix.of(veh);
+    let c = cost_coef(veh);
             let loc = |k: usize| locs[k].unwrap();
             let ds = depot_start(veh);
             let de = depot_end(veh);
@@ -1514,13 +1541,13 @@ fn try_exchange_with(
         }
         let route1 = &sol.routes[r1];
         let veh1 = &problem.vehicles[route1.vehicle_idx];
-        let c1 = cost_coef(veh1);
+        let (m1t, c1) = (matrix.of(veh1), cost_coef(veh1));
         let n1 = route1.steps.len();
         let a_serv = a.description(problem).service as f64 * 1e-6;
         let pi = if i == 0 { depot_start(veh1) } else { step_loc(problem, route1.steps[i - 1]) };
         let ni = if i + 1 >= n1 { depot_end(veh1) } else { step_loc(problem, route1.steps[i + 1]) };
-        let old_a = pi.map_or(0.0, |p| arc_cost(matrix, c1, p, aloc))
-            + ni.map_or(0.0, |n| arc_cost(matrix, c1, aloc, n));
+        let old_a = pi.map_or(0.0, |p| arc_cost(m1t, c1, p, aloc))
+            + ni.map_or(0.0, |n| arc_cost(m1t, c1, aloc, n));
         struct EC { delta: f64, r2: usize, j: usize }
         let mut cands: Vec<EC> = Vec::new();
         let mut js: Vec<u32> = Vec::new();
@@ -1536,7 +1563,7 @@ fn try_exchange_with(
             let route2 = &sol.routes[r2];
             let veh2 = &problem.vehicles[route2.vehicle_idx];
             if !veh2.has_skills(a.skills(problem)) { continue; }
-            let c2 = cost_coef(veh2);
+            let (m2t, c2) = (matrix.of(veh2), cost_coef(veh2));
             let n2 = route2.steps.len();
             // Warp mode: both sides' penalty deltas are RELATIVE (the confirm
             // subtracts both routes' penalised metrics).
@@ -1574,16 +1601,16 @@ fn try_exchange_with(
                 if !veh1.has_skills(b.skills(problem)) { continue; }
                 let b_serv = b.description(problem).service as f64 * 1e-6;
                 // r1: a→b at i.
-                let new_a = pi.map_or(0.0, |p| arc_cost(matrix, c1, p, bloc))
-                    + ni.map_or(0.0, |n| arc_cost(matrix, c1, bloc, n));
+                let new_a = pi.map_or(0.0, |p| arc_cost(m1t, c1, p, bloc))
+                    + ni.map_or(0.0, |n| arc_cost(m1t, c1, bloc, n));
                 let d1 = (new_a - old_a) + (b_serv - a_serv);
                 // r2: b→a at j.
                 let pj = if j == 0 { depot_start(veh2) } else { step_loc(problem, route2.steps[j - 1]) };
                 let nj = if j + 1 >= n2 { depot_end(veh2) } else { step_loc(problem, route2.steps[j + 1]) };
-                let old_b = pj.map_or(0.0, |p| arc_cost(matrix, c2, p, bloc))
-                    + nj.map_or(0.0, |n| arc_cost(matrix, c2, bloc, n));
-                let new_b = pj.map_or(0.0, |p| arc_cost(matrix, c2, p, aloc))
-                    + nj.map_or(0.0, |n| arc_cost(matrix, c2, aloc, n));
+                let old_b = pj.map_or(0.0, |p| arc_cost(m2t, c2, p, bloc))
+                    + nj.map_or(0.0, |n| arc_cost(m2t, c2, bloc, n));
+                let new_b = pj.map_or(0.0, |p| arc_cost(m2t, c2, p, aloc))
+                    + nj.map_or(0.0, |n| arc_cost(m2t, c2, aloc, n));
                 let d2 = (new_b - old_b) + (a_serv - b_serv);
                 let mut delta = d1 + d2;
                 if let (Some(w1), Some(w2), Some(sw)) = (warp1, warp2, wsw) {
@@ -1631,6 +1658,7 @@ fn try_exchange_with(
             op_confirm_eval(OP_EXCH);
             let m2 = match evaluate_route(problem, matrix, veh2, &cand2) { Ok(m) => m, Err(_) => continue };
             let delta = (m1.cost - route1.metrics.cost) + (m2.cost - route2.metrics.cost);
+            check_delta(cd.delta, delta, true);
             consider(best, Move {
                 delta,
                 route_updates: vec![(r1, Some((cand1, m1))), (cd.r2, Some((cand2, m2)))],
@@ -1716,6 +1744,26 @@ fn try_two_opt_star(
     try_two_opt_star_slow(problem, matrix, sol, r1, i, granular, best);
 }
 
+/// For every position, what the arcs from there to the end depot cost more on
+/// `other` than on `own`.
+fn tail_extra(
+    problem: &Problem, matrix: &Matrix, own: &crate::problem::Vehicle, other: &crate::problem::Vehicle, steps: &[TaskRef],
+) -> Vec<f64> {
+    let (m, c, mo, co) = (matrix.of(own), cost_coef(own), matrix.of(other), cost_coef(other));
+    let mut extra = vec![0.0; steps.len() + 1];
+    let mut next = depot_end(own);
+    for k in (0..steps.len()).rev() {
+        let here = step_loc(problem, steps[k]);
+        extra[k] = extra[k + 1]
+            + match (here, next) {
+                (Some(a), Some(b)) => arc_cost(mo, co, a, b) - arc_cost(m, c, a, b),
+                _ => 0.0,
+            };
+        next = here.or(next);
+    }
+    extra
+}
+
 /// Fast 2-opt*: the tail swap changes exactly four boundary arcs — everything
 /// else (tail internals, the tails' return-to-depot legs, service totals,
 /// fixed costs) moves between the two routes unchanged. Exact only when both
@@ -1741,7 +1789,7 @@ fn try_two_opt_star_fast(
     let route1 = &sol.routes[r1];
     let veh1 = &problem.vehicles[route1.vehicle_idx];
     let n1 = route1.steps.len();
-    let c = cost_coef(veh1); // homogeneous (fast_cost_eligible)
+    let (m1t, c1) = (matrix.of(veh1), cost_coef(veh1));
     let Some(a_i) = step_loc(problem, route1.steps[i]) else {
         return;
     };
@@ -1790,6 +1838,11 @@ fn try_two_opt_star_fast(
             }
         }
         let n2 = route2.steps.len();
+        let (m2t, c2) = (matrix.of(veh2), cost_coef(veh2));
+        // What each tail costs more on the other vehicle than on its own.
+        let same = same_costs(matrix, veh1, veh2);
+        let more1 = if same { Vec::new() } else { tail_extra(problem, matrix, veh1, veh2, &route1.steps) };
+        let more2 = if same { Vec::new() } else { tail_extra(problem, matrix, veh2, veh1, &route2.steps) };
 
         js.clear();
         match inv_js {
@@ -1830,18 +1883,21 @@ fn try_two_opt_star_fast(
             };
             // Δ = new boundary arcs − old boundary arcs.
             let old = match next1 {
-                Some(n) => arc_cost(matrix, c, a_i, n),
+                Some(n) => arc_cost(m1t, c1, a_i, n),
                 None => 0.0,
             } + match prev2 {
-                Some(p) => arc_cost(matrix, c, p, b_j),
+                Some(p) => arc_cost(m2t, c2, p, b_j),
                 None => 0.0,
             };
-            let new = arc_cost(matrix, c, a_i, b_j)
+            let new = arc_cost(m1t, c1, a_i, b_j)
                 + match (prev2, next1) {
-                    (Some(p), Some(n)) => arc_cost(matrix, c, p, n),
+                    (Some(p), Some(n)) => arc_cost(m2t, c2, p, n),
                     _ => 0.0,
                 };
-            let delta = new - old;
+            let mut delta = new - old;
+            if !same {
+                delta += more1[i + 1] + more2[j];
+            }
             if delta < -1e-9 {
                 cands.push(Cand { delta, r2, j });
             }
@@ -1874,6 +1930,10 @@ fn try_two_opt_star_fast(
         // the same day window (depots/speed already equal on this path).
         if let Some(Judge::Slack(cache)) = judge.as_deref_mut() {
             if veh1.time_window() == veh2.time_window() {
+                let m1t = matrix.of(veh1);
+                let m2t = matrix.of(veh2);
+                // The latest times to arrive hold for one who drives alike.
+                let same = veh1.speed_factor == veh2.speed_factor && std::ptr::eq(m1t, m2t);
                 cache.ensure(r1, problem, matrix, sol);
                 cache.ensure(cand.r2, problem, matrix, sol);
                 if let (Some(s1), Some(s2)) = (cache.get(r1), cache.get(cand.r2)) {
@@ -1881,15 +1941,15 @@ fn try_two_opt_star_fast(
                     if dim == s2.dim() && dim <= 8 {
                         let mut ok = true;
                         // new r1 = r1[..=i] + r2[j..]  (r2 tail is non-empty)
-                        ok &= s2.admits_arrival(matrix, j, s1.ect(i), Some(s1.loc(i)));
+                        ok &= !same || s2.admits_arrival(m1t, j, s1.ect(i), Some(s1.loc(i)));
                         // new r2 = r2[..j] + r1[i+1..]
                         if i + 1 < n1 {
                             let (t2, from2) = s2.depart_before(j);
-                            ok &= s1.admits_arrival(matrix, i + 1, t2, from2);
+                            ok &= !same || s1.admits_arrival(m2t, i + 1, t2, from2);
                         } else if j > 0 {
                             // truncated r2 must still reach its end depot
                             let (t2, from2) = s2.depart_before(j);
-                            ok &= s2.admits_arrival(matrix, n2, t2, from2);
+                            ok &= s2.admits_arrival(m2t, n2, t2, from2);
                         }
                         if ok {
                             // Load checkpoints: prefixes shift by the change in
@@ -1939,6 +1999,7 @@ fn try_two_opt_star_fast(
             Err(_) => continue,
         };
         let delta = (m1.cost - route1.metrics.cost) + (m2.cost - route2.metrics.cost);
+        check_delta(cand.delta, delta, m1.cost > 0.0 && m2.cost > 0.0);
         let mut touched: Vec<TaskRef> = Vec::new();
         touched.push(route1.steps[i]);
         if j < n2 {
@@ -2166,6 +2227,7 @@ fn top3_compute(
 ) -> [(f64, u32); 3] {
     let mut t = TOP3_EMPTY;
     let Some(tloc) = step_loc(problem, task) else { return t };
+    let matrix = matrix.of(veh);
     let c = cost_coef(veh);
     let nb = steps.len();
     let tserv = task.description(problem).service as f64 * 1e-6;
@@ -2334,7 +2396,7 @@ fn try_swap_star(
     // prunes pairs the exact lower bound would also prune ⇒ pair set (and
     // trajectory) unchanged.
     let max_removed_r1 = if prefilter {
-        let c1 = cost_coef(veh1);
+        let (m1t, c1) = (matrix.of(veh1), cost_coef(veh1));
         let ds1 = depot_start(veh1);
         let de1 = depot_end(veh1);
         let nb = r1_minus.len();
@@ -2343,7 +2405,7 @@ fn try_swap_star(
             let prev = if pos == 0 { ds1 } else { step_loc(problem, r1_minus[pos - 1]) };
             let next = if pos == nb { de1 } else { step_loc(problem, r1_minus[pos]) };
             if let (Some(p), Some(n)) = (prev, next) {
-                mx = mx.max(arc_cost(matrix, c1, p, n));
+                mx = mx.max(arc_cost(m1t, c1, p, n));
             }
         }
         mx
@@ -2367,7 +2429,7 @@ fn try_swap_star(
         let n2 = route2.steps.len();
         if n2 == 0 { continue; }
         if !veh2.has_skills(t1.skills(problem)) { continue; }
-        let c2 = cost_coef(veh2);
+        let (m2t, c2) = (matrix.of(veh2), cost_coef(veh2));
         let ds2 = depot_start(veh2);
         let de2 = depot_end(veh2);
         // Lazy top-3 cheapest feasibility-ignoring insertion deltas of t1 in
@@ -2431,10 +2493,10 @@ fn try_swap_star(
                     let next = if j + 1 == n2 { de2 } else { step_loc(problem, route2.steps[j + 1]) };
                     let mut lb = match t1_loc {
                         Some(tloc) => {
-                            let added = prev.map_or(0.0, |p| arc_cost(matrix, c2, p, tloc))
-                                + next.map_or(0.0, |n| arc_cost(matrix, c2, tloc, n));
+                            let added = prev.map_or(0.0, |p| arc_cost(m2t, c2, p, tloc))
+                                + next.map_or(0.0, |n| arc_cost(m2t, c2, tloc, n));
                             let removed = match (prev, next) {
-                                (Some(p), Some(n)) => arc_cost(matrix, c2, p, n),
+                                (Some(p), Some(n)) => arc_cost(m2t, c2, p, n),
                                 _ => 0.0,
                             };
                             added - removed + t1serv
@@ -2478,7 +2540,7 @@ fn try_swap_star(
                             top3_cached(problem, matrix, veh1, &route1.steps, t2, px, r1);
                         let mut lb = match step_loc(problem, t2) {
                             Some(tloc) => {
-                                let c1 = cost_coef(veh1);
+                                let (m1t, c1) = (matrix.of(veh1), cost_coef(veh1));
                                 let t2serv =
                                     t2.description(problem).service as f64 * 1e-6;
                                 let prev = if i == 0 {
@@ -2492,10 +2554,10 @@ fn try_swap_star(
                                     step_loc(problem, route1.steps[i + 1])
                                 };
                                 let added = prev
-                                    .map_or(0.0, |p| arc_cost(matrix, c1, p, tloc))
-                                    + next.map_or(0.0, |n| arc_cost(matrix, c1, tloc, n));
+                                    .map_or(0.0, |p| arc_cost(m1t, c1, p, tloc))
+                                    + next.map_or(0.0, |n| arc_cost(m1t, c1, tloc, n));
                                 let removed = match (prev, next) {
-                                    (Some(p), Some(n)) => arc_cost(matrix, c1, p, n),
+                                    (Some(p), Some(n)) => arc_cost(m1t, c1, p, n),
                                     _ => 0.0,
                                 };
                                 added - removed + t2serv
@@ -2698,6 +2760,7 @@ fn try_swap_star(
             continue;
         };
         let delta = (m1.cost - route1.metrics.cost) + (m2.cost - route2.metrics.cost);
+        check_delta(sc.delta, delta, true);
         consider(best, Move {
             delta,
             route_updates: vec![(r1, Some((cand1, m1))), (sc.r2, Some((cand2, m2)))],
@@ -2831,6 +2894,7 @@ fn best_feasible_insertion_delta(
         op_slack_skip(OP_SWAP_STAR);
         return None;
     }
+    let matrix = matrix.of(veh);
     let c = cost_coef(veh);
     let nb = base.len();
     let tserv = task.description(problem).service as f64 * 1e-6;
@@ -2876,7 +2940,8 @@ fn best_insertion(
     // feasibility best-first — the first feasible position is the cheapest one.
     if fast_ls_enabled() && fast_cost_eligible(problem) {
         if let Some(tloc) = step_loc(problem, task) {
-            let c = cost_coef(veh);
+            let matrix = matrix.of(veh);
+    let c = cost_coef(veh);
             let nb = base.len();
             let tserv = task.description(problem).service as f64 * 1e-6;
             let ds = depot_start(veh);
@@ -2961,8 +3026,7 @@ fn try_cross_exchange_with(
 /// arcs (the boundary arcs around each gap plus each segment's internal arc,
 /// now charged on the other route) and trades the segments' service tie-break
 /// terms. Both routes keep their prefix/suffix and depot legs, so unlike
-/// 2-opt* no same-depot gate is needed — homogeneous cost coefficients (the
-/// `fast_cost_eligible` gate) suffice. Rank by exact delta, confirm lazily.
+/// 2-opt* no same-depot gate is needed. Rank by exact delta, confirm lazily.
 fn try_cross_exchange_fast(
     problem: &Problem,
     matrix: &Matrix,
@@ -2983,7 +3047,7 @@ fn try_cross_exchange_fast(
         return;
     }
     let veh1 = &problem.vehicles[route1.vehicle_idx];
-    let c = cost_coef(veh1); // homogeneous
+    let (m1t, c1) = (matrix.of(veh1), cost_coef(veh1));
     let (Some(s1a), Some(s1b)) = (
         step_loc(problem, route1.steps[i]),
         step_loc(problem, route1.steps[i + 1]),
@@ -3009,11 +3073,11 @@ fn try_cross_exchange_fast(
         .sum();
     // Arcs r1 loses around its gap (boundary + internal).
     let r1_old = match prev1 {
-        Some(p) => arc_cost(matrix, c, p, s1a),
+        Some(p) => arc_cost(m1t, c1, p, s1a),
         None => 0.0,
-    } + arc_cost(matrix, c, s1a, s1b)
+    } + arc_cost(m1t, c1, s1a, s1b)
         + match nxt1 {
-            Some(n) => arc_cost(matrix, c, s1b, n),
+            Some(n) => arc_cost(m1t, c1, s1b, n),
             None => 0.0,
         };
 
@@ -3040,6 +3104,7 @@ fn try_cross_exchange_fast(
         }
         let route2 = &sol.routes[r2];
         let veh2 = &problem.vehicles[route2.vehicle_idx];
+        let (m2t, c2) = (matrix.of(veh2), cost_coef(veh2));
         let n2 = route2.steps.len();
         if 2 > n2 {
             continue;
@@ -3123,28 +3188,28 @@ fn try_cross_exchange_fast(
                 .map(|t| t.description(problem).service as f64 * 1e-6)
                 .sum();
             let r2_old = match prev2 {
-                Some(p) => arc_cost(matrix, c, p, s2a),
+                Some(p) => arc_cost(m2t, c2, p, s2a),
                 None => 0.0,
-            } + arc_cost(matrix, c, s2a, s2b)
+            } + arc_cost(m2t, c2, s2a, s2b)
                 + match nxt2 {
-                    Some(n) => arc_cost(matrix, c, s2b, n),
+                    Some(n) => arc_cost(m2t, c2, s2b, n),
                     None => 0.0,
                 };
             // seg2 spliced into r1's gap, seg1 into r2's gap.
             let r1_new = match prev1 {
-                Some(p) => arc_cost(matrix, c, p, s2a),
+                Some(p) => arc_cost(m1t, c1, p, s2a),
                 None => 0.0,
-            } + arc_cost(matrix, c, s2a, s2b)
+            } + arc_cost(m1t, c1, s2a, s2b)
                 + match nxt1 {
-                    Some(n) => arc_cost(matrix, c, s2b, n),
+                    Some(n) => arc_cost(m1t, c1, s2b, n),
                     None => 0.0,
                 };
             let r2_new = match prev2 {
-                Some(p) => arc_cost(matrix, c, p, s1a),
+                Some(p) => arc_cost(m2t, c2, p, s1a),
                 None => 0.0,
-            } + arc_cost(matrix, c, s1a, s1b)
+            } + arc_cost(m2t, c2, s1a, s1b)
                 + match nxt2 {
-                    Some(n) => arc_cost(matrix, c, s1b, n),
+                    Some(n) => arc_cost(m2t, c2, s1b, n),
                     None => 0.0,
                 };
             // Service tie-break swaps with the segments; everything else cancels.
@@ -3221,6 +3286,7 @@ fn try_cross_exchange_fast(
             Err(_) => continue,
         };
         let delta = (m1.cost - route1.metrics.cost) + (m2.cost - route2.metrics.cost);
+        check_delta(cand.delta, delta, true);
         let mut touched = seg1.clone();
         touched.extend_from_slice(seg2);
         consider(best, Move {
