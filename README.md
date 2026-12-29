@@ -714,6 +714,10 @@ pip install mpee                        # Python and the command line
 # or only the command line, on a Mac or Linux, one of these:
 #   brew install punnerud/mpee/mpee
 #   curl -fsSL https://punnerud.github.io/mpee/install.sh | sh
+# or with apt, on Debian 12, Ubuntu 20.04 or newer:
+#   curl -fsSL https://punnerud.github.io/mpee-apt/key.asc | sudo tee /usr/share/keyrings/mpee.asc > /dev/null
+#   echo "deb [signed-by=/usr/share/keyrings/mpee.asc] https://punnerud.github.io/mpee-apt stable main" | sudo tee /etc/apt/sources.list.d/mpee.list
+#   sudo apt update && sudo apt install mpee
 
 # 1. Get a map once (OpenStreetMap extract → routable cache):
 mpee download europe/great-britain/england/greater-london
