@@ -134,8 +134,9 @@
   .install-pill{
     display:inline-flex; align-items:center; gap:10px; background:var(--code-bg); color:var(--code-fg);
     padding:10px 14px; border-radius:9px; font-family:ui-monospace,monospace; font-size:.95rem;
-    border:1px solid #ffffff1f; cursor:pointer;
+    border:1px solid #ffffff1f; cursor:pointer; max-width:100%; text-align:left;
   }
+  .install-pill #hero-cmd{min-width:0; overflow-wrap:anywhere}
   .install-pill:hover{filter:brightness(1.12)}
   .install-pill .cp{opacity:.55; font-family:inherit}
   .punch{font-size:1.06rem; line-height:1.6; max-width:64ch; margin:0 0 1.4em; color:var(--muted)}
@@ -375,7 +376,7 @@ plan = r.optimize(stops, vehicles=10,
 
     <div class="surf-panel" data-surf="rust">
       <p class="muted">Embed it — lowest latency, native constraint callbacks, compiles to WASM.</p>
-      <pre><code>// Cargo.toml:  brooom = "0.4"
+      <pre><code>// cargo add --git https://github.com/punnerud/mpee brooom
 use brooom::solver::{solve, SolverConfig, ObjectiveMode, LexObjective};
 
 let cfg = SolverConfig {
@@ -814,31 +815,39 @@ python3 crates/brooom/benchmarks/gen_realmap.py --region sf --seed 11 --n 80 \
     <h3>Python</h3>
     <pre><code>pip install mpee</code></pre>
     <p class="muted">
-      Prebuilt wheel for macOS (arm64); Linux/Windows install from the source
-      distribution (needs a Rust toolchain) until multi-platform wheels are
-      published. Python 3.8+. No Rust toolchain needed for the macOS wheel.
+      Python 3.8+. Prebuilt wheels for macOS (Apple silicon and Intel), Linux
+      (x86-64 and ARM) and Windows (x86-64): no Rust toolchain needed. This also
+      gives you the <code>mpee</code> command.
     </p>
+
+    <h3>Only the command line (Mac or Linux)</h3>
+    <pre><code>brew install punnerud/mpee/mpee</code></pre>
 
     <h3>Rust (native crates)</h3>
     <pre><code># in your Cargo.toml project
-cargo add brooom      # the VRP solver (constraints, objectives, soft-TW)
-cargo add dijeng      # contraction-hierarchy routing + distance matrix</code></pre>
+# brooom: the VRP solver (constraints, objectives, soft-TW)
+cargo add --git https://github.com/punnerud/mpee brooom
+# dijeng: contraction-hierarchy routing + distance matrix
+cargo add --git https://github.com/punnerud/mpee dijeng</code></pre>
     <p class="muted">
+      The crates are not on crates.io, so <code>--git</code> is needed. Rust 1.88
+      or newer.
       Embed the engine directly — native constraint callbacks, no FFI, compiles
       to WASM. <code>brooom</code> is the solver; <code>dijeng</code> is the
       routing/matrix engine. See <a href="https://github.com/punnerud/mpee">the
       crates</a>.
     </p>
 
-    <h3>CLI &amp; HTTP API</h3>
-    <pre><code># build the binary from source (one Rust toolchain needed)
-cargo install --git https://github.com/punnerud/mpee brooom
+    <h3>The <code>brooom</code> solver: CLI &amp; HTTP API</h3>
+    <pre><code># build the binary from source (Rust 1.88 or newer)
+cargo install --locked --git https://github.com/punnerud/mpee brooom
 brooom -i problem.json -o solution.json     # CLI solve
 brooom --serve 8088                          # HTTP API on :8088 (POST /solve)</code></pre>
     <p class="muted">
       The same <code>brooom</code> binary is the CLI, the HTTP API server, and the
-      JSON-config runner — pick the surface, the engine is identical. The Python
-      wheel bundles it too (<code>mpee</code> CLI).
+      JSON-config runner — pick the surface, the engine is identical. It is
+      not part of the Python package, whose <code>mpee solve</code> runs the same
+      solver on the same JSON, with travel times from the file, OSRM or Google.
     </p>
   </section>
 
@@ -1146,7 +1155,9 @@ router.solve(problem_json, constraints=["sum(1 for j in route if j.fragile) &lt;
     <p class="muted">A compact, copy-friendly summary of the whole API surface.</p>
 
     <h3>Install &amp; build</h3>
-    <pre><code>pip install mpee                              # Python 3.8+, macOS wheel / sdist elsewhere
+    <pre><code>pip install mpee                              # Python 3.8+, wheels for macOS / Linux / Windows
+brew install punnerud/mpee/mpee               # or only the command line (Mac, Linux)
+cargo add --git https://github.com/punnerud/mpee brooom   # Rust 1.88+, not on crates.io
 mpee download &lt;geofabrik/slug&gt;                # fetch an OSM .osm.pbf extract
 mpee build &lt;area.osm.pbf&gt; [car|bicycle|foot]  # → area.osm.pbf.pp + .ch + .names
 #   flags: --force (rebuild), --quiet (hush), --keep-csr (keep parse cache)</code></pre>
@@ -1243,7 +1254,7 @@ r.has_routing() -> bool      # routing available (a .ch was loaded)</code></pre>
     // The hero command pill reflects the selected surface (Stripe-style).
     var CMDS = {
       python: 'pip install mpee',
-      rust:   'cargo add brooom',
+      rust:   'cargo add --git https://github.com/punnerud/mpee brooom',
       api:    'brooom --serve 8088',
       cli:    'brooom -i problem.json -o solution.json',
       json:   'brooom -i problem.json   # problem.json has an "options" block'
