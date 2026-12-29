@@ -448,7 +448,7 @@ zero feature difference between them:
 |---|---|---|
 | **Rust** (crate) | You embed the solver, want the lowest latency, native callbacks, or WASM. | `brooom::solver::solve`, `SolverConfig`, `brooom::dimension::CustomDimension` |
 | **JSON config** | You drive the solver from any language or a pipeline — no code. | a VROOM-style problem with an `"options"` block (objective, dimensions, caps) |
-| **CLI** | Scripts, batch jobs, CI. | `brooom -i problem.json --objective lexicographic …` (build `crates/brooom`) |
+| **CLI** | Scripts, batch jobs, CI. | `brooom -i problem.json --objective lexicographic …` ([install](#install-rust)) |
 | **HTTP API** | A service for other apps — sync or async. | `brooom --serve 8088` → `POST /solve` (add a `"webhook"` field for an async callback; poll `GET /jobs/<id>`) |
 | **Python** (`mpee`) | Notebooks, glue code, the quickest start. | `pip install mpee` → `Router.optimize(...)` / `.solve(...)`, or `mpee.solve(...)` with travel times from elsewhere |
 
@@ -466,6 +466,7 @@ curl -X POST http://127.0.0.1:8088/solve \
 ```
 
 ```rust
+// cargo add --git https://github.com/punnerud/mpee brooom
 // Rust: the engine directly — lexicographic objective + a fuel dimension.
 use brooom::solver::{solve, SolverConfig, ObjectiveMode, LexObjective};
 let cfg = SolverConfig {
@@ -750,6 +751,24 @@ xs   = r.intersection("Oxford Street", "Regent Street")# → [{"lat","lon"}, ...
 See [`crates/mpee-py/`](crates/mpee-py/) for the full Python API, and
 [pypi.org/project/mpee](https://pypi.org/project/mpee/).
 
+### Install (Rust)
+
+The crates are not on crates.io, so `--git` is needed. Rust 1.88 or newer.
+
+```bash
+# In your own project: the solver, and the routing engine
+cargo add --git https://github.com/punnerud/mpee brooom
+cargo add --git https://github.com/punnerud/mpee dijeng
+
+# Or the solver as a program, with the command line and the HTTP API
+cargo install --locked --git https://github.com/punnerud/mpee brooom
+brooom -i problem.json -o solution.json
+brooom --serve 8088
+```
+
+`brooom` is not part of the Python package, whose `mpee solve` runs the same
+solver on the same JSON, with travel times from the file, OSRM or Google.
+
 > **Heads-up: `mpee` and `mpee-cli` are two programs.** The commands above are
 > `mpee`, from the **pip package** (`pip install mpee` → verbs `route` / `optimize` / `solve` /
 > `reverse` / `geocode` / `crossing` / `download` / `build` / `join`). The Rust workspace
@@ -948,7 +967,7 @@ mpee/
     ├── matcodec/                   # Lossless distance-matrix codec
     │   ├── Cargo.toml              # cluster + bridge best-of; stream + random-access
     │   └── src/                    # compress / decompress / validate
-    ├── mpee-cli/                    # Rust CLI binary `mpee` (VRP driver)
+    ├── mpee-cli/                    # Rust CLI binary `mpee-cli` (VRP driver)
     │   ├── Cargo.toml              # Path-deps on both engines
     │   └── src/main.rs             # Verbs: gen / route / download / build / solve / pipeline
     ├── mpee-osrm/                  # OSRM's HTTP API and osrm-* tools on dijeng
@@ -967,7 +986,7 @@ at the workspace root is the bird's-eye view — how the two fit together.
 ## Getting started
 
 ### Requirements
-- Stable Rust (tested with 1.76+).
+- Rust 1.88 or newer.
 - A GPU is optional: it makes the solver's search faster, and everything works
   without one. To use it: a wgpu-supported GPU (Metal on Mac, Vulkan on Linux, DX12 on Windows).
 
