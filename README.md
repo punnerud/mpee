@@ -466,7 +466,7 @@ curl -X POST http://127.0.0.1:8088/solve \
 ```
 
 ```rust
-// cargo add --git https://github.com/punnerud/mpee brooom
+// cargo add brooom
 // Rust: the engine directly — lexicographic objective + a fuel dimension.
 use brooom::solver::{solve, SolverConfig, ObjectiveMode, LexObjective};
 let cfg = SolverConfig {
@@ -753,15 +753,17 @@ See [`crates/mpee-py/`](crates/mpee-py/) for the full Python API, and
 
 ### Install (Rust)
 
-The crates are not on crates.io, so `--git` is needed. Rust 1.88 or newer.
+Rust 1.88 or newer.
 
 ```bash
-# In your own project: the solver, and the routing engine
-cargo add --git https://github.com/punnerud/mpee brooom
-cargo add --git https://github.com/punnerud/mpee dijeng
+# In your own project: both, as mpee::brooom and mpee::dijeng
+cargo add mpee
+# or one of them: the solver, or the routing engine
+cargo add brooom
+cargo add dijeng
 
 # Or the solver as a program, with the command line and the HTTP API
-cargo install --locked --git https://github.com/punnerud/mpee brooom
+cargo install --locked brooom
 brooom -i problem.json -o solution.json
 brooom --serve 8088
 ```
