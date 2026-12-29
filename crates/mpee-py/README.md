@@ -32,6 +32,13 @@ pip install mpee
 
 Only the command line, on a Mac or Linux: `curl -fsSL https://punnerud.github.io/mpee/install.sh | sh`,
 or with [Homebrew](https://github.com/punnerud/homebrew-mpee) `brew install punnerud/mpee/mpee`.
+With [apt](https://github.com/punnerud/mpee-apt), on Debian 12, Ubuntu 20.04 or newer:
+
+```bash
+curl -fsSL https://punnerud.github.io/mpee-apt/key.asc | sudo tee /usr/share/keyrings/mpee.asc > /dev/null
+echo "deb [signed-by=/usr/share/keyrings/mpee.asc] https://punnerud.github.io/mpee-apt stable main" | sudo tee /etc/apt/sources.list.d/mpee.list
+sudo apt update && sudo apt install mpee
+```
 
 Wheels are prebuilt for Linux / macOS / Windows (Python 3.8+). No Rust
 toolchain needed to install.

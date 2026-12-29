@@ -714,6 +714,7 @@ pip install mpee                        # Python and the command line
 # Or only the command line, on a Mac or Linux:
 # curl -fsSL https://punnerud.github.io/mpee/install.sh | sh
 # brew install punnerud/mpee/mpee
+# Or with apt, see below.
 
 # 1. Get a map once (OpenStreetMap extract → routable cache):
 mpee download europe/great-britain/england/greater-london
@@ -735,6 +736,15 @@ mpee reverse  51.52376,-0.15847 --cache data/greater-london-latest.osm.pbf  # �
 mpee geocode  "Baker Street 221B" --cache data/greater-london-latest.osm.pbf  # → 51.5237,-0.1585
 mpee geocode  "Baker Street"  --cache data/greater-london-latest.osm.pbf  # → 51.522072,-0.157497 (street)
 mpee crossing "Oxford Street" "Regent Street" --cache data/...            # → Oxford Circus (LAT,LON)
+```
+
+With [apt](https://github.com/punnerud/mpee-apt), on Debian 12, Ubuntu 20.04 or newer (x86-64 and ARM), also only the
+command line:
+
+```bash
+curl -fsSL https://punnerud.github.io/mpee-apt/key.asc | sudo tee /usr/share/keyrings/mpee.asc > /dev/null
+echo "deb [signed-by=/usr/share/keyrings/mpee.asc] https://punnerud.github.io/mpee-apt stable main" | sudo tee /etc/apt/sources.list.d/mpee.list
+sudo apt update && sudo apt install mpee
 ```
 
 From Python:
